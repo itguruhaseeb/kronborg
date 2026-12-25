@@ -1,5 +1,7 @@
 # The page that checks an API definition in a browser
 
+![The page checking the sample API: with nothing declared, six of ten operations say nothing about undoing; with declarations, none](../docs/images/can-it-be-undone.gif)
+
 A static page. You paste an OpenAPI definition, or drop a file, or give an address, and it shows which operations change something without saying whether that can be undone. It runs the gateway's own compiler, built as WebAssembly, in the browser. The definition is not uploaded.
 
 | File | What it is |

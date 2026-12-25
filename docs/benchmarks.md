@@ -65,6 +65,8 @@ The ranking was tuned on the GitHub questions. The Slack questions were kept apa
 benchmarks/search.py --token kbo_... --specs /tmp/specs
 ```
 
+**An outside benchmark.** GatewayBench (Zheng, Chen, Li and Li, 2026, [arXiv:2610.23449](https://arxiv.org/abs/2610.23449)) compares seven gateways on 524 tasks, with up to 1,500 unrelated tools mixed in. It calls a gateway that sends the full list *flattened* and one that offers discovery tools instead *hierarchical*. With few tools the flattened gateways were faster. With many tools and the stronger of its two models, the hierarchical ones kept their task success, used a number of tokens that did not grow with the tool set, and were misled less often by injected tools. Kronborg offers both forms for each server, and search mode is the hierarchical one. Kronborg has not been run through GatewayBench, because its harness was not public on 25 December 2026. The numbers above are our own and measure whether the right tool is found, not whether an agent finishes its task.
+
 ## Failure tests
 
 Two replicas behind nginx with PostgreSQL, from `compose.yaml`. One client called a tool about 6 times a second for 14 seconds.
