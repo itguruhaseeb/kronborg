@@ -128,8 +128,9 @@ async fn destructive_calls_need_a_single_use_confirmation() {
     let r = g.rpc(&key, "tools/call", answer(1002, true, &state)).await.ok();
     assert!(text(&r["result"]).contains("different call"));
     let mut forged = state.clone();
-    let flip = if forged.ends_with('A') { 'B' } else { 'A' };
-    forged.replace_range(20..21, &flip.to_string());
+    // Change one character to one it certainly is not.
+    let flip = if forged.as_bytes()[20] == b'A' { "B" } else { "A" };
+    forged.replace_range(20..21, flip);
     let r = g.rpc(&key, "tools/call", answer(1001, true, &forged)).await.ok();
     assert!(text(&r["result"]).contains("not valid"));
     let r = g.rpc(&key, "tools/call", answer(1001, false, &state)).await.ok();

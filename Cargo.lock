@@ -1446,6 +1446,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "kronborg"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "arc-swap",
+ "async-stream",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "clap",
+ "dashmap",
+ "futures-util",
+ "hmac",
+ "ipnet",
+ "jsonschema",
+ "jsonwebtoken",
+ "kronborg-compiler",
+ "mime_guess",
+ "prometheus",
+ "rand",
+ "regex",
+ "reqwest",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "kronborg-compiler"
+version = "0.1.0"
+dependencies = [
+ "jsonschema",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2820,62 +2876,6 @@ dependencies = [
  "libc",
  "pin-project-lite",
  "tokio",
-]
-
-[[package]]
-name = "kronborg"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "anyhow",
- "arc-swap",
- "async-stream",
- "aws-lc-rs",
- "axum",
- "base64 0.23.1",
- "bytes",
- "chrono",
- "clap",
- "dashmap",
- "futures-util",
- "hmac",
- "ipnet",
- "jsonschema",
- "jsonwebtoken",
- "mime_guess",
- "prometheus",
- "rand",
- "regex",
- "reqwest",
- "rust-embed",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "subtle",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "kronborg-compiler",
- "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "kronborg-compiler"
-version = "0.1.0"
-dependencies = [
- "jsonschema",
- "regex",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2",
- "thiserror",
 ]
 
 [[package]]
