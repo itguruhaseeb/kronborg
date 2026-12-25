@@ -6,12 +6,13 @@
 |-|-|
 | Version | 0.1 (draft) |
 | Date | December 2026 |
-| Editor | Haseeb Mohammed Afsar ([ORCID 0009-0000-4038-1272](https://orcid.org/0009-0000-4038-1272)) |
-| Status | A proposal with a reference implementation and test vectors. It has not been submitted to any standards body. Anything here can still change before 1.0. |
+| Author and editor | Haseeb Mohammed Afsar ([ORCID 0009-0000-4038-1272](https://orcid.org/0009-0000-4038-1272)) |
+| Status | Public draft for comment, published on 25 December 2026, with a reference implementation and test vectors. Anything here can still change before 1.0. [How it changes](PROCESS.md). |
 | Reference implementation | [`crates/compiler/src/effect.rs`](../crates/compiler/src/effect.rs) (Rust), [`reference/effects.py`](reference/effects.py) (Python) |
 | Test vectors | [`vectors/effects.json`](vectors/effects.json) |
 | Schema | [`schemas/x-effect.schema.json`](schemas/x-effect.schema.json) |
 | Licence | Text: CC BY 4.0. Schema, vectors and reference code: Apache-2.0. |
+| Comments | [Open an issue](https://github.com/itguruhaseeb/kronborg/issues/new?template=standard.yml) |
 
 The words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in BCP 14 (RFC 2119, RFC 8174) when they appear in capitals.
 
@@ -37,7 +38,7 @@ What exists today falls short in the same few ways.
 
 The last number is the cost of coarse information. With one bit per tool, a host either asks too rarely or asks so often that people stop reading the prompt.
 
-**Vendor extensions.** `x-openai-isConsequential` is one boolean. Other vendors have their own keys with their own meanings. A discussion in the OpenAPI repository asked for standard metadata about operation effects, and pointed to an extension as the place to start [OAI 5255]. An Internet-Draft on APIs for agents recommends that providers "mark high-risk operations with explicit metadata" and offer a dry-run mode, and leaves the format open [Gaikwad 2026].
+**Vendor extensions.** `x-openai-isConsequential` is one boolean. Other vendors have built their own keys. Cloudflare's API description puts `x-forge-require-confirmation` on 289 of its 4,159 operations, 215 of them deletions. Its value is a sentence for a person, such as "Are you sure? This action cannot be undone." [Cloudflare]. Sentry's marks 24 of its 295 operations with `x-sentry-idempotent` [Sentry]. These show that API owners already want to say this. Each key covers one part of the question for one vendor's tools, and a program cannot learn from a sentence whether the effect can be taken back, or by which operation. A discussion in the OpenAPI repository asked for standard metadata about operation effects, and pointed to an extension as the place to start [OAI 5255]. An Internet-Draft on APIs for agents recommends that providers "mark high-risk operations with explicit metadata" and offer a dry-run mode, and leaves the format open [Gaikwad 2026].
 
 So the gap is specific. There is no small, shared, checkable way for the owner of an API to state what each operation does, at the one place every downstream tool already reads: the API description.
 
@@ -438,13 +439,34 @@ cargo test -p kronborg-compiler --test standards
 
 The OpenAPI Initiative keeps a registry of extension names. A draft entry for `x-effect` is in [`registry/x-effect.md`](registry/x-effect.md). It has not been submitted.
 
+## How to cite
+
+> H. Mohammed Afsar. "Operation Effects: an OpenAPI extension that says what an operation does." Version 0.1, December 2026. <https://github.com/itguruhaseeb/kronborg/blob/main/standards/operation-effects.md>
+
+```bibtex
+@misc{mohammedafsar2026operationeffects,
+  author       = {Mohammed Afsar, Haseeb},
+  title        = {Operation Effects: an {OpenAPI} extension that says what an operation does},
+  year         = {2026},
+  month        = dec,
+  note         = {Specification, version 0.1},
+  howpublished = {\url{https://github.com/itguruhaseeb/kronborg/blob/main/standards/operation-effects.md}}
+}
+```
+
+## Acknowledgements
+
+This draft rests on the measurements it cites. People whose proposals change it are named here, with what they contributed, as [the process](PROCESS.md) says.
+
 ## References
 
 - [Afsar 2026] H. M. Afsar. "What a random draw from the MCP registry contains, and what tool-use benchmarks contain instead." arXiv:2609.10962.
+- [Cloudflare] Cloudflare API description, `openapi.json` at commit `194ec6f`, read on 25 December 2026. <https://github.com/cloudflare/api-schemas>
 - [Gaikwad 2026] M. Gaikwad. "Design Considerations and Profile for HTTP APIs Consumed by AI Agents." Internet-Draft draft-gaikwad-agent-friendly-http-api-profile-01, June 2026. Work in progress.
 - [MCP] Model Context Protocol specification, version 2026-07-28. <https://modelcontextprotocol.io/specification/2026-07-28>
 - [OAI 5255] "Standardized operation intent/effects metadata for agent consumption." OpenAPI-Specification discussion 5255, March 2026. <https://github.com/OAI/OpenAPI-Specification/discussions/5255>
 - [OAI registry] OpenAPI Initiative Registry, extensions. <https://spec.openapis.org/registry/extension/>
 - [RFC 9110] R. Fielding, M. Nottingham, J. Reschke. "HTTP Semantics." June 2022.
+- [Sentry] Sentry API description, `openapi-derefed.json` at commit `d8e95f7`, read on 25 December 2026. <https://github.com/getsentry/sentry-api-schema>
 - [Waghmare and Sufi 2026] D. Waghmare, S. Sufi. "Can You Undo It? Reversibility Classes for AI Agent Actions." arXiv:2611.22075.
 - [Yao et al. 2026] J. Yao, Z. Yang, Z. Wang, Y. Zhou, W. Ye. "When Neither Side Confirms: Destructive Tool Approval Across MCP Servers and Hosts." arXiv:2611.02527.

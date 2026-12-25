@@ -1,0 +1,21 @@
+name: Contributor agreement
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+permissions:
+  contents: read
+
+jobs:
+  agreed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The script is read from main, not from the pull request. A pull request that edits this workflow shows it in its diff.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: main, persist-credentials: false, sparse-checkout: scripts/cla_check.py, sparse-checkout-cone-mode: false }
+      - name: The description carries the agreement line
+        run: python3 scripts/cla_check.py
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          ASSOCIATION: ${{ github.event.pull_request.author_association }}

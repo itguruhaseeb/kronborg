@@ -1,0 +1,39 @@
+name: Standards
+description: Feedback on Operation Effects (x-effect) or Tool Definition Digest, or a proposal to change one
+labels: [standard]
+body:
+  - type: markdown
+    attributes:
+      value: "How a specification changes, and how you are credited, is in [standards/PROCESS.md](https://github.com/itguruhaseeb/kronborg/blob/main/standards/PROCESS.md). A real operation or tool definition that the text handles badly is the most useful thing you can bring."
+  - type: dropdown
+    id: which
+    attributes:
+      label: "Which specification?"
+      options:
+        - "Operation Effects (x-effect)"
+        - "Tool Definition Digest"
+        - "Both, or not sure"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: "What is wrong, unclear or missing?"
+      description: "Name the section if you can."
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: "A concrete example"
+      description: "An operation from an API definition, or a tool definition, and the result you expected."
+      render: yaml
+  - type: textarea
+    id: change
+    attributes:
+      label: "What would you change?"
+  - type: input
+    id: implementation
+    attributes:
+      label: "Are you implementing it?"
+      placeholder: "Language, and a link if it is public"

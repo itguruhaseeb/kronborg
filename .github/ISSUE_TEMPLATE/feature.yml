@@ -1,0 +1,27 @@
+name: Feature or change
+description: Something the gateway should do, or do differently
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: "What are you trying to do?"
+      description: "The situation, not the solution. Which API, which agent, and what went wrong or was missing."
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: "What would help?"
+      description: "Your idea of the change, if you have one. Say if you would like to build it."
+  - type: dropdown
+    id: caution
+    attributes:
+      label: "Would this make the gateway less careful anywhere?"
+      description: "For example fewer confirmations, a wider default, or more text reaching the model. Such changes are welcome and get a closer look."
+      options:
+        - "No"
+        - "Yes"
+        - "Not sure"
+    validations:
+      required: true

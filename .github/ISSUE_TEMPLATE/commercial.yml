@@ -1,0 +1,23 @@
+name: Commercial license
+description: Ask about using Kronborg under terms other than the AGPL
+title: "Commercial license"
+labels: [commercial]
+body:
+  - type: markdown
+    attributes:
+      value: "This issue is public, so do not put anything confidential in it. Say only what kind of organization you are and how to reach you, and the maintainer will continue in private. [LICENSING.md](https://github.com/itguruhaseeb/kronborg/blob/main/LICENSING.md) explains the two licenses."
+  - type: textarea
+    id: who
+    attributes:
+      label: "Who is asking, and how can the maintainer reach you?"
+    validations:
+      required: true
+  - type: dropdown
+    id: use
+    attributes:
+      label: "What do you plan?"
+      options:
+        - "Use it inside our organization"
+        - "Offer it as a hosted service"
+        - "Build it into a product"
+        - "Something else"

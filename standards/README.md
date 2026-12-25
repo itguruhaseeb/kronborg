@@ -7,7 +7,7 @@ Two small specifications that came out of building this gateway. Each one fills 
 | [**Operation Effects**](operation-effects.md) | What does this operation do, and can it be taken back? | `x-effect` on an OpenAPI operation |
 | [**Tool Definition Digest**](tool-definition-digest.md) | Is this tool exactly the one that was approved? | `sha256:…` computed from an MCP tool definition |
 
-Both are version 0.1 drafts. Neither has been submitted to a standards body. Both have a specification, test vectors, and two implementations that were written separately and agree on every vector.
+Both are version 0.1, published on 25 December 2026 as public drafts for comment. Both have a specification, test vectors, and two implementations that were written separately and agree on every vector. The author and editor of both is Haseeb Mohammed Afsar.
 
 ## Declare, pin, prove
 
@@ -84,6 +84,8 @@ To check your own implementation, read the same files. Their format is described
 | `vectors/numbers.json` | 2,244 doubles with their ECMAScript text |
 | `reference/` | Python implementations, the vector generator, the schema check |
 | `registry/x-effect.md` | Draft entry for the OpenAPI Initiative extension registry. Not submitted. |
+| `PROCESS.md` | How a specification changes, how versions work and how contributors are credited |
+| `IMPLEMENTATIONS.md` | Implementations that pass the vectors, and how to add yours |
 | `LICENSE.md` | Licences for this directory: CC BY 4.0 for text, Apache-2.0 for the rest |
 
 ## Status and what comes next
@@ -91,8 +93,9 @@ To check your own implementation, read the same files. Their format is described
 - The names under `_meta` (`io.github.itguruhaseeb/effect` and `…/digest`) are placeholders tied to this repository. They move to neutral names if a standards body takes either proposal up.
 - `x-effect` is meant for the OpenAPI Initiative's extension registry, which accepts entries by pull request.
 - The digest is meant as input to the MCP community's work on tool identity. The MCP process asks for a sponsor from a working group before a formal proposal, so the first step there is discussion.
-- Feedback is welcome as issues in this repository.
+- Feedback is welcome through the ["Standards" issue form](https://github.com/itguruhaseeb/kronborg/issues/new?template=standard.yml). [`PROCESS.md`](PROCESS.md) says how a specification changes.
+- Implementations in other languages are wanted. [`IMPLEMENTATIONS.md`](IMPLEMENTATIONS.md) says how to get yours listed.
 
 ## Cite
 
-Until there is a paper, cite the repository (see [`CITATION.cff`](../CITATION.cff)) and name the specification and its version, for example "Operation Effects, version 0.1".
+Each specification ends with a "How to cite" section that has a plain reference and a BibTeX entry. Name the version, for example "Operation Effects, version 0.1". To cite the gateway, use [`CITATION.cff`](../CITATION.cff).

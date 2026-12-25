@@ -92,7 +92,7 @@ destructive irreversible     100    120  notifyCustomer
 $ kronborg digest tools-list.json --lock mcp.lock.json
 ```
 
-Both are version 0.1 drafts and have not been submitted to a standards body. [Read more](standards/README.md).
+Both are version 0.1, published as public drafts for comment. [Read more](standards/README.md), [say what is wrong with them](https://github.com/itguruhaseeb/kronborg/issues/new?template=standard.yml), or [implement one in your language](standards/IMPLEMENTATIONS.md).
 
 ## How it looks
 
@@ -145,9 +145,19 @@ Kronborg is young. Version 0.1 has automated tests and no production users yet. 
 | [Conformance](docs/conformance.md), [benchmarks](docs/benchmarks.md) | Evidence |
 | [Brand](docs/brand.md) | Name, logo, colours and wording |
 
+## Contributing
+
+Kronborg is new and there is room to shape it. Good places to start:
+
+- Run `kronborg lint` on an API you know and [report](https://github.com/itguruhaseeb/kronborg/issues/new/choose) where the risk or the effect is wrong.
+- Take a [`good first issue`](https://github.com/itguruhaseeb/kronborg/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or a [`help wanted`](https://github.com/itguruhaseeb/kronborg/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) issue.
+- Implement one of the [standards](standards/IMPLEMENTATIONS.md) in another language. The test vectors tell you when you are done.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the setup and how review works. [GOVERNANCE.md](GOVERNANCE.md) says how decisions are made.
+
 ## Citing
 
-Use GitHub's "Cite this repository" button or [CITATION.cff](CITATION.cff):
+Use GitHub's "Cite this repository" button or [CITATION.cff](CITATION.cff). Each [specification](standards/README.md) has its own citation at its end.
 
 ```bibtex
 @software{kronborg,

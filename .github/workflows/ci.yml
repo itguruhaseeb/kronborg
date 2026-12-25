@@ -31,6 +31,8 @@ jobs:
         working-directory: console
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Every dependency has a permissive licence
+        run: python3 scripts/licences.py --self-test && python3 scripts/licences.py
       - run: cargo test --workspace --locked
       - name: Tests on PostgreSQL
         run: cargo test -p kronborg --test '*' --locked

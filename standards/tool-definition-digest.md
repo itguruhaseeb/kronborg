@@ -6,11 +6,12 @@
 |-|-|
 | Version | 0.1 (draft) |
 | Date | December 2026 |
-| Editor | Haseeb Mohammed Afsar ([ORCID 0009-0000-4038-1272](https://orcid.org/0009-0000-4038-1272)) |
-| Status | A proposal with a reference implementation and test vectors. It has not been submitted to any standards body. Anything here can still change before 1.0. |
+| Author and editor | Haseeb Mohammed Afsar ([ORCID 0009-0000-4038-1272](https://orcid.org/0009-0000-4038-1272)) |
+| Status | Public draft for comment, published on 25 December 2026, with a reference implementation and test vectors. Anything here can still change before 1.0. [How it changes](PROCESS.md). |
 | Reference implementation | [`crates/compiler/src/digest.rs`](../crates/compiler/src/digest.rs) and [`jcs.rs`](../crates/compiler/src/jcs.rs) (Rust), [`reference/digest.py`](reference/digest.py) (Python) |
 | Test vectors | [`vectors/digests.json`](vectors/digests.json), [`vectors/numbers.json`](vectors/numbers.json) |
 | Licence | Text: CC BY 4.0. Vectors and reference code: Apache-2.0. |
+| Comments | [Open an issue](https://github.com/itguruhaseeb/kronborg/issues/new?template=standard.yml) |
 
 The words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in BCP 14 (RFC 2119, RFC 8174) when they appear in capitals.
 
@@ -177,6 +178,25 @@ python3 standards/reference/digest.py
 cargo test -p kronborg-compiler --test standards
 node standards/reference/make-vectors.mjs      # regenerates the vectors
 ```
+
+## How to cite
+
+> H. Mohammed Afsar. "Tool Definition Digest: one identifier for exactly what a client was shown when it approved a tool." Version 0.1, December 2026. <https://github.com/itguruhaseeb/kronborg/blob/main/standards/tool-definition-digest.md>
+
+```bibtex
+@misc{mohammedafsar2026tooldefinitiondigest,
+  author       = {Mohammed Afsar, Haseeb},
+  title        = {Tool Definition Digest: one identifier for exactly what a client was shown when it approved a tool},
+  year         = {2026},
+  month        = dec,
+  note         = {Specification, version 0.1},
+  howpublished = {\url{https://github.com/itguruhaseeb/kronborg/blob/main/standards/tool-definition-digest.md}}
+}
+```
+
+## Acknowledgements
+
+This draft rests on the measurements it cites. People whose proposals change it are named here, with what they contributed, as [the process](PROCESS.md) says.
 
 ## References
 

@@ -7,7 +7,7 @@ help:
 	@echo "make test        run the unit and integration tests"
 	@echo "make standards   run the test vectors of both standards against both implementations"
 	@echo "make build       build the console and a release binary"
-	@echo "make lint        formatting and clippy, as CI runs them"
+	@echo "make lint        formatting, clippy and the licences of dependencies, as CI runs them"
 
 console:
 	cd console && npm ci && npm run build
@@ -32,3 +32,4 @@ demo:
 lint:
 	cargo fmt --check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
+	python3 scripts/licences.py

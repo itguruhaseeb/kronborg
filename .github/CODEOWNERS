@@ -1,0 +1,4 @@
+# Who is asked to review a change. The last matching line wins.
+# Reviewers for single areas are added here as the project grows. See GOVERNANCE.md.
+*            @itguruhaseeb
+/standards/  @itguruhaseeb

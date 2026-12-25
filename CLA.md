@@ -18,6 +18,8 @@ Thank you for contributing to Kronborg (the "Project"), maintained by Haseeb Moh
 
 ## How to agree
 
-Add this line to the description of your first pull request:
+Tick this box in the pull request form, or add the line to the description of your pull request:
 
 > I have read and agree to the Kronborg Contributor License Agreement, version 1.0.
+
+A check on every pull request looks for it.
