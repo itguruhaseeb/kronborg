@@ -69,6 +69,9 @@ for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
   expect(`${method}: without "undo" it reads as final`, report.tools?.find((t) => t.name === "actOnThing")?.recovery, "no");
   expect(`${method}: the state offered`, likelyState(method), { POST: "add", PUT: "change", PATCH: "change", DELETE: "remove" }[method]);
 }
+expect("a POST that cancels is offered a change, not an addition", [likelyState("POST", "destructive"), likelyState("DELETE", "destructive")], ["change", "remove"]);
+({ report } = await check(yaml("POST", starter("POST", "destructive"))));
+expect("that declaration is accepted too", [report.ok, report.tools?.find((t) => t.name === "actOnThing")?.recovery], [true, "yes"]);
 
 for (const [what, text] of [["nothing", ""], ["plain words", "hello there"], ["half a document", '{"openapi": "3.1.0", "paths": {'], ["an unknown version", '{"openapi":"9.9"}']]) {
   ({ report, failure } = await check(text));

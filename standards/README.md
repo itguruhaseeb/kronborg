@@ -32,7 +32,9 @@ Each step is useful alone. An API team can adopt `x-effect` without running this
 
 ## Try it
 
-Declare effects in an API definition and see what a consumer derives:
+In a browser, with nothing to install: [Can it be undone?](https://itguruhaseeb.github.io/kronborg/) checks an API definition you paste, shows which operations change something without saying whether that can be undone, and offers a declaration to start from. The definition is not uploaded.
+
+On the command line, declare effects in an API definition and see what a consumer derives:
 
 ```bash
 kronborg lint examples/orders/openapi.json

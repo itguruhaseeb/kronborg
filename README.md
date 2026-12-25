@@ -8,6 +8,8 @@ Kronborg is a self-hosted gateway between AI agents and the systems they use. Yo
 
 It is one Rust binary with a built-in web console. It needs no other service for a single instance, and PostgreSQL for several.
 
+**Try it without installing anything:** [paste an API definition into this page](https://itguruhaseeb.github.io/kronborg/) and see which of its operations an agent could not take back. The check runs in your browser and nothing is uploaded.
+
 ![Reviewing an API update that hides instructions for the model](docs/images/review.png)
 
 *An API changed its definition and slipped in instructions for the model. The gateway kept serving the approved version, left the changed tool off, and shows the reviewer what is different.*
@@ -94,6 +96,10 @@ $ kronborg digest tools-list.json --lock mcp.lock.json
 
 Why this matters: in 2,628 public API definitions, only 195 of 13,255 delete operations (1.5%) say anything about whether the deletion can be taken back. A language model assigned those labels and no person has checked them yet. [The study, its data and its scripts](research/can-it-be-undone/README.md) are in this repository.
 
+To see it for an API of your own, open [Can it be undone?](https://itguruhaseeb.github.io/kronborg/). It runs the same check as `kronborg lint`, in the browser, and offers a declaration to start from for every operation that says nothing.
+
+[![The page checking the sample API: with nothing declared, six of ten operations say nothing about undoing; with declarations, none](docs/images/can-it-be-undone.gif)](https://itguruhaseeb.github.io/kronborg/)
+
 Both are version 0.1, published as public drafts for comment. [Read more](standards/README.md), [say what is wrong with them](https://github.com/itguruhaseeb/kronborg/issues/new?template=standard.yml), or [implement one in your language](standards/IMPLEMENTATIONS.md).
 
 ## How it looks
@@ -137,7 +143,7 @@ Kronborg is young. Version 0.1 has automated tests and no production users yet. 
 | [Publish your first API](docs/getting-started.md) | From a definition to a working agent |
 | [Governance](docs/governance.md) | Reviews, risk, declared effects, digests, drift, access rules, confirmation, audit |
 | [Standards](standards/README.md) | Operation Effects and Tool Definition Digest: specifications, vectors, reference code |
-| [Check a definition in a browser](site/README.md) | A static page that runs the compiler as WebAssembly and shows which operations change something without saying whether that can be undone. Nothing is uploaded |
+| [Check a definition in a browser](https://itguruhaseeb.github.io/kronborg/) | A page that runs the compiler as WebAssembly and shows which operations change something without saying whether that can be undone. Nothing is uploaded. [How it is built](site/README.md) |
 | [Research](research/can-it-be-undone/README.md) | "Can It Be Undone?": what 13,255 delete operations in public API definitions say about recovery, with data and scripts |
 | [Sample application](examples/orders/README.md) | The order API, and the end-to-end test that runs against any deployment |
 | [Deployment](docs/deployment.md) | Docker, Compose, Kubernetes, scaling, backup, monitoring |

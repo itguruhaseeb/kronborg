@@ -2,6 +2,8 @@
 
 ![The page checking the sample API: with nothing declared, six of ten operations say nothing about undoing; with declarations, none](../docs/images/can-it-be-undone.gif)
 
+**Live at <https://itguruhaseeb.github.io/kronborg/>.**
+
 A static page. You paste an OpenAPI definition, or drop a file, or give an address, and it shows which operations change something without saying whether that can be undone. It runs the gateway's own compiler, built as WebAssembly, in the browser. The definition is not uploaded.
 
 | File | What it is |
@@ -39,7 +41,7 @@ Measured on 25 December 2026 with Chromium on a small cloud machine: Cloudflare'
 
 ## Publishing
 
-The workflow [`site.yml`](../.github/workflows/site.yml) builds and checks the page on every change to it or to the compiler. It publishes to GitHub Pages when Pages is switched on with GitHub Actions as its source (Settings, Pages).
+The workflow [`site.yml`](../.github/workflows/site.yml) builds and checks the page on every change to it or to the compiler. It publishes to GitHub Pages, at <https://itguruhaseeb.github.io/kronborg/>, on every push to `main` that changes one of them. In a fork it publishes only when Pages is switched on with GitHub Actions as its source (Settings, Pages), and otherwise just builds and checks.
 
 A link can carry the address of a definition: `?url=https://…` loads and checks it when the page opens. The server at that address has to allow other pages to read the file, as `raw.githubusercontent.com` does. `?sample=declared` and `?sample=bare` open the two samples.
 

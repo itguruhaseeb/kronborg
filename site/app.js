@@ -338,7 +338,7 @@ function renderTool(tool) {
     more.append(list);
   }
   if (tool.recovery === "unknown" || tool.recovery === "words") {
-    const text = starter(tool.method);
+    const text = starter(tool.method, tool.risk);
     const button = el("button", { type: "button", text: "Copy" });
     button.addEventListener("click", () => copy(text, button));
     more.append(
