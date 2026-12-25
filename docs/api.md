@@ -1,0 +1,105 @@
+# Management API
+
+The console uses this API, so everything it does can be automated. Send an operator token:
+
+```bash
+curl -H "Authorization: Bearer $TOOLGANTRY_TOKEN" https://mcp.example.com/api/services
+```
+
+Requests and responses are JSON. An error has a status code and `{"error": "..."}`. Services can be named by id or identifier. Unknown fields are refused, so a typing mistake does not pass silently.
+
+| Method and path | Role | Does |
+|---|---|---|
+| `GET /api/me` | any | Who the token belongs to |
+| `GET /api/overview` | any | Totals and calls of the last 24 hours |
+| `POST /api/compile` | publisher | Compiles a definition without storing it |
+| `GET /api/services` | any | Lists services |
+| `POST /api/services` | publisher | Registers a service |
+| `GET /api/services/{id}` | any | One service with its revisions |
+| `PATCH /api/services/{id}` | publisher | Changes `name`, `owner`, `source_url` or `settings` |
+| `DELETE /api/services/{id}` | admin | Removes a service that no server uses |
+| `PUT /api/services/{id}/credential` | publisher | Stores the upstream credential |
+| `POST /api/services/{id}/revisions` | publisher | Submits a new definition |
+| `POST /api/services/{id}/edit` | publisher or reviewer | Opens a copy of the live revision for changes |
+| `POST /api/services/{id}/check` | publisher | Checks the source for changes now |
+| `GET /api/revisions` | any | Lists revisions waiting for review |
+| `GET /api/revisions/{id}` | any | Tools, findings, comparison and `content_hash` |
+| `PATCH /api/revisions/{id}` | publisher or reviewer | Changes `overrides` of a pending revision |
+| `POST /api/revisions/{id}/approve` | reviewer | Publishes it. Needs `content_hash` |
+| `POST /api/revisions/{id}/reject` | reviewer | Rejects it |
+| `GET /api/servers`, `GET /api/servers/{id}` | any | MCP servers |
+| `POST /api/servers`, `PUT /api/servers/{id}`, `DELETE /api/servers/{id}` | admin | Creates, replaces, removes |
+| `GET /api/consumers` | any | Consumers and their keys, without the secrets |
+| `POST /api/consumers`, `PUT /api/consumers/{id}`, `DELETE /api/consumers/{id}` | admin | Creates, replaces, removes |
+| `POST /api/consumers/{id}/keys` | admin | Creates a key. The response shows it once |
+| `GET /api/operators`, `POST /api/operators` | admin | Operators. The response to creating one shows its token once |
+| `DELETE /api/credentials/{id}` | admin | Revokes a key or operator token |
+| `GET /api/audit` | auditor | Audit records, newest first. Filters: `kind`, `outcome`, `q`, `before`, `limit` |
+| `GET /api/audit/verify` | auditor | Checks every signature |
+
+## From definition to endpoint
+
+This is the whole path as a script. It uses the sample API from `toolgantry demo-api`.
+
+```bash
+api() { curl -fsS -X "$1" -H "Authorization: Bearer $TOOLGANTRY_TOKEN" -H 'Content-Type: application/json' "$TOOLGANTRY_URL/api$2" ${3:+-d "$3"}; }
+
+# Register. Give source_url, or the definition itself as a string in "spec".
+service=$(api POST /services '{
+  "slug": "shop", "name": "Shop", "owner": "Commerce team",
+  "source_url": "http://127.0.0.1:9100/openapi.json",
+  "auth": {"type": "header", "name": "X-Api-Key"}, "secret": "demo-key"
+}')
+revision=$(jq -r .revision <<<"$service")
+
+# Review, then approve exactly what was read.
+api GET "/revisions/$revision" > review.json
+jq -r '.catalog.tools[] | [.risk, .name, .description] | @tsv' review.json
+api POST "/revisions/$revision/approve" "$(jq '{content_hash, note: "Checked"}' review.json)"
+
+# Give an agent a key and publish a server for it.
+consumer=$(api POST /consumers '{"slug": "copilot", "name": "Copilot", "daily_quota": 5000}' | jq -r .id)
+api POST "/consumers/$consumer/keys" '{"name": "laptop", "expires_days": 90}' | jq -r .token
+api POST /servers "$(jq -n --arg s "$(jq -r .id <<<"$service")" --arg c "consumer:$consumer" '{
+  slug: "shop", name: "Shop",
+  members: [{service_id: $s, exclude: ["deleteOrder"]}],
+  access: [{subject: $c, max_risk: "write"}],
+  rate_per_minute: 120
+}')"
+```
+
+## Shapes
+
+**Upstream sign-in** (`auth`), with the secret given separately:
+
+```json
+{"type": "none"}
+{"type": "bearer"}
+{"type": "basic"}
+{"type": "header", "name": "X-Api-Key"}
+{"type": "query", "name": "api_key"}
+{"type": "client_credentials", "token_url": "https://...", "client_id": "...", "scope": "..."}
+```
+
+For `basic`, the secret is `user:password`.
+
+**Overrides** of a revision, by tool name:
+
+```json
+{"overrides": {"searchOrders": {"risk": "read"}, "deleteOrder": {"enabled": false}, "getOrder": {"description": "..."}}}
+```
+
+**MCP server:**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `slug`, `name` | | The endpoint is `/mcp/<slug>` |
+| `instructions` | empty | Sent to clients when they connect |
+| `members` | none | `service_id`, with `include` and `exclude` name patterns |
+| `access` | none | [Access rules](governance.md#access-rules) |
+| `mode` | `direct` | `search` shows two tools instead of all |
+| `prefix_names` | `true` | Start tool names with the service. Can be off when there is one member |
+| `confirm_at` | `destructive` | Lowest risk that asks a person. `null` never asks |
+| `redact` | `["credential", "financial"]` | Also `personal` |
+| `rate_per_minute` | `0` | Per caller. `0` is unlimited |
+| `enabled` | `true` | |

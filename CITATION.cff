@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+message: "If you use Toolgantry in your research, please cite it as below."
+title: "Toolgantry: a governed gateway from organizational APIs to Model Context Protocol servers"
+abstract: >-
+  Toolgantry is a self-hosted gateway that compiles API definitions (OpenAPI,
+  Swagger, HAR recordings) and upstream Model Context Protocol (MCP) servers
+  into catalogs of tools for language model agents. Tool definitions are
+  treated as untrusted input: each version is classified by risk, scanned for
+  injected instructions, reviewed, and pinned by a content hash before any
+  agent sees it. At run time the gateway enforces access rules, human
+  confirmation, argument validation, quotas and response masking, and records
+  every call in a tamper-evident log. The repository includes the benchmarks
+  and conformance runs reported in its documentation.
+type: software
+authors:
+  - given-names: Haseeb
+    family-names: "Mohammed Afsar"
+    orcid: "https://orcid.org/0009-0000-4038-1272"
+    alias: itguruhaseeb
+repository-code: "https://github.com/itguruhaseeb/toolgantry"
+url: "https://github.com/itguruhaseeb/toolgantry"
+license: AGPL-3.0-only
+version: 0.1.0
+keywords:
+  - Model Context Protocol
+  - MCP
+  - API gateway
+  - large language models
+  - agent security
+  - tool poisoning
+  - governance

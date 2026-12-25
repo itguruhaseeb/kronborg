@@ -50,6 +50,7 @@ services:
   demo-api:
     profiles: [demo]
     image: ${TOOLGANTRY_IMAGE:-ghcr.io/itguruhaseeb/toolgantry:latest}
+    build: .
     command: [demo-api, --listen, "0.0.0.0:9100"]
     healthcheck: { disable: true }
     networks:
