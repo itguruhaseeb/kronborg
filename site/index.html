@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https:; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Can it be undone? Check an API definition in your browser | Kronborg</title>
+<meta name="description" content="Paste an OpenAPI definition and see which operations change something without saying whether that can be undone. The check runs in your browser. Nothing is uploaded.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Can it be undone? Check an API definition">
+<meta property="og:description" content="See which operations of an API change something without saying whether that can be undone. Runs in your browser. Nothing is uploaded.">
+<meta property="og:image" content="https://itguruhaseeb.github.io/kronborg/social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="https://github.com/itguruhaseeb/kronborg"><img src="logo.svg" width="28" height="28" alt="">Kronborg</a>
+  <nav aria-label="Project">
+    <a href="https://github.com/itguruhaseeb/kronborg/blob/main/standards/operation-effects.md">The standard</a>
+    <a href="https://github.com/itguruhaseeb/kronborg/tree/main/research/can-it-be-undone">The study</a>
+    <a href="https://github.com/itguruhaseeb/kronborg">GitHub</a>
+  </nav>
+</header>
+
+<main>
+  <section class="intro">
+    <h1>Can it be undone?</h1>
+    <p class="lede">An AI agent that calls your API knows what the definition says and nothing more. Paste a definition to see which operations change something without saying whether that can be taken back.</p>
+  </section>
+
+  <form class="panel pad" id="form">
+    <div class="field">
+      <label for="source">API definition</label>
+      <small id="source-hint">OpenAPI 3 or Swagger 2 in JSON or YAML, or a HAR recording. You can also drop a file here.</small>
+      <textarea id="source" rows="8" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="source-hint privacy"></textarea>
+      <p class="loaded" id="loaded" hidden></p>
+    </div>
+    <div class="actions">
+      <button class="primary" type="submit" id="check">Check</button>
+      <button type="button" id="pick">Choose a file</button>
+      <input type="file" id="file" hidden accept=".json,.yaml,.yml,.har,.txt,application/json,application/yaml,text/yaml,text/plain">
+      <span class="spring"></span>
+      <button type="button" class="quiet" data-sample="declared">Try a sample</button>
+      <button type="button" class="quiet" data-sample="bare">The same sample with nothing declared</button>
+    </div>
+    <div class="field">
+      <label for="url">Or load it from an address</label>
+      <div class="pair">
+        <input id="url" type="url" inputmode="url" autocomplete="off" placeholder="https://raw.githubusercontent.com/…/openapi.yaml">
+        <button type="button" id="load">Load and check</button>
+      </div>
+    </div>
+    <p class="note" id="privacy">The check runs in this page. Your definition is not uploaded. The page contacts another server only when you load an address, and then only that address.</p>
+  </form>
+
+  <p id="status" role="status" aria-live="polite" hidden></p>
+
+  <section id="result" aria-live="off" hidden></section>
+
+  <section class="panel pad prose" aria-labelledby="say-h">
+    <h2 id="say-h">How a definition can say it</h2>
+    <p>An operation states its effect with <code>x-effect</code>, an extension to OpenAPI that any tool is free to read. This one says that the call removes data and that <code>restoreOrder</code> brings it back for 30 days:</p>
+    <pre><code>paths:
+  /orders/{id}:
+    delete:
+      operationId: deleteOrder
+      x-effect:
+        state: remove
+        undo:
+          by: restore
+          operationId: restoreOrder
+          within: P30D</code></pre>
+    <p>With that in the definition, a program can tell an operation it may let an agent try from one that needs a person to agree first. <a href="https://github.com/itguruhaseeb/kronborg/blob/main/standards/operation-effects.md">Operation Effects, version 0.1</a> is a public draft with a JSON Schema, test vectors and two implementations. Comments and other implementations are welcome.</p>
+    <p><a href="https://github.com/itguruhaseeb/kronborg">Kronborg</a> is an open source gateway that reads these declarations when it turns an API into tools for agents. This page runs the same check that the gateway runs when you register an API.</p>
+  </section>
+
+  <section class="panel pad prose" aria-labelledby="study-h">
+    <h2 id="study-h">How common is the gap?</h2>
+    <p>In 2,628 public API definitions, 195 of 13,255 delete operations (1.5%) say anything about whether the deletion can be taken back, and those come from 39 of 298 providers. A language model assigned those labels, and no person has checked them yet. <a href="https://github.com/itguruhaseeb/kronborg/tree/main/research/can-it-be-undone">The study, its data and its scripts</a> are public.</p>
+  </section>
+</main>
+
+<footer class="foot">
+  <p>Kronborg is free software under the AGPL, version 3. The text of the standard is under CC BY 4.0. This page sets no cookies and loads no analytics.</p>
+  <p><a href="https://github.com/itguruhaseeb/kronborg/issues/new/choose">Report a wrong result</a></p>
+</footer>
+<div id="tip" role="presentation" hidden></div>
+</body>
+</html>

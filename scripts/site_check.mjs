@@ -1,0 +1,80 @@
+// Checks the built page without a browser: loads the page's own worker script, hands it definitions
+// and compares what comes back.
+//   node scripts/site_check.mjs [directory]     the default directory is target/site
+import { readFile } from "node:fs/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import path from "node:path";
+import vm from "node:vm";
+
+const root = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const site = path.resolve(process.argv[2] || path.join(root, "target/site"));
+const { starter, likelyState } = await import(pathToFileURL(path.join(site, "declare.js")).href);
+
+/** Runs worker.js as the browser would, with files in place of the network. */
+async function check(text) {
+  const code = await readFile(path.join(site, "worker.js"), "utf8");
+  return new Promise((resolve, reject) => {
+    const self = { location: { href: pathToFileURL(path.join(site, "worker.js")).href }, postMessage: resolve };
+    const fetch = async (url) => new Response(await readFile(fileURLToPath(url)), { headers: { "content-type": "application/wasm" } });
+    vm.runInNewContext(code, { self, fetch, WebAssembly, TextEncoder, TextDecoder, URL, Uint8Array, Number, BigInt, String, JSON });
+    self.onmessage({ data: text }).catch(reject);
+  });
+}
+
+let failed = 0;
+function expect(what, got, want) {
+  const same = JSON.stringify(got) === JSON.stringify(want);
+  if (!same) failed += 1;
+  console.log(`${same ? "ok  " : "FAIL"} ${what}${same ? "" : `: got ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`}`);
+}
+const counts = (r) => Object.fromEntries(["nothing", "yes", "partly", "no", "unknown"].map((k) => [k, r.counts[`recovery_${k}`] || 0]));
+
+const sample = await readFile(path.join(site, "sample.json"), "utf8");
+let { report, failure } = await check(sample);
+expect("the worker answers", failure, undefined);
+expect("the sample is read", [report.ok, report.title, report.operations], [true, "Northwind Orders", 10]);
+expect("the sample states every effect", counts(report), { nothing: 4, yes: 2, partly: 1, no: 3, unknown: 0 });
+
+const bare = JSON.parse(sample);
+for (const item of Object.values(bare.paths)) for (const op of Object.values(item)) if (op && typeof op === "object") delete op["x-effect"];
+({ report } = await check(JSON.stringify(bare)));
+expect("the sample with nothing declared", counts(report), { nothing: 3, yes: 0, partly: 0, no: 0, unknown: 7 });
+
+// The declaration the page offers has to be one the compiler accepts, as written and with "undo" removed.
+const yaml = (method, declaration) => `openapi: 3.0.3
+info: { title: Things, version: "1" }
+paths:
+  /things/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    ${method.toLowerCase()}:
+      operationId: actOnThing
+      summary: Act on a thing
+${declaration.replace(/^/gm, "      ")}
+      responses: { "200": { description: OK } }
+    get:
+      operationId: nameOfThatOperation
+      summary: Stands in for the operation that takes it back
+      responses: { "200": { description: OK } }
+`;
+for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+  const full = starter(method);
+  ({ report } = await check(yaml(method, full)));
+  const tool = report.tools?.find((t) => t.name === "actOnThing");
+  expect(`${method}: the offered declaration is accepted`, [report.ok, tool?.recovery, tool?.findings.length], [true, "yes", 0]);
+  const without = full.split("\n").slice(0, 2).join("\n");
+  ({ report } = await check(yaml(method, without)));
+  expect(`${method}: without "undo" it reads as final`, report.tools?.find((t) => t.name === "actOnThing")?.recovery, "no");
+  expect(`${method}: the state offered`, likelyState(method), { POST: "add", PUT: "change", PATCH: "change", DELETE: "remove" }[method]);
+}
+
+for (const [what, text] of [["nothing", ""], ["plain words", "hello there"], ["half a document", '{"openapi": "3.1.0", "paths": {'], ["an unknown version", '{"openapi":"9.9"}']]) {
+  ({ report, failure } = await check(text));
+  expect(`${what} is refused with a reason`, [failure, report?.ok, typeof report?.error], [undefined, false, "string"]);
+}
+
+if (failed) {
+  console.error(`${failed} ${failed === 1 ? "check" : "checks"} failed.`);
+  process.exit(1);
+}
+console.log("The page's checker works.");

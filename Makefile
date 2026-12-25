@@ -1,5 +1,5 @@
 # Shortcuts. Each target is one or two plain commands you can also run by hand.
-.PHONY: help build console test standards e2e demo lint
+.PHONY: help build console test standards e2e demo lint site
 
 help:
 	@echo "make demo        run the gateway with a sample API and sample data, and print how to sign in"
@@ -8,6 +8,7 @@ help:
 	@echo "make standards   run the test vectors of both standards against both implementations"
 	@echo "make build       build the console and a release binary"
 	@echo "make lint        formatting, clippy and the licences of dependencies, as CI runs them"
+	@echo "make site        build and check the page that checks an API definition in a browser (target/site)"
 
 console:
 	cd console && npm ci && npm run build
@@ -33,3 +34,7 @@ lint:
 	cargo fmt --check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 	python3 scripts/licences.py
+
+site:
+	scripts/site.sh
+	node scripts/site_check.mjs

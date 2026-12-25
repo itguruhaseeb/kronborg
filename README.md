@@ -137,6 +137,7 @@ Kronborg is young. Version 0.1 has automated tests and no production users yet. 
 | [Publish your first API](docs/getting-started.md) | From a definition to a working agent |
 | [Governance](docs/governance.md) | Reviews, risk, declared effects, digests, drift, access rules, confirmation, audit |
 | [Standards](standards/README.md) | Operation Effects and Tool Definition Digest: specifications, vectors, reference code |
+| [Check a definition in a browser](site/README.md) | A static page that runs the compiler as WebAssembly and shows which operations change something without saying whether that can be undone. Nothing is uploaded |
 | [Research](research/can-it-be-undone/README.md) | "Can It Be Undone?": what 13,255 delete operations in public API definitions say about recovery, with data and scripts |
 | [Sample application](examples/orders/README.md) | The order API, and the end-to-end test that runs against any deployment |
 | [Deployment](docs/deployment.md) | Docker, Compose, Kubernetes, scaling, backup, monitoring |

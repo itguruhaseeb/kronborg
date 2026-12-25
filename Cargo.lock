@@ -1502,6 +1502,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kronborg-playground"
+version = "0.1.0"
+dependencies = [
+ "kronborg-compiler",
+ "serde_json",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

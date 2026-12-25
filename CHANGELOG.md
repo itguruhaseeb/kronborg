@@ -2,6 +2,10 @@
 
 This project follows [semantic versioning](https://semver.org). Before 1.0, a minor version can contain breaking changes, which are listed here.
 
+## Unreleased
+
+- A page that checks an API definition in a browser (`site/`). It runs the compiler as WebAssembly, so the definition is not uploaded, and shows which operations change something without saying whether that can be undone. `make site` builds and checks it, and a workflow publishes it to GitHub Pages once Pages is switched on
+
 ## 0.1.0, 2026-12-25
 
 First version.

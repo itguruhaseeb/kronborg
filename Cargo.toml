@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/compiler", "crates/server"]
+members = ["crates/compiler", "crates/playground", "crates/server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,6 +22,15 @@ lto = "thin"
 codegen-units = 4
 strip = true
 panic = "unwind"
+
+# For the page that runs the compiler in a browser: as small as it gets.
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
 
 [profile.dev]
 debug = "line-tables-only"

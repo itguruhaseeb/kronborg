@@ -1,0 +1,17 @@
+[package]
+name = "kronborg-playground"
+description = "The compiler's check of an API definition as WebAssembly, for the page that runs it in a browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kronborg-compiler = { path = "../compiler", version = "0.1.0" }
+serde_json.workspace = true
