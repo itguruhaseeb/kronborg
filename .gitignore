@@ -4,3 +4,5 @@ node_modules/
 /console/dist/
 *.db
 .env
+__pycache__/
+*.pyc
