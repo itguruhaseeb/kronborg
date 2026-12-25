@@ -32,7 +32,7 @@ async fn roles_limit_what_operators_can_do() {
         let r = g.api_as(who, method, path, body).await;
         assert_eq!(r.status, want, "{method} {path}: {}", r.body);
     }
-    for bad in ["", "tgo_wrong", "nonsense"] {
+    for bad in ["", "kbo_wrong", "nonsense"] {
         assert_eq!(g.api_as(bad, "GET", "/services", Value::Null).await.status, 401);
     }
     // A consumer key is not an operator token.
@@ -133,10 +133,10 @@ async fn credentials_stay_with_the_host_they_were_stored_for() {
     let g = start().await;
     let (svc, key) = g.ready(json!({})).await;
     // Pointing the service at another host is a reviewed change, and even then the credential stays behind.
-    let other = toolgantry::demo::Demo::default();
-    let url = serve(toolgantry::demo::router(other.clone())).await;
+    let other = kronborg::demo::Demo::default();
+    let url = serve(kronborg::demo::router(other.clone())).await;
     let r = g
-        .api("POST", &format!("/services/{svc}/revisions"), json!({ "spec": toolgantry::demo::spec(1).to_string(), "base_url": url }))
+        .api("POST", &format!("/services/{svc}/revisions"), json!({ "spec": kronborg::demo::spec(1).to_string(), "base_url": url }))
         .await
         .ok();
     let id = r["revision"].as_str().unwrap();
@@ -165,8 +165,8 @@ async fn secrets_never_come_back() {
     }
     all += &g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok().to_string();
     assert!(
-        !all.contains("demo-key") && !all.contains(ADMIN) && !all.contains("tgk_")
-            || all.matches("tgk_").count() == all.matches("…").count() - 1,
+        !all.contains("demo-key") && !all.contains(ADMIN) && !all.contains("kbk_")
+            || all.matches("kbk_").count() == all.matches("…").count() - 1,
         "only shortened hints may appear"
     );
     let rows = g.app.db.secrets().await.unwrap();
@@ -183,7 +183,7 @@ async fn private_addresses_are_refused_by_default() {
         .api(
             "POST",
             "/services",
-            json!({ "slug": "x", "name": "X", "spec": toolgantry::demo::spec(1).to_string(), "base_url": "http://169.254.169.254" }),
+            json!({ "slug": "x", "name": "X", "spec": kronborg::demo::spec(1).to_string(), "base_url": "http://169.254.169.254" }),
         )
         .await;
     assert_eq!(r.status, 400);
@@ -258,7 +258,7 @@ async fn replicas_converge() {
     let g = start().await;
     let (_, key) = g.ready(json!({})).await;
     let second = replica(&g.url, &g.db, &[]).await;
-    let url = serve(toolgantry::app::router(second)).await;
+    let url = serve(kronborg::app::router(second)).await;
     let status = async || {
         g.http
             .post(format!("{url}/mcp/ops"))
@@ -288,10 +288,10 @@ async fn console_sessions_need_the_custom_header() {
     assert_eq!(get.status(), 200);
     let post = |h: bool| {
         let r = g.http.post(format!("{}/consumers", g.api)).header("cookie", &c).json(&json!({ "slug": "c", "name": "C" }));
-        if h { r.header("x-toolgantry-console", "1") } else { r }.send()
+        if h { r.header("x-kronborg-console", "1") } else { r }.send()
     };
     assert_eq!(post(false).await.unwrap().status(), 403);
     assert_eq!(post(true).await.unwrap().status(), 201);
-    let r = g.http.post(format!("{}/session", g.api)).json(&json!({ "token": "tgo_nope" })).send().await.unwrap();
+    let r = g.http.post(format!("{}/session", g.api)).json(&json!({ "token": "kbo_nope" })).send().await.unwrap();
     assert_eq!(r.status(), 401);
 }

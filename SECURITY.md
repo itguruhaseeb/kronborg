@@ -12,4 +12,4 @@ Only the latest release gets security fixes.
 
 ## Scope
 
-The [threat model](docs/security.md) says what Toolgantry is meant to protect against, and what it is not. Getting around one of the listed protections is a vulnerability, even if it needs an unusual setup.
+The [threat model](docs/security.md) says what Kronborg is meant to protect against, and what it is not. Getting around one of the listed protections is a vulnerability, even if it needs an unusual setup.

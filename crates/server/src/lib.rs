@@ -1,4 +1,4 @@
-//! The Toolgantry gateway. `main.rs` is the command line; tests drive this crate directly.
+//! The Kronborg gateway. `main.rs` is the command line; tests drive this crate directly.
 
 pub mod admin;
 pub mod app;

@@ -14,10 +14,10 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use kronborg_compiler::{Catalog, Risk};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use toolgantry_compiler::{Catalog, Risk};
 
 pub struct ApiError(StatusCode, String);
 
@@ -55,7 +55,7 @@ fn conflict(m: impl Into<String>) -> ApiError {
     ApiError(StatusCode::CONFLICT, m.into())
 }
 
-const COOKIE: &str = "toolgantry_session";
+const COOKIE: &str = "kronborg_session";
 const SESSION_SECONDS: i64 = 8 * 3600;
 
 fn cookie(headers: &HeaderMap) -> Option<&str> {
@@ -83,8 +83,8 @@ impl FromRequestParts<App> for Operator {
                     return Err(deny("The session has expired. Sign in again."));
                 }
                 // A cross-site form can send cookies but cannot set this header.
-                if parts.method != Method::GET && !parts.headers.contains_key("x-toolgantry-console") {
-                    return Err(ApiError(StatusCode::FORBIDDEN, "The X-Toolgantry-Console header is missing.".into()));
+                if parts.method != Method::GET && !parts.headers.contains_key("x-kronborg-console") {
+                    return Err(ApiError(StatusCode::FORBIDDEN, "The X-Kronborg-Console header is missing.".into()));
                 }
                 v["token"].as_str().unwrap_or_default().to_string()
             }
@@ -211,7 +211,7 @@ async fn preview_compile(op: Operator, Json(b): Json<Definition>) -> Api {
 
 /// Large documents take a moment, so they compile off the async threads.
 async fn compile(spec: String) -> Result<Catalog, ApiError> {
-    tokio::task::spawn_blocking(move || toolgantry_compiler::compile(&spec))
+    tokio::task::spawn_blocking(move || kronborg_compiler::compile(&spec))
         .await
         .map_err(|e| ApiError::from(anyhow::Error::from(e)))?
         .map_err(|e| bad(format!("The definition cannot be used: {e}.")))
@@ -379,7 +379,7 @@ async fn create_service(State(app): State<App>, op: Operator, Json(b): Json<NewS
                 bad(format!("The MCP server could not be read. {e}"))
             })?;
             let get = |k: &str| info[k].as_str().unwrap_or_default().to_string();
-            let c = toolgantry_compiler::mcp::catalog(&get("name"), &get("version"), &tools);
+            let c = kronborg_compiler::mcp::catalog(&get("name"), &get("version"), &tools);
             if c.tools.is_empty() {
                 return Err(bad("The MCP server lists no usable tools."));
             }
@@ -660,7 +660,7 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
             return Err(bad(format!("The API definition declares no effect for {name}, so there is nothing to accept.")));
         }
         if let Some(d) = &o.description
-            && (d.chars().count() > 4_000 || d.chars().any(toolgantry_compiler::analyze::is_invisible))
+            && (d.chars().count() > 4_000 || d.chars().any(kronborg_compiler::analyze::is_invisible))
         {
             return Err(bad("A description can have up to 4000 visible characters."));
         }
@@ -946,7 +946,7 @@ pub async fn issue(
     expires_at: Option<String>,
     token: Option<String>,
 ) -> anyhow::Result<(Credential, String)> {
-    let prefix = if matches!(holder, Holder::Operator { .. }) { "tgo" } else { "tgk" };
+    let prefix = if matches!(holder, Holder::Operator { .. }) { "kbo" } else { "kbk" };
     let token = token.unwrap_or_else(|| new_token(prefix));
     let c = Credential {
         id: new_id("key"),

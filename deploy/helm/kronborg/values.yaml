@@ -9,11 +9,11 @@ imagePullSecrets: []
 publicUrl: https://mcp.example.com
 
 # A secret you create, with the keys database-url, master-key and bootstrap-token:
-#   kubectl create secret generic toolgantry \
-#     --from-literal=database-url=postgres://user:password@host/toolgantry \
+#   kubectl create secret generic kronborg \
+#     --from-literal=database-url=postgres://user:password@host/kronborg \
 #     --from-literal=master-key="$(openssl rand -base64 32)" \
-#     --from-literal=bootstrap-token="tgo_$(openssl rand -hex 24)"
-existingSecret: toolgantry
+#     --from-literal=bootstrap-token="kbo_$(openssl rand -hex 24)"
+existingSecret: kronborg
 
 oidc:
   issuers: []
@@ -42,7 +42,7 @@ resources:
 # Needs a secret holding an operator token with the auditor role, because /metrics is not public.
 serviceMonitor:
   enabled: false
-  tokenSecret: { name: toolgantry-metrics, key: token }
+  tokenSecret: { name: kronborg-metrics, key: token }
 nodeSelector: {}
 tolerations: []
 affinity: {}

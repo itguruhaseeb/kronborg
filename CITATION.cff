@@ -1,8 +1,8 @@
 cff-version: 1.2.0
-message: "If you use Toolgantry in your research, please cite it as below."
-title: "Toolgantry: a governed gateway from organizational APIs to Model Context Protocol servers"
+message: "If you use Kronborg in your research, please cite it as below."
+title: "Kronborg: a governed gateway from organizational APIs to Model Context Protocol servers"
 abstract: >-
-  Toolgantry is a self-hosted gateway that compiles API definitions (OpenAPI,
+  Kronborg is a self-hosted gateway that compiles API definitions (OpenAPI,
   Swagger, HAR recordings) and upstream Model Context Protocol (MCP) servers
   into catalogs of tools for language model agents. Tool definitions are
   treated as untrusted input: each version is classified by risk, scanned for

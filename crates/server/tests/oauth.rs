@@ -100,12 +100,12 @@ async fn operators_can_sign_in_with_a_token_for_the_management_audience() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
     let api = format!("{}/api", g.url);
-    let t = idp.token(json!({ "aud": api, "groups": ["toolgantry-publisher"] }));
+    let t = idp.token(json!({ "aud": api, "groups": ["kronborg-publisher"] }));
     let me = g.api_as(&t, "GET", "/me", Value::Null).await.ok();
     assert_eq!(me["roles"], json!(["publisher"]));
     assert_eq!(g.api_as(&t, "GET", "/audit", Value::Null).await.status, 403);
     let t = idp.token(json!({ "aud": api, "groups": ["other"] }));
     assert_eq!(g.api_as(&t, "GET", "/me", Value::Null).await.status, 401);
-    let t = idp.token(json!({ "aud": format!("{}/mcp/ops", g.url), "groups": ["toolgantry-admin"] }));
+    let t = idp.token(json!({ "aud": format!("{}/mcp/ops", g.url), "groups": ["kronborg-admin"] }));
     assert_eq!(g.api_as(&t, "GET", "/me", Value::Null).await.status, 401);
 }

@@ -1,11 +1,11 @@
 // Calls a gateway filled by scripts/demo.py through the official TypeScript SDK, in both protocol eras.
-// npm install @modelcontextprotocol/client; node typescript_client.mjs http://127.0.0.1:8080/mcp/support tgk_...
+// npm install @modelcontextprotocol/client; node typescript_client.mjs http://127.0.0.1:8080/mcp/support kbk_...
 import assert from "node:assert/strict";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 
 const [url, key] = process.argv.slice(2);
 for (const mode of ["auto", "legacy"]) {
-  const client = new Client({ name: "toolgantry-test", version: "1.0.0" }, { capabilities: { elicitation: { form: {} } }, versionNegotiation: { mode } });
+  const client = new Client({ name: "kronborg-test", version: "1.0.0" }, { capabilities: { elicitation: { form: {} } }, versionNegotiation: { mode } });
   let asked = 0;
   client.setRequestHandler("elicitation/create", async () => {
     asked++;

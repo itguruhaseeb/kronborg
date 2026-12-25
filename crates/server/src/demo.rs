@@ -343,6 +343,6 @@ mod tests {
     fn the_example_file_is_the_definition_the_sample_api_serves() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/orders/openapi.json");
         let file: Value = serde_json::from_str(&std::fs::read_to_string(path).expect(path)).expect("JSON");
-        assert_eq!(file, spec(1), "regenerate it with: toolgantry demo-api --print-definition > examples/orders/openapi.json");
+        assert_eq!(file, spec(1), "regenerate it with: kronborg demo-api --print-definition > examples/orders/openapi.json");
     }
 }

@@ -2,8 +2,8 @@
 
 mod common;
 use common::*;
+use kronborg_compiler::{digest, effect};
 use serde_json::{Value, json};
-use toolgantry_compiler::{digest, effect};
 
 /// The tools one endpoint lists for a caller, by name.
 async fn listed(g: &Gateway, slug: &str, key: &str) -> serde_json::Map<String, Value> {

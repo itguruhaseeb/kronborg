@@ -1,5 +1,5 @@
 [package]
-name = "toolgantry-compiler"
+name = "kronborg-compiler"
 description = "Compiles OpenAPI documents and HAR recordings into governed MCP tool definitions"
 version.workspace = true
 edition.workspace = true

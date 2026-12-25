@@ -1,5 +1,5 @@
+use kronborg_compiler::*;
 use serde_json::{Value, json};
-use toolgantry_compiler::*;
 
 fn doc(paths: Value, components: Value) -> String {
     json!({ "openapi": "3.0.3", "info": { "title": "T", "version": "1" }, "paths": paths, "components": components }).to_string()
@@ -221,12 +221,12 @@ fn garbage_is_an_error_not_a_panic() {
 
 #[test]
 fn yaml_oddities() {
-    let v = toolgantry_compiler::parse("200: ok\ntrue: 1\nbig: 18446744073709552000\nneg: -5\nf: 1.5\nn: ~\nt: !x [1, a]\n").unwrap();
+    let v = kronborg_compiler::parse("200: ok\ntrue: 1\nbig: 18446744073709552000\nneg: -5\nf: 1.5\nn: ~\nt: !x [1, a]\n").unwrap();
     assert_eq!(
         v,
         serde_json::json!({ "200": "ok", "true": 1, "big": 18446744073709552000.0, "neg": -5, "f": 1.5, "n": null, "t": [1, "a"] })
     );
-    assert!(toolgantry_compiler::parse("? [a]\n: 1\n").is_err());
+    assert!(kronborg_compiler::parse("? [a]\n: 1\n").is_err());
 }
 
 /// Large APIs link most of their types to each other. The result must stay bounded and still be a valid schema.
@@ -244,7 +244,7 @@ fn densely_linked_types_stay_bounded() {
     let spec = serde_json::json!({ "openapi": "3.1.0", "info": { "title": "t", "version": "1" }, "servers": [{ "url": "https://x.test" }],
         "components": { "schemas": schemas }, "paths": { "/a": { "post": { "operationId": "a",
             "requestBody": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/T1" } } } } } } } });
-    let c = toolgantry_compiler::compile(&spec.to_string()).unwrap();
+    let c = kronborg_compiler::compile(&spec.to_string()).unwrap();
     assert!(c.tools[0].est_tokens < 60_000, "{}", c.tools[0].est_tokens);
     jsonschema::validator_for(&c.tools[0].input_schema).unwrap();
 }

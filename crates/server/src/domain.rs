@@ -1,8 +1,8 @@
 //! What the gateway stores. Every type here is a JSON document in the database.
 
+use kronborg_compiler::{Catalog, CatalogDiff, DataClass, Risk, Severity, Tool};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use toolgantry_compiler::{Catalog, CatalogDiff, DataClass, Risk, Severity, Tool};
 
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -161,7 +161,7 @@ impl Revision {
     /// Covers everything a reviewer approves. Approving needs the hash that was reviewed.
     pub fn content_hash(&self) -> String {
         let v = serde_json::json!([self.base_url, self.catalog_hash, self.overrides]);
-        crate::crypto::token_hash(&toolgantry_compiler::canonical(&v))
+        crate::crypto::token_hash(&kronborg_compiler::canonical(&v))
     }
 
     /// Tools with a high-severity finding stay off until a reviewer turns them on.

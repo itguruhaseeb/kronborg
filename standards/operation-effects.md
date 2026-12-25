@@ -431,7 +431,7 @@ Each vector has an `id`, the HTTP `method`, the `declaration`, and what to `expe
 
 ```bash
 python3 standards/reference/effects.py standards/vectors/effects.json
-cargo test -p toolgantry-compiler --test standards
+cargo test -p kronborg-compiler --test standards
 ```
 
 ## 14. Registration

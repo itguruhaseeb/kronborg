@@ -20,11 +20,12 @@ function SignIn({ onDone }: { onDone: () => void }) {
           if (await run(() => api("POST", "/session", { token }))) onDone();
         }}
       >
-        <img src="/logo.svg" alt="" width="44" height="44" />
-        <h1>Toolgantry</h1>
+        <img src="/logo.svg" alt="" width="52" height="52" />
+        <h1>Kronborg</h1>
+        <p className="motto">Nothing passes undeclared.</p>
         <p className="note">Sign in with an operator token. The first one is printed in the gateway's log when it starts with an empty database.</p>
         <Field label="Operator token">
-          <input type="password" autoComplete="current-password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="tgo_…" required autoFocus />
+          <input type="password" autoComplete="current-password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="kbo_…" required autoFocus />
         </Field>
         <Problem text={error} />
         <button type="submit" className="primary" disabled={busy}>
@@ -181,8 +182,8 @@ function App() {
     <div className="shell">
       <nav>
         <a className="brand" href="#/">
-          <img src="/logo.svg" alt="" width="26" height="26" />
-          Toolgantry
+          <img src="/logo.svg" alt="" width="28" height="28" />
+          Kronborg
         </a>
         <ul>
           {NAV.filter(([, , roles]) => !roles.length || me.roles.some((r) => r === "admin" || roles.includes(r))).map(([p, l]) => (

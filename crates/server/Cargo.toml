@@ -1,5 +1,5 @@
 [package]
-name = "toolgantry"
+name = "kronborg"
 description = "Self-hosted MCP gateway: register an API, review the tools it becomes, publish them to agents"
 version.workspace = true
 edition.workspace = true
@@ -9,11 +9,11 @@ repository.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "toolgantry"
+name = "kronborg"
 path = "src/main.rs"
 
 [dependencies]
-toolgantry-compiler = { path = "../compiler", version = "0.1.0" }
+kronborg-compiler = { path = "../compiler", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true

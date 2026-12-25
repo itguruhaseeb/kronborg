@@ -124,8 +124,8 @@ A lock file fixes the definitions a deployment expects, so that a change shows u
 `tools` maps each tool name to its digest. A checker compares a `tools/list` answer with the lock file and reports tools that are new, changed or removed. The command line tool in this repository does this for any MCP server:
 
 ```bash
-toolgantry digest tools-list.json --write-lock mcp.lock.json    # record
-toolgantry digest tools-list.json --lock mcp.lock.json          # check, exits 1 on any difference
+kronborg digest tools-list.json --write-lock mcp.lock.json    # record
+kronborg digest tools-list.json --lock mcp.lock.json          # check, exits 1 on any difference
 ```
 
 ### 5.4 Intermediaries
@@ -174,7 +174,7 @@ The expected values come from V8, because RFC 8785 defines canonical JSON by ref
 
 ```bash
 python3 standards/reference/digest.py
-cargo test -p toolgantry-compiler --test standards
+cargo test -p kronborg-compiler --test standards
 node standards/reference/make-vectors.mjs      # regenerates the vectors
 ```
 

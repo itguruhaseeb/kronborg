@@ -9,7 +9,7 @@ You need Rust 1.90 or later and Node.js 22 or later.
 ```bash
 (cd console && npm ci && npm run build)
 cargo install --path crates/server
-toolgantry serve
+kronborg serve
 ```
 
 The first start creates `./data`, prints an administrator token once, and serves the console at <http://127.0.0.1:8080>. Save the token.
@@ -17,10 +17,10 @@ The first start creates `./data`, prints an administrator token once, and serves
 By default the gateway refuses to call private addresses. If your API runs on this machine or an internal network, allow that network:
 
 ```bash
-TOOLGANTRY_EGRESS_ALLOW=127.0.0.0/8,10.20.0.0/16 toolgantry serve
+KRONBORG_EGRESS_ALLOW=127.0.0.0/8,10.20.0.0/16 kronborg serve
 ```
 
-To try this without an API of your own, run `toolgantry demo-api` in another terminal. Its definition is at `http://127.0.0.1:9100/openapi.json`, and its key is `demo-key` in the header `X-Api-Key`.
+To try this without an API of your own, run `kronborg demo-api` in another terminal. Its definition is at `http://127.0.0.1:9100/openapi.json`, and its key is `demo-key` in the header `X-Api-Key`.
 
 ## 2. Register the API
 
@@ -51,7 +51,7 @@ Nothing is live yet. Open the revision and check, for each tool, what agents wil
 Preview the result without a gateway, for example in a pull request check:
 
 ```bash
-toolgantry lint openapi.yaml
+kronborg lint openapi.yaml
 ```
 
 It exits with status 1 on a high-severity finding.
@@ -74,7 +74,7 @@ Choose **Consumers**, create one, and create a key for it. The key is shown once
     "orders": {
       "type": "http",
       "url": "http://127.0.0.1:8080/mcp/orders",
-      "headers": { "Authorization": "Bearer tgk_..." }
+      "headers": { "Authorization": "Bearer kbk_..." }
     }
   }
 }
@@ -87,8 +87,8 @@ Every call now appears in **Audit log**.
 Submit each new version of a definition for review from the API's own pipeline:
 
 ```bash
-export TOOLGANTRY_URL=https://mcp.example.com TOOLGANTRY_TOKEN=tgo_...   # publisher role
-toolgantry push --service orders --note "Release 4.2" openapi.yaml
+export KRONBORG_URL=https://mcp.example.com KRONBORG_TOKEN=kbo_...   # publisher role
+kronborg push --service orders --note "Release 4.2" openapi.yaml
 ```
 
 The service is created if it does not exist. Add `--base-url https://orders.example.com` if the definition names no server. The submission waits for a reviewer like any other change.

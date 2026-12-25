@@ -9,7 +9,7 @@
 //! let spec = r#"{"openapi":"3.1.0","info":{"title":"Pets","version":"1"},
 //!   "paths":{"/pets/{id}":{"get":{"operationId":"getPet","summary":"Fetch one pet",
 //!   "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}}]}}}}"#;
-//! let catalog = toolgantry_compiler::compile(spec).unwrap();
+//! let catalog = kronborg_compiler::compile(spec).unwrap();
 //! assert_eq!(catalog.tools[0].name, "getPet");
 //! ```
 

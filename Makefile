@@ -21,7 +21,7 @@ test:
 standards:
 	python3 standards/reference/effects.py standards/vectors/effects.json
 	python3 standards/reference/digest.py
-	cargo test -p toolgantry-compiler --test standards --locked
+	cargo test -p kronborg-compiler --test standards --locked
 
 e2e:
 	scripts/local.sh e2e

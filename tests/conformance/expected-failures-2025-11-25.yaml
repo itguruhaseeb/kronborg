@@ -1,4 +1,4 @@
-# Scenarios of the official suite that Toolgantry does not pass at 2025-11-25, and why.
+# Scenarios of the official suite that Kronborg does not pass at 2025-11-25, and why.
 server:
   # Resources, prompts, completion and logging are not proxied yet.
   - logging-set-level

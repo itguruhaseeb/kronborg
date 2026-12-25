@@ -6,7 +6,7 @@ you point it at an API of your own, and to check a deployment after you set one 
 
 | File | What it is |
 |---|---|
-| [`openapi.json`](openapi.json) | The API definition, with an [`x-effect`](../../standards/operation-effects.md) declaration on each of its ten operations. A test keeps it identical to what `toolgantry demo-api` serves. |
+| [`openapi.json`](openapi.json) | The API definition, with an [`x-effect`](../../standards/operation-effects.md) declaration on each of its ten operations. A test keeps it identical to what `kronborg demo-api` serves. |
 | [`e2e.py`](e2e.py) | The end-to-end test: 58 checks, standard library only. |
 
 ## Run it
@@ -25,7 +25,7 @@ Against a deployment, for example the Compose stack with two replicas and Postgr
 
 ```sh
 docker compose --profile demo up -d
-examples/orders/e2e.py --url http://localhost:8080 --token "$TOOLGANTRY_BOOTSTRAP_TOKEN" \
+examples/orders/e2e.py --url http://localhost:8080 --token "$KRONBORG_BOOTSTRAP_TOKEN" \
     --api http://172.31.250.10:9100 --api-direct http://127.0.0.1:9100
 ```
 
@@ -39,7 +39,7 @@ Ten operations over four orders and three customers. They were chosen so that th
 alone gives the wrong answer for several of them:
 
 ```console
-$ toolgantry lint examples/orders/openapi.json
+$ kronborg lint examples/orders/openapi.json
 Northwind Orders 1.0.0: 10 tools, about 955 tokens
 RISK        EFFECT       QUALITY TOKENS  NAME
 read        read             100    103  listOrders

@@ -41,15 +41,15 @@ impl Metrics {
             g
         };
         Self {
-            calls: counter("toolgantry_tool_calls_total", "Tool calls by outcome.", &["server", "service", "tool", "outcome"]),
-            call_seconds: histogram("toolgantry_tool_call_seconds", "Tool call time, including the upstream.", &["server"]),
-            upstream_seconds: histogram("toolgantry_upstream_seconds", "Time spent waiting for upstreams.", &["service"]),
-            requests: counter("toolgantry_mcp_requests_total", "MCP requests.", &["method", "era", "status"]),
-            auth_failures: counter("toolgantry_auth_failures_total", "Rejected credentials.", &["plane"]),
-            redactions: counter("toolgantry_redactions_total", "Values masked in responses.", &["class"]),
-            config_epoch: gauge("toolgantry_config_epoch", "Configuration version this replica serves."),
-            config_age: gauge("toolgantry_config_age_seconds", "Seconds since this replica last confirmed its configuration."),
-            pending_revisions: gauge("toolgantry_pending_revisions", "Revisions waiting for review."),
+            calls: counter("kronborg_tool_calls_total", "Tool calls by outcome.", &["server", "service", "tool", "outcome"]),
+            call_seconds: histogram("kronborg_tool_call_seconds", "Tool call time, including the upstream.", &["server"]),
+            upstream_seconds: histogram("kronborg_upstream_seconds", "Time spent waiting for upstreams.", &["service"]),
+            requests: counter("kronborg_mcp_requests_total", "MCP requests.", &["method", "era", "status"]),
+            auth_failures: counter("kronborg_auth_failures_total", "Rejected credentials.", &["plane"]),
+            redactions: counter("kronborg_redactions_total", "Values masked in responses.", &["class"]),
+            config_epoch: gauge("kronborg_config_epoch", "Configuration version this replica serves."),
+            config_age: gauge("kronborg_config_age_seconds", "Seconds since this replica last confirmed its configuration."),
+            pending_revisions: gauge("kronborg_pending_revisions", "Revisions waiting for review."),
             registry,
         }
     }

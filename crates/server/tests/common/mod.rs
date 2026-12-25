@@ -2,12 +2,12 @@
 #![allow(dead_code)]
 
 use clap::Parser;
+use kronborg::demo::{self, Demo};
+use kronborg::state::App;
+use kronborg::{app, config::Config};
 use serde_json::{Value, json};
-use toolgantry::demo::{self, Demo};
-use toolgantry::state::App;
-use toolgantry::{app, config::Config};
 
-pub const ADMIN: &str = "tgo_test-administrator-token-0123456789abcdef";
+pub const ADMIN: &str = "kbo_test-administrator-token-0123456789abcdef";
 pub const MODERN: &str = "2026-07-28";
 
 #[derive(Parser)]

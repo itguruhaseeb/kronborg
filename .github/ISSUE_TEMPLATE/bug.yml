@@ -14,5 +14,5 @@ body:
     validations: { required: true }
   - type: input
     id: version
-    attributes: { label: Version, placeholder: Output of toolgantry --version }
+    attributes: { label: Version, placeholder: Output of kronborg --version }
     validations: { required: true }

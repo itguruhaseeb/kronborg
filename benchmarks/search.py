@@ -2,7 +2,7 @@
 """Measures search mode on GitHub's and Slack's APIs: context saved, and how often search finds the right tool.
 
     scripts/fetch-definitions.sh /tmp/specs
-    benchmarks/search.py --token tgo_... --specs /tmp/specs [--url http://127.0.0.1:8080]
+    benchmarks/search.py --token kbo_... --specs /tmp/specs [--url http://127.0.0.1:8080]
 
 The questions are written the way a person would ask. The GitHub set was used while tuning the
 ranking; the Slack set was not. They are small, so read the result as an indication, not a precise score.

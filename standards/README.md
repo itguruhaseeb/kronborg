@@ -33,7 +33,7 @@ Each step is useful alone. An API team can adopt `x-effect` without running this
 Declare effects in an API definition and see what a consumer derives:
 
 ```bash
-toolgantry lint examples/orders/openapi.json
+kronborg lint examples/orders/openapi.json
 ```
 
 ```text
@@ -56,8 +56,8 @@ RISK is what the gateway applies and EFFECT is the class the definition declares
 Compute digests for any MCP server's tools, and fail a build when one changes:
 
 ```bash
-toolgantry digest tools-list.json --write-lock mcp.lock.json
-toolgantry digest tools-list.json --lock mcp.lock.json
+kronborg digest tools-list.json --write-lock mcp.lock.json
+kronborg digest tools-list.json --lock mcp.lock.json
 ```
 
 ## Check an implementation
@@ -65,7 +65,7 @@ toolgantry digest tools-list.json --lock mcp.lock.json
 ```bash
 python3 standards/reference/effects.py standards/vectors/effects.json   # 50 declarations
 python3 standards/reference/digest.py                                   # 19 definitions, 4 refusals, 2,244 numbers
-cargo test -p toolgantry-compiler --test standards                      # the same files against the Rust code
+cargo test -p kronborg-compiler --test standards                      # the same files against the Rust code
 python3 standards/reference/schema.py                                   # the JSON Schema against the vectors (needs jsonschema)
 node standards/reference/make-vectors.mjs                               # regenerate the digest and number vectors with V8
 ```

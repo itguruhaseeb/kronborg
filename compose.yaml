@@ -7,29 +7,29 @@ services:
   postgres:
     image: postgres:18-alpine
     environment:
-      POSTGRES_USER: toolgantry
+      POSTGRES_USER: kronborg
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
     volumes: [postgres:/var/lib/postgresql]
     networks: [backend]
     restart: unless-stopped
     healthcheck:
-      test: [CMD, pg_isready, -U, toolgantry]
+      test: [CMD, pg_isready, -U, kronborg]
       interval: 5s
       retries: 10
 
   gateway:
-    image: ${TOOLGANTRY_IMAGE:-ghcr.io/itguruhaseeb/toolgantry:latest}
+    image: ${KRONBORG_IMAGE:-ghcr.io/itguruhaseeb/toolgantry:latest}
     build: .
     deploy:
       replicas: 2
     environment:
-      TOOLGANTRY_DATABASE_URL: postgres://toolgantry:${POSTGRES_PASSWORD}@postgres/toolgantry
-      TOOLGANTRY_MASTER_KEY: ${TOOLGANTRY_MASTER_KEY:?set it in .env}
-      TOOLGANTRY_BOOTSTRAP_TOKEN: ${TOOLGANTRY_BOOTSTRAP_TOKEN:?set it in .env}
-      TOOLGANTRY_PUBLIC_URL: ${TOOLGANTRY_PUBLIC_URL:-http://localhost:8080}
-      TOOLGANTRY_OIDC_ISSUERS: ${TOOLGANTRY_OIDC_ISSUERS:-}
-      TOOLGANTRY_EGRESS_ALLOW: ${TOOLGANTRY_EGRESS_ALLOW:-172.31.250.10/32}
-      TOOLGANTRY_LOG_JSON: "true"
+      KRONBORG_DATABASE_URL: postgres://kronborg:${POSTGRES_PASSWORD}@postgres/kronborg
+      KRONBORG_MASTER_KEY: ${KRONBORG_MASTER_KEY:?set it in .env}
+      KRONBORG_BOOTSTRAP_TOKEN: ${KRONBORG_BOOTSTRAP_TOKEN:?set it in .env}
+      KRONBORG_PUBLIC_URL: ${KRONBORG_PUBLIC_URL:-http://localhost:8080}
+      KRONBORG_OIDC_ISSUERS: ${KRONBORG_OIDC_ISSUERS:-}
+      KRONBORG_EGRESS_ALLOW: ${KRONBORG_EGRESS_ALLOW:-172.31.250.10/32}
+      KRONBORG_LOG_JSON: "true"
     depends_on:
       postgres: { condition: service_healthy }
     networks: [frontend, backend, upstream]
@@ -40,7 +40,7 @@ services:
 
   proxy:
     image: nginx:1.29-alpine
-    ports: ["${TOOLGANTRY_PORT:-8080}:8080"]
+    ports: ["${KRONBORG_PORT:-8080}:8080"]
     volumes: ["./deploy/nginx.conf:/etc/nginx/nginx.conf:ro"]
     depends_on:
       gateway: { condition: service_healthy }
@@ -49,7 +49,7 @@ services:
 
   demo-api:
     profiles: [demo]
-    image: ${TOOLGANTRY_IMAGE:-ghcr.io/itguruhaseeb/toolgantry:latest}
+    image: ${KRONBORG_IMAGE:-ghcr.io/itguruhaseeb/toolgantry:latest}
     build: .
     command: [demo-api, --listen, "0.0.0.0:9100"]
     # Reachable from this machine only, so that the end-to-end test can look at what really happened.

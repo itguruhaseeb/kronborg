@@ -5,10 +5,10 @@
 //! one that merely mentions the same words.
 
 use crate::state::Exposed;
+use kronborg_compiler::Tool;
+use kronborg_compiler::analyze::words;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use toolgantry_compiler::Tool;
-use toolgantry_compiler::analyze::words;
 
 /// Word counts of one tool, computed once when it is published.
 pub struct Index {

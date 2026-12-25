@@ -64,7 +64,7 @@ A declaration is a claim by the author of the description. The specification set
 
 Specification, JSON Schema, test vectors and two implementations: <https://github.com/itguruhaseeb/toolgantry/tree/main/standards>
 
-Used by: Toolgantry.
+Used by: Kronborg.
 {% endcapture %}
 
 {% capture example %}

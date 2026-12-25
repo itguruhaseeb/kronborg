@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # Runs the official MCP conformance suite against a gateway with a fixture server behind it.
-# Usage: tests/conformance/run.sh [path to the toolgantry binary]
+# Usage: tests/conformance/run.sh [path to the kronborg binary]
 # Exits with an error when a scenario outside expected-failures.yaml fails, or when a listed one starts to pass.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-bin=${1:-$here/../../target/debug/toolgantry}
+bin=${1:-$here/../../target/debug/kronborg}
 out=${OUT:-$(mktemp -d)}
 mkdir -p "$out"
 suite=${CONFORMANCE:-npx --yes @modelcontextprotocol/conformance@0.2.0}
 export NO_PROXY=127.0.0.1
 gw=http://127.0.0.1:18080
-token=tgo_conformance-run-only-0123456789abcdef
+token=kbo_conformance-run-only-0123456789abcdef
 trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
 
 node "$here/fixture.mjs" 19200 &
-TOOLGANTRY_LISTEN=127.0.0.1:18080 TOOLGANTRY_PUBLIC_URL=$gw TOOLGANTRY_DATA_DIR=$out/data \
-  TOOLGANTRY_BOOTSTRAP_TOKEN=$token TOOLGANTRY_EGRESS_ALLOW=127.0.0.0/8 "$bin" serve >"$out/gateway.log" 2>&1 &
+KRONBORG_LISTEN=127.0.0.1:18080 KRONBORG_PUBLIC_URL=$gw KRONBORG_DATA_DIR=$out/data \
+  KRONBORG_BOOTSTRAP_TOKEN=$token KRONBORG_EGRESS_ALLOW=127.0.0.0/8 "$bin" serve >"$out/gateway.log" 2>&1 &
 for url in $gw/readyz http://127.0.0.1:19200; do
   for _ in $(seq 50); do curl -s -o /dev/null "$url" && break || sleep 0.2; done
 done

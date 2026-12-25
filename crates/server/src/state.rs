@@ -16,12 +16,12 @@ use crate::metrics::Metrics;
 use crate::upstream::ServiceRuntime;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use kronborg_compiler::{Risk, Tool, diff, openapi::shorten};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tokio::sync::watch;
-use toolgantry_compiler::{Risk, Tool, diff, openapi::shorten};
 
 pub struct Inner {
     pub config: Config,
@@ -97,7 +97,7 @@ pub struct Snapshot {
 
 /// The name agents see. The service prefix keeps two services' `search` tools apart.
 pub fn exposed_name(service: &str, tool: &str) -> String {
-    shorten(&format!("{}_{tool}", service.replace('-', "_")), toolgantry_compiler::openapi::MAX_NAME)
+    shorten(&format!("{}_{tool}", service.replace('-', "_")), kronborg_compiler::openapi::MAX_NAME)
 }
 
 impl Snapshot {
@@ -241,9 +241,9 @@ fn expose(name: String, tool: Arc<Tool>, service: Arc<LiveService>, undo: Option
     });
     // A declaration reaches clients only once the tool's risk agrees with it.
     if let Some(e) = tool.effect_in_force() {
-        listing["_meta"][toolgantry_compiler::effect::META_KEY] = e.meta(undo.as_deref());
+        listing["_meta"][kronborg_compiler::effect::META_KEY] = e.meta(undo.as_deref());
     }
-    let digest = toolgantry_compiler::digest::stamp(&mut listing);
+    let digest = kronborg_compiler::digest::stamp(&mut listing);
     let index = crate::search::Index::new(&tool);
     Exposed { name, tool, service, listing, digest, index, validator: OnceLock::new() }
 }

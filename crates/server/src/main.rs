@@ -1,12 +1,16 @@
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
+use kronborg::{app, config::Config, demo};
+use kronborg_compiler::Severity;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use toolgantry::{app, config::Config, demo};
-use toolgantry_compiler::Severity;
 
 #[derive(Parser)]
-#[command(name = "toolgantry", version, about = "Self-hosted MCP gateway")]
+#[command(
+    name = "kronborg",
+    version,
+    about = "Kronborg: the gateway between AI agents and your organization's APIs. Nothing passes undeclared."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -47,7 +51,7 @@ enum Command {
     },
     /// Check that a local gateway answers. Used as the container health check.
     Healthcheck {
-        #[arg(long, env = "TOOLGANTRY_LISTEN", default_value = "127.0.0.1:8080")]
+        #[arg(long, env = "KRONBORG_LISTEN", default_value = "127.0.0.1:8080")]
         listen: String,
     },
 }
@@ -58,10 +62,10 @@ struct Push {
     /// The service's identifier. It is created if it does not exist.
     #[arg(long)]
     service: String,
-    #[arg(long, env = "TOOLGANTRY_URL")]
+    #[arg(long, env = "KRONBORG_URL")]
     url: String,
     /// An operator token with the publisher role.
-    #[arg(long, env = "TOOLGANTRY_TOKEN", hide_env_values = true)]
+    #[arg(long, env = "KRONBORG_TOKEN", hide_env_values = true)]
     token: String,
     #[arg(long, default_value = "")]
     base_url: String,
@@ -140,7 +144,7 @@ async fn signal() {
 
 fn lint(file: &PathBuf, as_json: bool) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
-    let c = toolgantry_compiler::compile(&text)?;
+    let c = kronborg_compiler::compile(&text)?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&c)?);
     } else {
@@ -172,8 +176,8 @@ fn lint(file: &PathBuf, as_json: bool) -> anyhow::Result<()> {
 const DIGEST_VERSION: &str = "0.1";
 
 fn digest(file: &PathBuf, lock: Option<&PathBuf>, write_lock: Option<&PathBuf>) -> anyhow::Result<()> {
+    use kronborg_compiler::digest;
     use std::collections::BTreeMap;
-    use toolgantry_compiler::digest;
     let text = if file.as_os_str() == "-" {
         std::io::read_to_string(std::io::stdin())?
     } else {
@@ -182,7 +186,7 @@ fn digest(file: &PathBuf, lock: Option<&PathBuf>, write_lock: Option<&PathBuf>) 
     // A server may answer as an event stream. The answer is then the last `data:` line.
     let body =
         text.lines().rev().find_map(|l| l.strip_prefix("data:")).filter(|_| !text.trim_start().starts_with(['{', '['])).unwrap_or(&text);
-    let v = toolgantry_compiler::jcs::parse_strict(body).map_err(|e| anyhow::anyhow!("the input has no digest: {e}"))?;
+    let v = kronborg_compiler::jcs::parse_strict(body).map_err(|e| anyhow::anyhow!("the input has no digest: {e}"))?;
     let tools = [v.pointer("/result/tools"), v.get("tools"), Some(&v)]
         .into_iter()
         .flatten()

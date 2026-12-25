@@ -1,6 +1,6 @@
 """Calls a gateway filled by scripts/demo.py through the official Python SDK, in both protocol eras.
 
-pip install "mcp>=2.4"; python tests/clients/python_client.py http://127.0.0.1:8080/mcp/support tgk_...
+pip install "mcp>=2.4"; python tests/clients/python_client.py http://127.0.0.1:8080/mcp/support kbk_...
 """
 
 import asyncio

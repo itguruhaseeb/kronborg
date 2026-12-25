@@ -33,7 +33,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - name: Tests on PostgreSQL
-        run: cargo test -p toolgantry --test '*' --locked
+        run: cargo test -p kronborg --test '*' --locked
         env: { TEST_POSTGRES_URL: "postgres://postgres:test@127.0.0.1:5432" }
       - name: MCP conformance
         run: cargo build --locked && tests/conformance/run.sh
@@ -45,7 +45,7 @@ jobs:
           "$RUNNER_TEMP/schema/bin/python" standards/reference/schema.py
       - name: End to end, with the sample API
         run: scripts/local.sh e2e
-        env: { BIN: target/debug/toolgantry }
+        env: { BIN: target/debug/kronborg }
 
   image:
     runs-on: ubuntu-latest
@@ -53,10 +53,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - run: docker build -t toolgantry .
+      - run: docker build -t kronborg .
       - name: The container starts and reports healthy
         run: |
-          docker run -d --name gateway --read-only --cap-drop ALL -v data:/data toolgantry
+          docker run -d --name gateway --read-only --cap-drop ALL -v data:/data kronborg
           for _ in $(seq 30); do [ "$(docker inspect -f '{{.State.Health.Status}}' gateway)" = healthy ] && exit 0; sleep 1; done
           docker logs gateway; exit 1
-      - run: helm lint deploy/helm/toolgantry && helm template deploy/helm/toolgantry > /dev/null
+      - run: helm lint deploy/helm/kronborg && helm template deploy/helm/kronborg > /dev/null

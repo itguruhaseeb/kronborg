@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Fills a gateway with sample data: two services, a published server, two consumers and some traffic.
 
-    toolgantry demo-api &
-    TOOLGANTRY_EGRESS_ALLOW=127.0.0.0/8 toolgantry serve &
-    scripts/demo.py --token tgo_... [--url http://127.0.0.1:8080] [--api http://127.0.0.1:9100]
+    kronborg demo-api &
+    KRONBORG_EGRESS_ALLOW=127.0.0.0/8 kronborg serve &
+    scripts/demo.py --token kbo_... [--url http://127.0.0.1:8080] [--api http://127.0.0.1:9100]
 
 Uses only the standard library. Prints the agent key it creates.
 """

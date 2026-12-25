@@ -2,7 +2,7 @@
 
 Version 1.0
 
-Thank you for contributing to Toolgantry (the "Project"), maintained by Haseeb Mohammed Afsar (the "Maintainer"). This agreement states the rights you give with a contribution. You keep the copyright to your work.
+Thank you for contributing to Kronborg (the "Project"), maintained by Haseeb Mohammed Afsar (the "Maintainer"). This agreement states the rights you give with a contribution. You keep the copyright to your work.
 
 **1. Definitions.** "You" means the person or legal entity making this agreement. "Contribution" means any work, including changes to existing work, that You intentionally submit to the Project for inclusion, in any form, unless You clearly mark it "Not a Contribution".
 
@@ -20,4 +20,4 @@ Thank you for contributing to Toolgantry (the "Project"), maintained by Haseeb M
 
 Add this line to the description of your first pull request:
 
-> I have read and agree to the Toolgantry Contributor License Agreement, version 1.0.
+> I have read and agree to the Kronborg Contributor License Agreement, version 1.0.

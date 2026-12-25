@@ -4,8 +4,8 @@ use anyhow::{Context, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
+use kronborg_compiler::hex;
 use sha2::{Digest, Sha256};
-use toolgantry_compiler::hex;
 
 /// Keys derived from the master key, one per purpose.
 #[derive(Clone)]
@@ -27,7 +27,7 @@ fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
 
 impl Keys {
     pub fn new(master: &[u8; 32]) -> Self {
-        let derive = |label: &str| hmac(master, format!("toolgantry/v1/{label}").as_bytes());
+        let derive = |label: &str| hmac(master, format!("kronborg/v1/{label}").as_bytes());
         Self { aead: Aes256Gcm::new_from_slice(&derive("seal")).expect("32-byte key"), audit: derive("audit"), digest: derive("digest") }
     }
 

@@ -14,10 +14,10 @@ Replicas keep no state of their own. MCP 2026-07-28 has no sessions and the gate
 ## Container
 
 ```bash
-docker build -t toolgantry .
-docker run -d --name toolgantry -p 8080:8080 -v toolgantry:/data \
-  -e TOOLGANTRY_PUBLIC_URL=http://localhost:8080 toolgantry
-docker logs toolgantry    # shows the first administrator token, once
+docker build -t kronborg .
+docker run -d --name kronborg -p 8080:8080 -v kronborg:/data \
+  -e KRONBORG_PUBLIC_URL=http://localhost:8080 kronborg
+docker logs kronborg    # shows the first administrator token, once
 ```
 
 The image is about 21 MB compressed, has no shell, and runs as user 65532. It works with a read-only root file system and no capabilities. Behind a company mirror, pass `--build-arg NODE_IMAGE=`, `RUST_IMAGE=` and `RUNTIME_IMAGE=`.
@@ -26,23 +26,23 @@ The image is about 21 MB compressed, has no shell, and runs as user 65532. It wo
 
 `compose.yaml` runs two replicas behind nginx with PostgreSQL. Copy `.env.example` to `.env`, fill in the three secrets and run `docker compose up -d --build`. Scale with `--scale gateway=4`.
 
-Put TLS in front of it before real use, and set `TOOLGANTRY_PUBLIC_URL` to the `https://` address.
+Put TLS in front of it before real use, and set `KRONBORG_PUBLIC_URL` to the `https://` address.
 
 ## Kubernetes
 
 ```bash
-kubectl create secret generic toolgantry \
-  --from-literal=database-url='postgres://user:password@host/toolgantry' \
+kubectl create secret generic kronborg \
+  --from-literal=database-url='postgres://user:password@host/kronborg' \
   --from-literal=master-key="$(openssl rand -base64 32)" \
-  --from-literal=bootstrap-token="tgo_$(openssl rand -hex 24)"
+  --from-literal=bootstrap-token="kbo_$(openssl rand -hex 24)"
 
-helm install toolgantry deploy/helm/toolgantry \
-  --set image.repository=registry.example.com/toolgantry \
+helm install kronborg deploy/helm/kronborg \
+  --set image.repository=registry.example.com/kronborg \
   --set publicUrl=https://mcp.example.com \
   --set ingress.enabled=true --set ingress.host=mcp.example.com
 ```
 
-The chart sets probes, a disruption budget, and a restricted security context. Autoscaling and a Prometheus `ServiceMonitor` are options in [values.yaml](../deploy/helm/toolgantry/values.yaml). The chart is linted and rendered in tests. It has not been run on a live cluster yet.
+The chart sets probes, a disruption budget, and a restricted security context. Autoscaling and a Prometheus `ServiceMonitor` are options in [values.yaml](../deploy/helm/kronborg/values.yaml). The chart is linted and rendered in tests. It has not been run on a live cluster yet.
 
 ## The load balancer
 
@@ -67,13 +67,13 @@ These were tested on the Compose deployment by calling a tool several times a se
 |---|---|
 | `/healthz` | Liveness |
 | `/readyz` | Readiness |
-| `/metrics` | Prometheus. Needs an operator token unless `TOOLGANTRY_PUBLIC_METRICS=true` |
+| `/metrics` | Prometheus. Needs an operator token unless `KRONBORG_PUBLIC_METRICS=true` |
 
 Useful alerts:
 
-- `toolgantry_config_age_seconds > 30`: a replica cannot read its configuration.
-- `toolgantry_pending_revisions > 0` for a day: a change waits for review.
-- A rise in `toolgantry_auth_failures_total`, or in `toolgantry_tool_calls_total` with `outcome="denied"`.
+- `kronborg_config_age_seconds > 30`: a replica cannot read its configuration.
+- `kronborg_pending_revisions > 0` for a day: a change waits for review.
+- A rise in `kronborg_auth_failures_total`, or in `kronborg_tool_calls_total` with `outcome="denied"`.
 
 The gateway passes on `traceparent`, or starts a trace, and records the trace id with each call. It does not export spans itself.
 

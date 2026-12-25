@@ -5,12 +5,12 @@ use crate::limits::Verdict;
 use crate::redact::{Redactor, class_name};
 use crate::state::{App, Caller, Exposed, LiveServer};
 use crate::upstream;
+use kronborg_compiler::{DataClass, analyze, canonical};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
-use toolgantry_compiler::{DataClass, analyze, canonical};
 
 pub struct Request<'a> {
     pub server: &'a Arc<LiveServer>,
@@ -113,7 +113,7 @@ impl Drop for Recorder<'_> {
 
 /// Continues the client's trace, or starts one. Returns the header for the upstream and the trace id.
 fn trace(incoming: Option<&str>) -> (String, String) {
-    let hex = toolgantry_compiler::hex;
+    let hex = kronborg_compiler::hex;
     let span = hex(&crate::crypto::random_bytes::<8>());
     let parts: Vec<&str> = incoming.unwrap_or_default().split('-').collect();
     let valid =
@@ -331,7 +331,7 @@ async fn confirm(
             tool: tool.name.clone(),
             digest: digest.clone(),
             expires: now + CONFIRM_SECONDS,
-            nonce: toolgantry_compiler::hex(&crate::crypto::random_bytes::<16>()),
+            nonce: kronborg_compiler::hex(&crate::crypto::random_bytes::<16>()),
         };
         Confirmed::Ask(app.keys.seal("confirmation", &serde_json::to_vec(&c).expect("plain struct")))
     };

@@ -1,7 +1,7 @@
 //! Compiles every definition in a directory: `SPEC_DIR=/tmp/specs cargo test --release --test real_definitions -- --nocapture`.
 //! scripts/fetch-definitions.sh downloads the set used in docs/benchmarks.md.
 
-use toolgantry_compiler::{Risk, compile};
+use kronborg_compiler::{Risk, compile};
 
 #[test]
 fn compiles_published_definitions() {

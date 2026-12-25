@@ -284,7 +284,7 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn info(&self) -> Value {
-        json!({ "name": format!("toolgantry/{}", self.server.server.slug), "title": self.server.server.name,
+        json!({ "name": format!("kronborg/{}", self.server.server.slug), "title": self.server.server.name,
                 "version": env!("CARGO_PKG_VERSION") })
     }
 

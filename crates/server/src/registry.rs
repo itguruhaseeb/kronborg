@@ -6,9 +6,9 @@ use crate::domain::*;
 use crate::egress::origin;
 use crate::state::{App, secret_context};
 use crate::upstream;
+use kronborg_compiler::{Catalog, diff};
 use serde_json::json;
 use std::collections::BTreeMap;
-use toolgantry_compiler::{Catalog, diff};
 
 /// The stored credential and the origin it is bound to.
 pub async fn stored_secret(app: &App, service_id: &str) -> anyhow::Result<Option<(String, String)>> {
@@ -30,7 +30,7 @@ pub async fn fetch(app: &App, svc: &Service, base_url: &str) -> anyhow::Result<(
             let auth = if usable.is_some() { &svc.auth } else { &UpstreamAuth::None };
             let (info, tools) = upstream::fetch_tools(app, base_url, auth, usable).await?;
             let get = |k: &str| info[k].as_str().unwrap_or_default().to_string();
-            let c = toolgantry_compiler::mcp::catalog(&get("name"), &get("version"), &tools);
+            let c = kronborg_compiler::mcp::catalog(&get("name"), &get("version"), &tools);
             anyhow::ensure!(!c.tools.is_empty(), "the MCP server lists no usable tools");
             Ok((c, base_url.to_string()))
         }
@@ -38,7 +38,7 @@ pub async fn fetch(app: &App, svc: &Service, base_url: &str) -> anyhow::Result<(
             anyhow::ensure!(!svc.source_url.is_empty(), "this service has no source URL; upload the definition instead");
             let creds = secret.as_ref().map(|(s, bound)| (&svc.auth, s.as_str(), bound.as_str()));
             let (found, text) = upstream::fetch_definition(app, &svc.source_url, creds).await?;
-            Ok((toolgantry_compiler::compile(&text)?, found))
+            Ok((kronborg_compiler::compile(&text)?, found))
         }
     }
 }

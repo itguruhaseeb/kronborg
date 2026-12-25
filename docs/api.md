@@ -3,7 +3,7 @@
 The console uses this API, so everything it does can be automated. Send an operator token:
 
 ```bash
-curl -H "Authorization: Bearer $TOOLGANTRY_TOKEN" https://mcp.example.com/api/services
+curl -H "Authorization: Bearer $KRONBORG_TOKEN" https://mcp.example.com/api/services
 ```
 
 Requests and responses are JSON. An error has a status code and `{"error": "..."}`. Services can be named by id or identifier. Unknown fields are refused, so a typing mistake does not pass silently.
@@ -39,10 +39,10 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 
 ## From definition to endpoint
 
-This is the whole path as a script. It uses the sample API from `toolgantry demo-api`.
+This is the whole path as a script. It uses the sample API from `kronborg demo-api`.
 
 ```bash
-api() { curl -fsS -X "$1" -H "Authorization: Bearer $TOOLGANTRY_TOKEN" -H 'Content-Type: application/json' "$TOOLGANTRY_URL/api$2" ${3:+-d "$3"}; }
+api() { curl -fsS -X "$1" -H "Authorization: Bearer $KRONBORG_TOKEN" -H 'Content-Type: application/json' "$KRONBORG_URL/api$2" ${3:+-d "$3"}; }
 
 # Register. Give source_url, or the definition itself as a string in "spec".
 service=$(api POST /services '{

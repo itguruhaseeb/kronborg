@@ -145,7 +145,7 @@ pub fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
 /// Authenticates a caller of `/mcp/<slug>`.
 pub async fn caller(cfg: &Config, oidc: &Oidc, snap: &Snapshot, slug: &str, token: Option<&str>) -> Result<Caller, AuthError> {
     let Some(token) = token else { return Err(AuthError::Missing) };
-    if token.starts_with("tgk_") {
+    if token.starts_with("kbk_") {
         let c = snap.credentials.get(&token_hash(token)).filter(|c| c.active());
         let Some(Credential { holder: Holder::Consumer { consumer_id }, .. }) = c else {
             return Err(AuthError::Invalid("the API key is unknown, expired or revoked".into()));
@@ -195,7 +195,7 @@ impl Operator {
 
 /// Authenticates a caller of the management API.
 pub async fn operator(cfg: &Config, oidc: &Oidc, snap: &Snapshot, token: &str) -> Result<Operator, AuthError> {
-    if token.starts_with("tgo_") {
+    if token.starts_with("kbo_") {
         return match snap.credentials.get(&token_hash(token)).filter(|c| c.active()) {
             Some(Credential { name, holder: Holder::Operator { roles }, .. }) => {
                 Ok(Operator { label: format!("operator:{name}"), roles: roles.clone() })
@@ -212,7 +212,7 @@ pub async fn operator(cfg: &Config, oidc: &Oidc, snap: &Snapshot, token: &str) -
             .map(|(r, _)| r)
             .collect();
     if roles.is_empty() {
-        return Err(AuthError::Invalid("the token carries no Toolgantry role".into()));
+        return Err(AuthError::Invalid("the token carries no Kronborg role".into()));
     }
     Ok(Operator { label: format!("user:{}", claims["sub"].as_str().unwrap_or_default()), roles })
 }

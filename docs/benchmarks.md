@@ -18,8 +18,8 @@ The same `GET` request, sent straight to the sample API and through the gateway.
 Each gateway call includes authentication, access rules, schema validation, masking and an audit record. Resident memory was about 75 MB afterwards.
 
 ```bash
-toolgantry demo-api & TOOLGANTRY_EGRESS_ALLOW=127.0.0.0/8 toolgantry serve &
-KEY=$(scripts/demo.py --token tgo_...)
+kronborg demo-api & KRONBORG_EGRESS_ALLOW=127.0.0.0/8 kronborg serve &
+KEY=$(scripts/demo.py --token kbo_...)
 cargo run --release --example load -- "$KEY"
 ```
 
@@ -40,7 +40,7 @@ Token counts are estimates of four characters each.
 
 ```bash
 scripts/fetch-definitions.sh /tmp/specs
-SPEC_DIR=/tmp/specs cargo test --release -p toolgantry-compiler --test real_definitions -- --nocapture
+SPEC_DIR=/tmp/specs cargo test --release -p kronborg-compiler --test real_definitions -- --nocapture
 ```
 
 The definitions change over time, so later runs differ.
@@ -62,7 +62,7 @@ The ranking was tuned on the GitHub questions. The Slack questions were kept apa
 | Slack | 36,120 tokens | 275 tokens | 2,272 tokens | 2.4 ms |
 
 ```bash
-benchmarks/search.py --token tgo_... --specs /tmp/specs
+benchmarks/search.py --token kbo_... --specs /tmp/specs
 ```
 
 ## Failure tests

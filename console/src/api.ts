@@ -209,7 +209,7 @@ export class ApiError extends Error {
 }
 
 export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = { "X-Toolgantry-Console": "1" };
+  const headers: Record<string, string> = { "X-Kronborg-Console": "1" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let r: Response;
   try {

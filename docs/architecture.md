@@ -6,7 +6,7 @@ flowchart LR
     A[Agents and MCP clients]
     O[Operators and CI]
   end
-  subgraph gw [Toolgantry, any number of replicas]
+  subgraph gw [Kronborg, any number of replicas]
     M[MCP endpoint<br/>/mcp/name]
     P[Call pipeline]
     S[(Snapshot<br/>in memory)]

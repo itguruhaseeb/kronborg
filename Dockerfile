@@ -17,20 +17,20 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY --from=console /console/dist console/dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin toolgantry && cp target/release/toolgantry /toolgantry && mkdir /data
+    cargo build --release --locked --bin kronborg && cp target/release/kronborg /kronborg && mkdir /data
 
 FROM ${RUNTIME_IMAGE}
-LABEL org.opencontainers.image.title="Toolgantry" \
+LABEL org.opencontainers.image.title="Kronborg" \
       org.opencontainers.image.description="MCP gateway that turns reviewed APIs into governed tools" \
       org.opencontainers.image.source="https://github.com/itguruhaseeb/toolgantry" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
-COPY --from=build /toolgantry /usr/local/bin/toolgantry
+COPY --from=build /kronborg /usr/local/bin/kronborg
 COPY --from=build --chown=65532:65532 --chmod=700 /data /data
 COPY LICENSE /LICENSE
-ENV TOOLGANTRY_LISTEN=0.0.0.0:8080 TOOLGANTRY_DATA_DIR=/data
+ENV KRONBORG_LISTEN=0.0.0.0:8080 KRONBORG_DATA_DIR=/data
 USER 65532:65532
 VOLUME /data
 EXPOSE 8080
-HEALTHCHECK --interval=10s --timeout=3s --start-period=10s CMD ["/usr/local/bin/toolgantry", "healthcheck"]
-ENTRYPOINT ["/usr/local/bin/toolgantry"]
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s CMD ["/usr/local/bin/kronborg", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/kronborg"]
 CMD ["serve"]

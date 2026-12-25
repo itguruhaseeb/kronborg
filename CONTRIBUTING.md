@@ -13,7 +13,7 @@ You need Rust 1.90 or later and Node.js 22 or later.
 cargo test --workspace
 ```
 
-For work on the console, run `toolgantry serve` and, in `console`, `npm run dev`. To fill the gateway with sample data, use `scripts/demo.py`.
+For work on the console, run `kronborg serve` and, in `console`, `npm run dev`. To fill the gateway with sample data, use `scripts/demo.py`.
 
 ## Before you open a pull request
 
@@ -21,7 +21,7 @@ For work on the console, run `toolgantry serve` and, in `console`, `npm run dev`
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-TEST_POSTGRES_URL=postgres://user:password@127.0.0.1:5432 cargo test -p toolgantry   # creates its own databases
+TEST_POSTGRES_URL=postgres://user:password@127.0.0.1:5432 cargo test -p kronborg   # creates its own databases
 tests/conformance/run.sh        # if you touched the MCP endpoint
 ```
 

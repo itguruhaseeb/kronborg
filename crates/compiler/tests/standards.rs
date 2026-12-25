@@ -3,8 +3,8 @@
 //! The same files run against a second implementation in `standards/reference/`, and the
 //! digest and number vectors come from V8, so three codebases have to agree.
 
+use kronborg_compiler::{digest, effect, jcs};
 use serde_json::{Value, json};
-use toolgantry_compiler::{digest, effect, jcs};
 
 fn vectors(name: &str) -> Value {
     let path = format!("{}/../../standards/vectors/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -94,7 +94,7 @@ fn a_declaration_can_raise_a_risk_but_not_lower_it() {
             item["parameters"] = id.clone();
         }
     }
-    let c = toolgantry_compiler::compile(&spec.to_string()).unwrap();
+    let c = kronborg_compiler::compile(&spec.to_string()).unwrap();
     let tool = |n: &str| {
         c.tools
             .iter()
@@ -102,7 +102,7 @@ fn a_declaration_can_raise_a_risk_but_not_lower_it() {
             .unwrap_or_else(|| panic!("{n} not in {:?}", c.tools.iter().map(|t| &t.name).collect::<Vec<_>>()))
     };
     let codes = |n: &str| tool(n).findings.iter().map(|f| f.code.as_str()).collect::<Vec<_>>();
-    use toolgantry_compiler::Risk::*;
+    use kronborg_compiler::Risk::*;
 
     // Declared read, but a POST: the claim waits for a reviewer.
     assert_eq!(tool("searchOrders").risk, Write);
@@ -142,8 +142,8 @@ fn a_declaration_can_raise_a_risk_but_not_lower_it() {
     // The declaration is part of what gets pinned.
     let mut weaker = spec.clone();
     weaker["paths"]["/customers/{id}/notify"]["post"]["x-effect"] = json!("none");
-    let c2 = toolgantry_compiler::compile(&weaker.to_string()).unwrap();
-    let d = toolgantry_compiler::diff(&c, &c2);
+    let c2 = kronborg_compiler::compile(&weaker.to_string()).unwrap();
+    let d = kronborg_compiler::diff(&c, &c2);
     let changed = d.changed.iter().find(|t| t.name == "notifyCustomer").unwrap();
     assert!(changed.fields.contains(&"effect".to_string()));
     assert!(changed.security.iter().any(|s| s.contains("less caution")), "{:?}", changed.security);

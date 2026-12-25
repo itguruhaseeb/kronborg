@@ -1,10 +1,10 @@
 //! Masks sensitive values in tool results before a model sees them.
 
+use kronborg_compiler::DataClass;
+use kronborg_compiler::analyze::classify;
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
-use toolgantry_compiler::DataClass;
-use toolgantry_compiler::analyze::classify;
 
 static PATTERNS: LazyLock<Vec<(DataClass, Regex)>> = LazyLock::new(|| {
     use DataClass::*;
@@ -13,7 +13,7 @@ static PATTERNS: LazyLock<Vec<(DataClass, Regex)>> = LazyLock::new(|| {
         (Credential, r"\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{50,}\b"),
         (Credential, r"\b(?:sk|rk|pk)[-_](?:live|test|proj|ant)[-_][A-Za-z0-9_-]{16,}"),
         (Credential, r"\bxox[abeoprs]-[A-Za-z0-9-]{10,}"),
-        (Credential, r"\btg[ok]_[A-Za-z0-9_-]{43}\b"),
+        (Credential, r"\bkb[ok]_[A-Za-z0-9_-]{43}\b"),
         (Credential, r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
         (Credential, r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"),
         (Financial, r"\b(?:\d[ -]?){12,18}\d\b"),

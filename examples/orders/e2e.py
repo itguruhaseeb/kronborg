@@ -10,7 +10,7 @@ so a pass means the thing happened (or did not happen) upstream, not that the ga
 
 Or against a gateway that is already running:
 
-    examples/orders/e2e.py --url http://localhost:8080 --token tgo_... --api http://172.31.250.10:9100
+    examples/orders/e2e.py --url http://localhost:8080 --token kbo_... --api http://172.31.250.10:9100
 
 --api is the sample API as the gateway reaches it. If this script reaches it at another
 address, give that with --api-direct. The script creates its own service, servers and
@@ -234,7 +234,7 @@ def main():
           init["result"]["protocolVersion"] == LEGACY and {t["name"] for t in old["result"]["tools"]} == set(listed), str(init)[:200])
     status, headers, _ = http("POST", agent.url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     check("a request without a key gets 401 and is told where to authenticate", status == 401 and "WWW-Authenticate" in headers, f"{status} {dict(headers)}")
-    status, _, _ = Client(ops, "tgk_not-a-real-key-0000000000000000000000000000").modern("tools/list")
+    status, _, _ = Client(ops, "kbk_not-a-real-key-0000000000000000000000000000").modern("tools/list")
     check("a wrong key gets 401", status == 401, str(status))
 
     section("What the tools say about themselves")
@@ -379,7 +379,7 @@ def main():
     verify = api("GET", "/audit/verify")
     check("the audit chain verifies", verify["ok"] is True, str(verify)[:300])
     status, _, metrics = http("GET", f"{URL}/metrics", token=args.token)
-    check("metrics count the calls", status == 200 and "toolgantry_tool_calls_total" in metrics, f"{status}")
+    check("metrics count the calls", status == 200 and "kronborg_tool_calls_total" in metrics, f"{status}")
 
 
 try:

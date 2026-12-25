@@ -1,8 +1,10 @@
-<p align="center"><img src="console/public/logo.svg" width="72" alt=""></p>
-<h1 align="center">Toolgantry</h1>
-<p align="center">Turn your organization's APIs into governed MCP servers.</p>
+<p align="center"><img src="docs/brand/hero.png" alt="Kronborg. Nothing passes undeclared. The open source gateway between AI agents and your organization's APIs." width="100%"></p>
 
-Toolgantry is a self-hosted gateway between AI agents and the systems they use. You register an API, the gateway compiles it into tools, a person reviews them, and agents get one MCP endpoint with access control, confirmation, masking, limits and an audit log.
+# Kronborg
+
+**Turn your organization's APIs into governed MCP servers.**
+
+Kronborg is a self-hosted gateway between AI agents and the systems they use. You register an API, the gateway compiles it into tools, a person reviews them, and agents get one MCP endpoint with access control, confirmation, masking, limits and an audit log.
 
 It is one Rust binary with a built-in web console. It needs no other service for a single instance, and PostgreSQL for several.
 
@@ -12,7 +14,7 @@ It is one Rust binary with a built-in web console. It needs no other service for
 
 ## Why another gateway
 
-Most MCP gateways route to servers that already exist and trust what those servers say about their tools. Toolgantry treats every tool definition as untrusted input that needs a decision.
+Most MCP gateways route to servers that already exist and trust what those servers say about their tools. Kronborg treats every tool definition as untrusted input that needs a decision.
 
 - **Any API becomes tools.** Register OpenAPI 3.x, Swagger 2.0 or another MCP server. For an application with no definition, record its traffic in a browser and register the HAR file.
 - **Agents see only what a person approved.** An approval is tied to a hash of the exact definitions. When the source changes later, agents keep the approved version and the change waits for review.
@@ -31,8 +33,8 @@ You need Docker and `git`. The first build takes a few minutes.
 git clone https://github.com/itguruhaseeb/toolgantry && cd toolgantry
 cat > .env <<EOF
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
-TOOLGANTRY_MASTER_KEY=$(openssl rand -base64 32)
-TOOLGANTRY_BOOTSTRAP_TOKEN=tgo_$(openssl rand -hex 24)
+KRONBORG_MASTER_KEY=$(openssl rand -base64 32)
+KRONBORG_BOOTSTRAP_TOKEN=kbo_$(openssl rand -hex 24)
 EOF
 docker compose --profile demo up -d --build
 ```
@@ -51,7 +53,7 @@ The script prints an agent key. Point any MCP client at the published server:
     "support": {
       "type": "http",
       "url": "http://localhost:8080/mcp/support",
-      "headers": { "Authorization": "Bearer tgk_..." }
+      "headers": { "Authorization": "Bearer kbk_..." }
     }
   }
 }
@@ -67,7 +69,7 @@ The repository carries a [sample application](examples/orders/README.md) and an 
 
 ```bash
 make e2e                # a local gateway and the sample API: 58 checks, a few seconds once built
-examples/orders/e2e.py --url http://localhost:8080 --token tgo_... \
+examples/orders/e2e.py --url http://localhost:8080 --token kbo_... \
     --api http://172.31.250.10:9100 --api-direct http://127.0.0.1:9100     # the Compose stack above
 ```
 
@@ -81,13 +83,13 @@ Building the gateway turned up two questions that every gateway, agent host and 
 | [Tool Definition Digest](standards/tool-definition-digest.md) | Is this tool exactly the one that was approved? | One SHA-256 over the canonical form of an MCP tool definition |
 
 ```console
-$ toolgantry lint examples/orders/openapi.json
+$ kronborg lint examples/orders/openapi.json
 RISK        EFFECT       QUALITY TOKENS  NAME
 write       read*            100    133  searchOrders
 destructive reversible*      100     75  cancelOrder
 destructive irreversible     100    120  notifyCustomer
 …
-$ toolgantry digest tools-list.json --lock mcp.lock.json
+$ kronborg digest tools-list.json --lock mcp.lock.json
 ```
 
 Both are version 0.1 drafts and have not been submitted to a standards body. [Read more](standards/README.md).
@@ -112,13 +114,19 @@ Everything here can be reproduced from this repository. [Benchmarks](docs/benchm
 | Calls lost when one of two replicas is stopped or killed | 0 at about 6 calls per second |
 | Official MCP conformance suite 0.2.0 | [100 checks pass, 33 do not](docs/conformance.md), all from features the gateway does not offer |
 
+## The name
+
+For four centuries, ships passing between the North Sea and the Baltic stopped at Helsingør, where Kronborg Castle guards the narrowest point of the Sound, to declare their cargo and pay the Sound Toll. The captain stated the value of the cargo himself, and the Crown kept the right to buy it at that price, so declarations stayed honest. The toll registers survive: about 1.8 million passages between 1497 and 1857.
+
+The gateway works the same way. An API declares what each tool does and is held to it, nothing reaches an agent without being cleared, and every passage is in the register. The [brand guide](docs/brand.md) has the logo, colours and wording.
+
 ## When to use something else
 
 - You mainly need to route LLM traffic or agent-to-agent traffic: look at [agentgateway](https://github.com/agentgateway/agentgateway) or [Bifrost](https://github.com/maximhq/bifrost).
 - You need MCP resources and prompts, or a plugin ecosystem, today: look at [ContextForge](https://github.com/IBM/mcp-context-forge).
 - You already run [Kong](https://github.com/Kong/kong) or [Tyk](https://github.com/TykTechnologies/tyk) and want MCP there: check their MCP features first.
 
-Toolgantry is young. Version 0.1 has automated tests and no production users yet. The [known limits](docs/security.md#known-limits) are written down.
+Kronborg is young. Version 0.1 has automated tests and no production users yet. The [known limits](docs/security.md#known-limits) are written down.
 
 ## Documentation
 
@@ -135,15 +143,16 @@ Toolgantry is young. Version 0.1 has automated tests and no production users yet
 | [Architecture](docs/architecture.md) | How it works and why |
 | [Security](docs/security.md) | Threat model and known limits |
 | [Conformance](docs/conformance.md), [benchmarks](docs/benchmarks.md) | Evidence |
+| [Brand](docs/brand.md) | Name, logo, colours and wording |
 
 ## Citing
 
 Use GitHub's "Cite this repository" button or [CITATION.cff](CITATION.cff):
 
 ```bibtex
-@software{toolgantry,
+@software{kronborg,
   author  = {Mohammed Afsar, Haseeb},
-  title   = {Toolgantry: a governed gateway from organizational APIs to Model Context Protocol servers},
+  title   = {Kronborg: a governed gateway from organizational APIs to Model Context Protocol servers},
   year    = {2026},
   version = {0.1.0},
   url     = {https://github.com/itguruhaseeb/toolgantry}
@@ -152,6 +161,6 @@ Use GitHub's "Cite this repository" button or [CITATION.cff](CITATION.cff):
 
 ## License
 
-Toolgantry is free software under the [GNU AGPL v3](LICENSE). You can use, change and host it, including at work. If you change it and let others use it over a network, you must offer them your source. Organizations that cannot accept those terms can ask for a commercial license. See [LICENSING.md](LICENSING.md).
+Kronborg is free software under the [GNU AGPL v3](LICENSE). You can use, change and host it, including at work. If you change it and let others use it over a network, you must offer them your source. Organizations that cannot accept those terms can ask for a commercial license. See [LICENSING.md](LICENSING.md).
 
 Contributions are welcome under the [contributor agreement](CLA.md). Start with [CONTRIBUTING.md](CONTRIBUTING.md).

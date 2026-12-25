@@ -19,7 +19,7 @@ A **service** is one upstream API. Each version of its definition is an immutabl
 
 An approval names the hash of what the reviewer saw: the tools, the upstream address and the reviewer's changes. If any of these changed in the meantime, the approval fails.
 
-Set `TOOLGANTRY_TWO_PERSON_REVIEW=true` to stop people approving their own work. Anyone who submitted or edited a revision then counts as an author.
+Set `KRONBORG_TWO_PERSON_REVIEW=true` to stop people approving their own work. Anyone who submitted or edited a revision then counts as an author.
 
 A reviewer's changes carry over to the next revision only for tools whose definition stayed the same.
 
@@ -75,7 +75,7 @@ Two parts of a declaration depend on the server that publishes the tool:
 - **Undo.** A tool counts as undoable only where the caller can reach the undo tool: it must be on the same server, and every rule that gives the tool must give the undo tool as well. Otherwise the tool counts as irreversible there, and its risk rises to match.
 - **Preview.** If an operation declares a preview argument, such as `dry_run`, a call with that argument counts as a read. It needs no confirmation and is logged as a preview.
 
-`toolgantry lint` prints the declared class next to the risk, with an asterisk on claims that are waiting.
+`kronborg lint` prints the declared class next to the risk, with an asterisk on claims that are waiting.
 
 ## Definition digests
 
@@ -84,13 +84,13 @@ Every tool the gateway publishes carries a [digest](../standards/tool-definition
 The gateway uses the same value on its side: each audit record of a call names the digest that was in force, and a person's confirmation is bound to it, so an answer given for one text cannot be used after the text changed. To check any MCP server, including one that is not behind this gateway:
 
 ```bash
-toolgantry digest tools-list.json --write-lock mcp.lock.json   # remember
-toolgantry digest tools-list.json --lock mcp.lock.json         # exit 1 if anything was added, changed or removed
+kronborg digest tools-list.json --write-lock mcp.lock.json   # remember
+kronborg digest tools-list.json --lock mcp.lock.json         # exit 1 if anything was added, changed or removed
 ```
 
 ## When a source changes
 
-The gateway checks registered URLs every `TOOLGANTRY_DRIFT_INTERVAL` seconds. A difference becomes a pending revision with a comparison: added and removed tools, changed text, new required inputs. Meanwhile agents keep the approved version.
+The gateway checks registered URLs every `KRONBORG_DRIFT_INTERVAL` seconds. A difference becomes a pending revision with a comparison: added and removed tools, changed text, new required inputs. Meanwhile agents keep the approved version.
 
 Turn on **quarantine** for a service to also withhold the changed tools until review. Use it where calling a tool with an outdated definition could do harm.
 
@@ -134,7 +134,7 @@ Every tool call and every change is recorded: who, what, the [digest](#definitio
 
 Each record's signature covers the record before it, keyed by the master key. Editing, removing or inserting a record breaks the chain, which **Verify the chains** reports. Each process writes its own chain, and a new chain records where the others ended. Someone who can write to the database could still cut off the end of the newest chain. The process log carries the same records, so ship it elsewhere if that matters to you.
 
-A call starts only when the log has room for its record. With `TOOLGANTRY_AUDIT_SYNC=true`, its result is also held back until the record is committed.
+A call starts only when the log has room for its record. With `KRONBORG_AUDIT_SYNC=true`, its result is also held back until the record is committed.
 
 The gateway never deletes audit records. Plan for the growth, and archive before deleting, since a gap shows as a broken chain.
 

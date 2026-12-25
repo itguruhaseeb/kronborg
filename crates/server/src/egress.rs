@@ -20,7 +20,7 @@ pub struct Egress {
 pub enum EgressError {
     #[error("{0} is not an absolute http or https URL")]
     BadUrl(String),
-    #[error("{0} is a private or reserved address; add its network to TOOLGANTRY_EGRESS_ALLOW to permit it")]
+    #[error("{0} is a private or reserved address; add its network to KRONBORG_EGRESS_ALLOW to permit it")]
     Blocked(String),
 }
 
@@ -103,7 +103,7 @@ impl Egress {
             .connect_timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(64)
-            .user_agent(concat!("toolgantry/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("kronborg/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self { allow, client })
     }

@@ -5,13 +5,13 @@ use crate::egress::{Egress, explain, origin, read_capped};
 use crate::state::{App, LiveService};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use kronborg_compiler::{Binding, Location, ParamBinding, Tool};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, RequestBuilder};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use toolgantry_compiler::{Binding, Location, ParamBinding, Tool};
 
 pub const MODERN: &str = "2026-07-28";
 pub const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -452,7 +452,7 @@ pub async fn fetch_definition(app: &App, url: &str, creds: Option<(&UpstreamAuth
         let (body, cut) = read_capped(res, 32 << 20).await?;
         anyhow::ensure!(!cut, "the definition is over 32 MiB");
         let text = String::from_utf8(body).unwrap_or_default();
-        match toolgantry_compiler::compile(&text) {
+        match kronborg_compiler::compile(&text) {
             Ok(_) => return Ok((candidate, text)),
             Err(e) if i == 0 => {
                 last = anyhow::anyhow!("{candidate} is not an API definition ({e}), and none was found in the usual places")
@@ -607,7 +607,7 @@ impl Rpc<'_> {
 }
 
 fn client_info() -> Value {
-    json!({ "name": "toolgantry", "version": env!("CARGO_PKG_VERSION") })
+    json!({ "name": "kronborg", "version": env!("CARGO_PKG_VERSION") })
 }
 
 fn envelope(method: &str, mut params: Value) -> Value {

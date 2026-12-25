@@ -29,11 +29,11 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 
 ## Hardening checklist
 
-- [ ] TLS in front of the gateway, and `TOOLGANTRY_PUBLIC_URL` with `https://`
+- [ ] TLS in front of the gateway, and `KRONBORG_PUBLIC_URL` with `https://`
 - [ ] Master key in a secret manager, backed up apart from the database
 - [ ] Bootstrap token revoked after you create named operators
-- [ ] `TOOLGANTRY_TWO_PERSON_REVIEW=true`
-- [ ] `TOOLGANTRY_EGRESS_ALLOW` as narrow as possible
+- [ ] `KRONBORG_TWO_PERSON_REVIEW=true`
+- [ ] `KRONBORG_EGRESS_ALLOW` as narrow as possible
 - [ ] Upstream credentials with the least access that the approved tools need
 - [ ] Process logs shipped off the machine
 - [ ] Alerts from [Deployment](deployment.md#monitoring)

@@ -10,12 +10,12 @@
 use crate::crypto::Keys;
 use crate::db::{AuditRow, Db};
 use crate::domain::now;
+use kronborg_compiler::canonical;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use toolgantry_compiler::canonical;
 
 #[derive(Debug, Clone)]
 pub struct Event {

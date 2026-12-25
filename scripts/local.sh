@@ -4,7 +4,7 @@
 #   scripts/local.sh e2e      # run the end-to-end test against them, then stop both
 #   scripts/local.sh demo     # fill the gateway with sample data and keep it running for you
 #
-# Needs Rust and Python 3. Set BIN=/path/to/toolgantry to use a binary you already have.
+# Needs Rust and Python 3. Set BIN=/path/to/kronborg to use a binary you already have.
 # The web console is part of the binary only if it was built first: (cd console && npm ci && npm run build)
 set -euo pipefail
 mode="${1:-}"
@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.."
 bin="${BIN:-}"
 if [ -z "$bin" ]; then
   cargo build --locked
-  bin=target/debug/toolgantry
+  bin=target/debug/kronborg
 fi
 
 work=$(mktemp -d)
@@ -34,13 +34,13 @@ trap 'exit 130' INT TERM
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 api="127.0.0.1:$(free_port)"
 gateway="127.0.0.1:${PORT:-$(free_port)}"
-token="tgo_$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+token="kbo_$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 
 "$bin" demo-api --listen "$api" >"$work/api.log" 2>&1 &
 pids+=($!)
-TOOLGANTRY_LISTEN="$gateway" TOOLGANTRY_PUBLIC_URL="http://$gateway" TOOLGANTRY_DATA_DIR="$work/data" \
-  TOOLGANTRY_MASTER_KEY="$(python3 -c 'import base64, secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')" \
-  TOOLGANTRY_BOOTSTRAP_TOKEN="$token" TOOLGANTRY_EGRESS_ALLOW=127.0.0.0/8 TOOLGANTRY_DRIFT_INTERVAL=0 \
+KRONBORG_LISTEN="$gateway" KRONBORG_PUBLIC_URL="http://$gateway" KRONBORG_DATA_DIR="$work/data" \
+  KRONBORG_MASTER_KEY="$(python3 -c 'import base64, secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')" \
+  KRONBORG_BOOTSTRAP_TOKEN="$token" KRONBORG_EGRESS_ALLOW=127.0.0.0/8 KRONBORG_DRIFT_INTERVAL=0 \
   "$bin" serve >"$work/gateway.log" 2>&1 &
 pids+=($!)
 

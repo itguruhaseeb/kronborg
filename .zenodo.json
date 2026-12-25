@@ -1,5 +1,5 @@
 {
-  "title": "Toolgantry: a governed gateway from organizational APIs to Model Context Protocol servers",
+  "title": "Kronborg: a governed gateway from organizational APIs to Model Context Protocol servers",
   "description": "Self-hosted gateway that compiles API definitions into reviewed, pinned and access-controlled tools for language model agents over the Model Context Protocol. Includes benchmarks and conformance runs.",
   "upload_type": "software",
   "access_right": "open",

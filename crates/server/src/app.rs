@@ -44,7 +44,7 @@ fn master_key(cfg: &Config) -> anyhow::Result<[u8; 32]> {
         return Keys::parse_master(k);
     }
     if cfg.is_postgres() {
-        bail!("set TOOLGANTRY_MASTER_KEY when using PostgreSQL, because all replicas must share it (openssl rand -base64 32)");
+        bail!("set KRONBORG_MASTER_KEY when using PostgreSQL, because all replicas must share it (openssl rand -base64 32)");
     }
     let path = cfg.data_dir.join("master.key");
     if path.exists() {
@@ -61,10 +61,10 @@ pub async fn build(cfg: Config) -> anyhow::Result<(App, tokio::task::JoinHandle<
         Some(u) => u.to_string(),
         None => {
             private_dir(&cfg.data_dir).with_context(|| format!("cannot create {}", cfg.data_dir.display()))?;
-            format!("sqlite://{}?mode=rwc", cfg.data_dir.join("toolgantry.db").display())
+            format!("sqlite://{}?mode=rwc", cfg.data_dir.join("kronborg.db").display())
         }
     };
-    let public = url::Url::parse(cfg.public_url()).context("TOOLGANTRY_PUBLIC_URL is not a valid URL")?;
+    let public = url::Url::parse(cfg.public_url()).context("KRONBORG_PUBLIC_URL is not a valid URL")?;
     let local = matches!(public.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if public.scheme() != "https" && !local {
         tracing::warn!("the public URL is not https; tokens would cross the network unencrypted");
@@ -74,12 +74,12 @@ pub async fn build(cfg: Config) -> anyhow::Result<(App, tokio::task::JoinHandle<
     if db.credentials().await?.is_empty() {
         let given = cfg.bootstrap_token.clone().filter(|t| !t.is_empty());
         if let Some(t) = &given
-            && (!t.starts_with("tgo_") || t.len() < 36)
+            && (!t.starts_with("kbo_") || t.len() < 36)
         {
-            bail!("TOOLGANTRY_BOOTSTRAP_TOKEN must start with tgo_ and have at least 32 more characters");
+            bail!("KRONBORG_BOOTSTRAP_TOKEN must start with kbo_ and have at least 32 more characters");
         }
         let generated = given.is_none();
-        let token = given.unwrap_or_else(|| new_token("tgo"));
+        let token = given.unwrap_or_else(|| new_token("kbo"));
         match admin::issue(&db, "bootstrap", Holder::Operator { roles: vec![Role::Admin] }, None, Some(token.clone())).await {
             Ok(_) if generated => {
                 eprintln!("\n  First administrator token, shown only once:\n\n      {token}\n\n  Sign in at {}\n", cfg.public_url());
