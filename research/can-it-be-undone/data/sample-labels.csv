@@ -1,0 +1,299 @@
+api,path,label,text
+1password.local/connect,/vaults/{vaultUuid}/items/{itemUuid},silent,Delete an Item |
+6-dot-authentiqio.appspot.com,/scope/{job},silent,| delete a verification job
+ably.io/platform,/push/channelSubscriptions,silent,Delete a registered device's update token | Delete a device details object.
+ably.net/control,/apps/{app_id}/rules/{rule_id},silent,Deletes a Reactor rule |
+adafruit.com,/{username}/dashboards/{id},silent,Delete an existing Dashboard |
+adobe.com/aem,/{path}/{name},silent,|
+adyen.com/ManagementService,/companies/{companyId}/apiCredentials/{apiCredentialId}/allowedOrigins/{originId},silent,"Delete an allowed origin | Removes the [allowed origin](https://docs.adyen.com/development-resources/client-side-authentication#allowed-origins) identified in the path. As soon as an allowed origin is removed, we no longer accept client-side requests from that domain. To make this request, your API credential must have the following [roles](https://docs.adyen.com/development-resources/api-credentials#api-permissions): * Management API—API credentials read and write"
+agco-ats.com,/api/v2/Bundles/{ID},silent,Delete a Bundle. | No Documentation Found.
+alertersystem.com,/api/transport-opsgenie/{id},silent,Removes the TransportOpsgenie resource. | Removes the TransportOpsgenie resource.
+amadeus.com/amadeus-flight-order-management,/booking/flight-orders/{flight-orderId},silent,Cancel a given flight order |
+amazonaws.com/networkmanager,/resource-policy/{resourceArn},silent,| Deletes a resource policy for the specified resource. This revokes the access of the principals specified in the resource policy.
+anchore.io,/accounts/{accountname},silent,"Delete the specified account, only allowed if the account is in the disabled state. All users will be deleted along with the account and all resources will be garbage collected |"
+apache.org/airflow,/variables/{variable_key},silent,Delete a variable |
+apacta.com,/offer_statuses/{offer_status_id},silent,Delete a offer status |
+api.video,/videos/{videoId}/captions/{language},silent,Delete a caption | Delete a caption in a specific language by providing the video ID for the video you want to delete the caption from and the language the caption is in.
+api2cart.com,/cart.coupon.delete.json,silent,| Delete coupon
+apicurio.local/registry,/admin/rules,silent,Delete all global rules | Deletes all globally configured rules. This operation can fail for the following reasons: * A server error occurred (HTTP error `500`)
+apidapp.com,/key/{key},silent,|
+apideck.com/pos,/pos/modifier-groups/{id},silent,Delete Modifier Group | Delete Modifier Group
+apigee.local/registry,/v1/projects/{project}/locations/{location}/apis/{api}/deployments/{deployment},silent,"| DeleteApiDeployment removes a specified deployment, all revisions, and all child resources (e.g. artifacts)."
+apispot.io/whois,/batch/{id},silent,| Delete batch
+appcenter.ms,/v0.1/apps/{owner_name}/{app_name}/repo_config,silent,| Removes the configuration for the repository
+apple.com/app-store-connect,/v1/builds/{id}/relationships/individualTesters,silent,|
+appveyor.com,/users/{userId},silent,Delete user |
+appwrite.io/client,/teams/{teamId}/memberships/{membershipId},silent,Delete Team Membership | This endpoint allows a user to leave a team or for a team owner to delete the membership of any other team member. You can also use this endpoint to delete a user membership even if it is not accepted.
+asana.com,/sections/{section_gid},silent,"Delete a section | A specific, existing section can be deleted by making a DELETE request on the URL for that section. Note that sections must be empty to be deleted. The last remaining section cannot be deleted. Returns an empty data block."
+ato.gov.au,/individuals/{partyId},silent,Delete an individual | Delete an individual with the specified identifier
+authentiq.io,/client/{client_id},silent,Delete a client | Delete a previously registered client.
+autotask.net,/V1.0/TicketWebhooks/{parentId}/ExcludedResources/{id},silent,|
+avaza.com,/api/Timesheet/{id},silent,Delete a Timesheet Entry |
+azure.com/customer-insights,/subscriptions/{subscriptionId}/resourceGroups/{resourceGroupName}/providers/Microsoft.CustomerInsights/hubs/{hubName}/profiles/{profileName},silent,| Deletes a profile within a hub
+bbc.co.uk,/my/music/preferences/export/{vendor},silent,"Music Export Vendor Preferences | Remove Vendor specific export preferences (e.g. 3rd party vendors, partner id's) for a given BBC Music user."
+beanstream.com,/profiles/{profileId}/cards/{cardId},silent,Delete card | Delete a card on the profile.
+beezup.com,/v2/user/customer/stores/{storeId},silent,Delete a store |
+biapi.pro,/users/{id_user}/connections/{id_connection}/accounts/{id_account}/transactions/{id_transaction}/informations,silent,Delete all arbitrary key-value pairs of a transaction |
+bigoven.com,/recipe/review/replies/{replyId},silent,DELETE a reply to a given review. Authenticated user must be the one who originally posted the reply. |
+bigredcloud.com,/v1/cashReceipts/{id},silent,Removes an existing Cash Receipt. |
+billbee.io,/api/v1/products/images/{imageId},silent,Deletes a single image by id |
+billingo.hu,/products/{id},silent,Delete a product | Delete an existing product.
+bitbucket.org,/repositories/{workspace}/{repo_slug}/branch-restrictions/{id},silent,Delete a branch restriction rule | Deletes an existing branch restriction rule.
+bluemix.net/containers,/containers/groups/{name_or_id},silent,"Stop and delete all container instances in a container group. | Stops and deletes the container instances that run in a container group (corresponding IBM Containers command: `cf ic group rm `). When you delete a container group, all floating private IP addresses are released."
+box.com,/groups/{group_id},clear,Remove group | Permanently deletes a group. Only users with admin-level permissions will be able to use this API.
+brainbi.net,/api/products/1137,silent,Products | Products
+britbox.co.uk,/account/profile/bookmarks/{itemId},silent,| Unbookmark an item under the active profile.
+bulksms.com,/webhooks/{id},silent,Delete a webhook |
+c19qrserver.local,/user/{userId},borderline,"Delete a team member's user record | To preserve referential integrity in the database, the user account will not be deleted from the database. Rather, the password will be set to the empty string, effectively preventing that user from logging in. Furthermore, all active sessions for that user will be deleted, as will any password reset tokens."
+callfire.com,/contacts/lists/{id}/items,silent,Delete contacts from a contact list | Deletes contacts from a contact list. List the contact ids in request to delete multiple contacts with one request.
+carbone.io,/template/{templateId},silent,Delete a template from a template ID | Documentation: https://carbone.io/api-reference.html#delete-templates
+cdcgov.local/prime-data-hub,/settings/organizations/{organizationName}/receivers/{receiverName},silent,| Delete a receiver
+cenit.io,/setup/schema/{id},silent,Delete an schema. | Deletes the specified schema.
+chaingateway.io,/v2/ethereum/addresses/{address},silent,deleteAddress | deleteAddress
+circleci.com,/project/{username}/{project}/checkout-key/{fingerprint},silent,| Delete a checkout key.
+circuitsandbox.net,/conversations/{convId}/messages/{itemId},borderline,"Deletes a message from a conversation | Marks a message in the given conversation as deleted. Deleted messages are still part of the conversation, but their content is no more visible. This operation can only be performed on behalf of the message's creator. OauthScopes: WRITE_CONVERSATIONS, DELETE_CONVERSATIONS_CONTENT"
+citrixonline.com/gotomeeting,/organizers,silent,Delete organizer by email | Deletes the individual organizer specified by the email address. This API call is only available to users with the admin role.
+clarify.io,/v1/bundles/{bundle_id},silent,Delete a bundle | Delete a bundle and its related metadata and tracks. This will only delete media stored on Clarify systems and not delete the source media on remote systems. Successful response will be a HTTP code 204 with an empty body.
+clearblade.com,/api/v/1/user/info,silent,Allows an user with adequate permissions to delete another user | This endpoints provides user the ability to delete another user if the user has Delete User operation permissions in Roles settings.
+clever-cloud.com,/self/applications/{appId}/env/{envName},silent,|
+clickmeter.com,/account/domainwhitelist/{whitelistId},silent,Delete an domain entry |
+clicksend.com,/automations/sms/receipts/{receipt_rule_id},silent,Delete a rule |
+cloud-elements.com/ecwid,/{objectName}/{objectId},silent,Delete an {objectName} |
+combell.com,/mysqldatabases/{databaseName},silent,Delete a mysql database |
+configcat.com,/v1/settings/{settingId},silent,"Delete Flag | This endpoint removes a Feature Flag or Setting from a specified Config, identified by the `configId` parameter."
+conjur.local,/roles/{account}/{kind}/{identifier},silent,"Deletes an existing role membership | Deletes an existing role membership. If a role A is granted to a role B, then role A is said to have role B as a member. These relationships are described in the “members” portion of the returned JSON. When the `members` query parameter is provided, you will get the members of a role. When the `members` and `member` query parameters are provided, the role specfified by `member` will be removed as a member of the role specified in the endpoint URI."
+contentgroove.com,/clips/{id},silent,delete clip |
+contract-p.fit,/sampling_settings/{scope},silent,Delete scoped sampling settings | **Permission required:** edit_sampling_settings
+contribly.com,/forms/{id},silent,Delete this form and all of it's responses. |
+cpy.re/peertube,/api/v1/videos/{id}/captions/{captionLanguage},silent,Delete a video caption |
+crucible.local,/rest-service/reviews-v1/{id}/comments/{cId},silent,| Deletes the given comment.
+daniweb.com,/groups/{ID}/memberships,silent,| Leave a group that you are a member of and that was created by a user who exists within the current access token's bubble.
+data2crm.com,/application/entity/quoteItem/bulk,silent,DELETE bulk for quoteItem |
+dev.to,/api/pages/{id},silent,"remove a page | This endpoint allows the client to delete a single Page object, specified by ID."
+digitallinguistics.io,/languages/{languageID}/lexemes/{lexemeID},silent,Delete a Lexeme by ID |
+digitalocean.com,/v2/droplets/{droplet_id}/destroy_with_associated_resources/selective,silent,"Selectively Destroy a Droplet and its Associated Resources | To destroy a Droplet along with a sub-set of its associated resources, send a DELETE request to the `/v2/droplets/$DROPLET_ID/destroy_with_associated_resources/selective` endpoint. The JSON body of the request should include `reserved_ips`, `snapshots`, `volumes`, or `volume_snapshots` keys each set to an array of IDs for the associated resources to be destroyed. The IDs can be found by querying the Droplet's associated resources. Any associated resource not included in the request will remain and continue to accrue changes on your account. A successful response will include a 202 response code and no content. Use the status endpoint to check on the success or failure of the destruction of the individual resources."
+discourse.local,/t/{id}.json,silent,Remove a topic |
+docker.com/engine,/containers/{id},silent,Remove a container |
+doqs.dev,/designer/templates/{id},silent,Delete |
+dracoon.team,/v4/user/account/mfa/totp/{id},silent,Disable a MFA TOTP setup with generated OTP | &#128640; Since v4.37.0 ### Description: Delete multi-factor authentication TOTP setup with a valid OTP code. ### Precondition: Authenticated user Multi-factor authentication is **NOT** enforced ### Postcondition: Second factor TOTP is disabled. ### Further Information: None.
+drchrono.com,/api/patients/{id},silent,| Delete an existing patient
+e-conomic.com,/project-employeegroups/{number},silent,Delete single Project employee group | Use this endpoint to delete a single Project employee group by id/number.
+ebay.com/sell-feed,/schedule/{schedule_id},silent,| This method deletes an existing schedule. Specify the schedule to delete using the schedule_id path parameter.
+edrv.io,/v1/location/{id},silent,| Delete a location
+elevenlabs.io,/v1/voices/{voice_id},silent,Delete Voice | Deletes a voice by its ID.
+elmah.io,/v3/messages/{logId}/{id},silent,Delete a message by its ID. | Required permission: `messages_delete`
+etsi.local/MEC010-2_AppPkgMgmt,/app_packages/{appPkgId},silent,Deletes an individual application package resources | Deletes an individual application package resources
+evetech.net,/characters/{character_id}/mail/{mail_id}/,silent,Delete a mail | Delete a mail --- Alternate route: `/dev/characters/{character_id}/mail/{mail_id}/` Alternate route: `/legacy/characters/{character_id}/mail/{mail_id}/` Alternate route: `/v1/characters/{character_id}/mail/{mail_id}/`
+exhibitday.com,/v1/events/,silent,| Delete an Event
+extendsclass.com/json-storage,/bin/{id},silent,Delete a json bin |
+fecru.local,/rest-service-fecru/admin/permission-schemes/{name},silent,| Deletes a permission scheme by name
+figshare.com,/account/articles/{article_id}/confidentiality,silent,"Delete article confidentiality | Delete confidentiality settings. The confidentiality feature is now deprecated. This has been replaced by the new extended embargo functionality and all items that used to be confidential have now been migrated to items with a permanent embargo on files. All API endpoints related to this functionality will remain for backwards compatibility, but will now be attached to the new extended embargo workflows."
+files.com,/clickwraps/{id},silent,Delete Clickwrap | Delete Clickwrap
+fire.com,/v1/batches/{batchUuid}/internaltransfers/{itemUuid},silent,Remove a Payment from the Batch (Internal Transfer) | Removes a Payment from the Batch (Internal Transfer). You can only remove payments before the batch is submitted for approval (while it is in the OPEN state).
+flat.io,/scores/{score}/comments/{comment},silent,Delete a comment |
+formapi.io,/submissions/{submission_id},silent,Expire a PDF submission |
+frankiefinancial.io,/document/{documentId},borderline,"Delete Document. | Mark this document as deleted. It will then become effectively invisible to all queries, but will be available in anonymised form for a past check."
+fulfillment.com,/orders/{id},silent,Cancel an Order | Request an order is canceled to prevent shipment.
+fungenerators.com/trivia,/trivia,silent,| Create a random Trivia entry.
+gambitcomm.local/mimic,/mimic/agent/{agentNum}/timer/script/delete/{script}/{interval}/{arg},silent,"Remove a timer script from the execution list. | The first scheduled script that matches the script name, and optionally the interval and argument will be deleted."
+gamesparks.net/game-details,/restv2/game/{apiKey}/admin/snapshots/{snapshotId},silent,deleteSnapshot |
+gerermesaffaires.com,/spaces/{spaceId}/folders/{id}/{documentClass},silent,| delete a class document
+getgo.com/gototraining,/organizers/{organizerKey}/trainings/{trainingKey},silent,"Delete Training | Deletes a scheduled or completed training. For scheduled trainings, it deletes all scheduled sessions of the training. For completed trainings, the sessions remain in the database. No email is sent to organizers or registrants, but when participants attempt to start or join the training, they are directed to a page that states: Training Not Found: The training you are trying to join is no longer available."
+getpostman.com,/mocks/{mock_uid}/unpublish,silent,Unpublish Mock | This endpoint unpublishes the mock you have created using its `uid` > Requires API Key as `X-Api-Key ` request header or `apikey` URL query parameter.
+getsandbox.com,/1/sandboxes/{sandboxName}/state,silent,deleteSandboxState |
+gettyimages.com,/v3/boards/{board_id}/assets,silent,Remove assets from a board |
+gitea.io,/user/applications/oauth2/{id},silent,delete an OAuth2 Application |
+github.com/ghes-3.2,/repos/{owner}/{repo}/code-scanning/analyses/{analysis_id},silent,"Delete a code scanning analysis from a repository | Deletes a specified code scanning analysis from a repository. For private repositories, you must use an access token with the `repo` scope. For public repositories, you must use an access token with `public_repo` and `repo:security_events` scopes. GitHub Apps must have the `security_events` write permission to use this endpoint. You can delete one analysis at a time. To delete a series of analyses, start with the most recent analysis and work backwards. Conceptually, the process is similar to the undo function in a text editor. **Note**: The ability to delete analyses was introduced in GitHub Enterprise Server 3.1. You can delete analyses that were generated prior to installing this release, however, if you do so, you will lose information about fixed alerts for all such analyses, for the relevant code scanning tool. We recommend that you only delete analyses that were generated with earlier releases if you don't need the details of fixed alerts from pre-3.1 releases. When you list the analyses for a repository, one or more will be identified as deletable in the response: ``` ""deletable"": true ``` An analysis is deletable when it's the most recent in a set of analyses. Typically, a repository will have multiple sets of analyses for each enabled code scanning tool, where a set is determined by a unique combination of analysis values: * `ref` * `tool` * `analysis_key` * `environment` If you attempt to delete an analysis that is not the most recent in a set, you'll get a 400 response with the message: ``` Analysis specified is not deletable. ``` The response from a successful `DELETE` operation provides you with two alternative URLs for deleting the next analysis in the set (see the example default response below). Use the `next_analysis_url` URL if you want to avoid accidentally deleting the final analysis in the set. This is a useful option if you want to preserve at least one analysis for the specified tool in your repository. Use the `confirm_delete_url` URL if you are content to remove all analyses for a tool. When you delete the last analysis in a set the value of `next_analysis_url` and `confirm_delete_url` in the 200 response is `null`. As an example of the deletion process, let's imagine that you added a workflow that configured a particular code scanning tool to analyze the code in a repository. This tool has added 15 analyses: 10 on the default branch, and another 5 on a topic branch. You therefore have two separate sets of analyses for this tool. You've now decided that you want to remove all of the analyses for the tool. To do this you must make 15 separate deletion requests. To start, you must find the deletable analysis for one of the sets, step through deleting the analyses in that set, and then repeat the process for the second set. The procedure therefore consists of a nested loop: **Outer loop**: * List the analyses for the repository, filtered by tool. * Parse this list to find a deletable analysis. If found: **Inner loop**: * Delete the identified analysis. * Parse the response for the value of `confirm_delete_url` and, if found, use this in the next iteration. The above process assumes that you want to remove all trace of the tool's analyses from the GitHub user interface, for the specified repository, and it therefore uses the `confirm_delete_url` value. Alternatively, you could use the `next_analysis_url` value, which would leave the last analysis in each set undeleted to avoid removing a tool's analysis entirely."
+gitlab.com,/v3/users/{id},silent,Delete a user. Available only for admins. | Delete a user. Available only for admins.
+google.com,/v3/{name},silent,| Deletes an account link.
+googleapis.com/healthcare,/v1beta1/{name}:deleteRevision,silent,| Deletes the specified revision of a Consent. An INVALID_ARGUMENT error occurs if the specified revision is the latest revision.
+gsmtasks.com,/formrules/{id}/,silent,|
+here.com/tracking,/traces/v2/{trackingId},silent,Deletes all the device traces and events | Deletes all the device `trackingId` traces. This will also trigger deletion of the entire event history of the device.
+hetzner.cloud,/ssh_keys/{id},silent,Delete an SSH key | Deletes an SSH key. It cannot be used anymore.
+httpbin.org,/anything,silent,Returns anything passed in request data. |
+hubapi.com/automation,/automation/v4/actions/{appId}/{definitionId}/functions/{functionType}/{functionId},silent,Archive a function for a definition |
+i-cue.solutions,/administration/user/{entityId}/{id},silent,Delete user | Delete user
+id4i.de,/api/v1/id4ns/{id4n}/properties,silent,"Delete ID4n properties | Partial deletion of id4n properties. If the property does not exist, it will be ignored."
+ideal-postcodes.co.uk,/keys/{key}/licensees/{licensee},clear,Cancel | Cancels a licensee key. This renders a licensee unusable. This action can be reversed if you get in contact with us.
+ijenko.net,/notifications/{notificationId},silent,Delete a Notification | Delete a *Notification*.
+illumidesk.com,/v1/{namespace}/projects/{project}/servers/{server}/ssh-tunnels/{tunnel}/,silent,Delete an SSH Tunnel associated to a server |
+impala.travel/hotels,/bookings/{bookingId},silent,"Cancel a booking | > Cancels the specified booking with immediate effect. This action might result in a cancellation charge being charged. Submitting this request means we'll notify the hotel of the cancellation and that they won't expect your guest. You can use `GET /bookings/{bookingId}`to see the cancellation policies that apply to a booking at a given point in time. Please note that cancelling a booking will incur a cancellation fee according to the rules that apply at the time of cancellation. You can find the cancellation fee that has been charged in the response of this call in the `cancellation.fee` object. If the booking you cancelled allows for a partial or full refund, we'll credit your Impala balance with the amount we charged you as the seller of this booking – meaning we'll deduct the amount the next time we're requesting payment for the sum of all the bookings you made."
+import.io/schedule,/extractor/{extractorId}/,silent,Delete an existing schedule |
+inboxroute.com,/contacts/lists/{listid},silent,| Delete an existing contact list
+influxdata.com,/scrapers/{scraperTargetID}/labels/{labelID},silent,Delete a label from a scraper target |
+instagram.com,/media/{media-id}/likes,silent,Remove a like on this media by the current user. | Remove a like on this media by the currently authenticated user.
+intellifi.nl,/kvpairs/{id},silent,Delete key-value pair |
+interactivebrokers.com,/accounts/{account}/orders/{CustomerOrderId},silent,Cancel Order | Cancels the order with the referenced Customer Order ID for the account passed in the URL.
+iqualify.com,/offerings/{offeringId}/users/{userEmail}/assessments/{assessmentId},silent,Reset user's assessment to draft state | Resets the user's submitted assessment to a draft state.
+ix-api.net,/role-assignments/{assignment_id},silent,"| Remove a role assignment from a contact. If the contact is still in use with a given role required, this will yield an `UnableToFulfill` error."
+izettle.com/products,/organizations/{organizationUuid}/products,silent,Delete a list of products |
+jellyfin.local,/Users/{userId},silent,Deletes a user. |
+jira.local,/api/2/filter/{id}/permission/{permission-id},silent,| Removes a share permissions from the given filter.
+jokes.one,/joke,silent,| Delete a joke. The user needs to be the owner of the joke to be able to delete it.
+journy.io,/users,silent,Delete user | Endpoint to delete a user.
+jumpseller.com,/customer_categories/{id}.json,silent,Delete an existing CustomerCategory. |
+just-eat.co.uk,/delivery/pools/{deliveryPoolId}/restaurants,silent,Remove restaurants from a delivery pool | Remove restaurants from a delivery pool
+keycloak.local,/{realm}/clients/{id}/roles/{role-name},silent,Delete a role by name |
+keyserv.solutions,/v1/ProductsApi/{serial},silent,|
+klarna.com/payments,/payments/v1/authorizations/{authorizationToken},silent,Cancel an existing authorization | Use this API call to cancel/release an authorization. If the `authorization_token` received during a Klarna Payments won’t be used to place an order immediately you could release the authorization. Read more on **[Cancel an existing authorization](https://docs.klarna.com/klarna-payments/other-actions/cancel-an-authorization/)**.
+kubernetes.io,/api/v1/namespaces/{namespace}/secrets/{name},silent,| delete a Secret
+kumpeapps.com,/kkid/wishlist,silent,Delete item from wishlist |
+launchdarkly.com,/tokens/{tokenId},silent,Delete an access token by ID. |
+learnifier.com,/orgunits/{orgid}/usergroups/{groupid}/members/{uuid},silent,Remove user group member. | Removes a user from a user group.
+letmc.com/customer,/v2/customer/{shortName}/session,silent,Logout a customer previously logged in via the Login endpoint. |
+lgtm.com,/snapshots/uploads/{session-id},borderline,"Abort database upload process | Aborts the specified upload session and deletes any uploaded parts. After the session is aborted it cannot be restarted. If any part uploads are in progress when the session is aborted, their data may not be deleted. To ensure that uploaded parts are deleted correctly, you should only abort an upload session after all part uploads have completed."
+linode.com,/lke/clusters/{clusterId}/servicetoken,silent,"Service Token Delete | Delete and regenerate the service account token for a Cluster. **Note**: When regenerating a service account token, the Cluster's control plane components and Linode CSI drivers are also restarted and configured with the new token. High Availability Clusters should not experience any disruption, while standard Clusters may experience brief control plane downtime while components are restarted."
+linqr.app,/images/{id},silent,Delete image | This endpoint allows you to delete images hosted in the LinQR storage.
+listennotes.com,/podcasts/{id},silent,"Request to delete a podcast | Podcast hosting services can use this endpoint to streamline the process of podcast deletion on behave of their users (podcasters). We will review the deletion request within 12 hours. If the podcast is already deleted, the ""status"" field in the response will be ""deleted"". Otherwise, the status field will be ""in review"". If you want to get a notification once the podcast is deleted, you can configure a webhook url in the dashboard: listennotes.com/api/dashboard/#webhooks"
+loket.nl,/providers/employers/{employerId}/documents/{documentId},silent,Delete a document in the employer dossier | __Activity name:__ DeleteDocumentByEmployerIdAndDocumentId Delete a document in the employer dossier
+magento.com,/V1/guest-carts/{cartId}/collection-point/search-request,silent,guest-carts/{cartId}/collection-point/search-request |
+maif.local/otoroshi,/api/auths/{id},silent,Delete one global auth. module config | Delete one global auth. module config
+mailchimp.com,/ecommerce/stores/{store_id}/carts/{cart_id},silent,Delete cart | Delete a cart.
+mailscript.com,/addresses/{address},silent,Delete a mailscript address |
+mastercard.com/masterpassqr,/send/v1/partners/{partnerId}/notification-registries/{account-reg-ref},silent,This service allows Mastercard Merchant QR originating and receiving partners to delete a registered PAN for notifications. | This service allows Mastercard Merchant QR originating and receiving partners to delete a registered PAN for notifications.
+mastodon.local,/api/v1/scheduled_statuses/{id},silent,| Cancel a scheduled status
+meilisearch.com,/indexes/books/documents/1,silent,Delete one document | Delete one document
+meraki.com,/organizations/{organizationId}/policyObjects/{policyObjectId},silent,Deletes a Policy Object. | Deletes a Policy Object.
+meshery.local,/api/application/{id},silent,Handle Delete for a Meshery Application File | Deletes a meshery application file with ID: id
+microcks.local,/services/{id},silent,Delete Service | Delete a Service
+microsoft.com/graph-beta,/users/{user-id}/calendarView/{event-id}/attachments/{attachment-id},silent,Delete navigation property attachments for users |
+mist.com,/api/v1/orgs/{org_id}/wxtunnels/{wxtunnel_id},silent,deleteOrgWxTunnel | Delete Org WxLAN Tunnel
+monarchinitiative.org,/variation/set/{id},silent,Deletes variant set |
+motaword.com,/projects/{projectId}/styleguides/{styleGuideId},silent,Delete a style guide | Delete the existing style guide from the project.
+mozilla.com/kinto,/buckets/{bucket_id}/collections/{collection_id}/records/{id}/attachment,silent,|
+mux.com,/video/v1/playback-restrictions/{PLAYBACK_RESTRICTION_ID},silent,Delete a Playback Restriction | Deletes a single Playback Restriction.
+n-auth.com,/servers/{serverid}/attributes/{attributekey},silent,Delete specific attribute of a specific server | Delete attribute with the specified key of a specific server. Required permission: 'servers'.
+naviplancentral.com/factfinder,/api/Expenses/{id},silent,| Description: The operation removes an Expense tied to a Fact Finder. Purpose: Allows for removal of an Expense from a Fact Finder.
+nbg.gr,/account-access-consents/{consentId},silent,Delete Account Access Consents | Delete Account Access Consents by Consent ID
+ndhm.gov.in/ndhm-healthid,/v1/account/profile,silent,Delete account |
+netbox.dev,/circuits/circuit-types/,silent,|
+netboxdemo.com,/dcim/rack-reservations/{id}/,silent,|
+netlicensing.io,/token/{tokenNumber},silent,Delete token | Delete a token by 'number'
+netlify.com,/submissions/{submission_id},silent,|
+nexmo.com/account,/accounts/{api_key}/secrets/{secret_id},silent,Revoke an API Secret |
+noosh.com,/v1/workgroups/{workgroup_id}/projects/{project_id}/teammembers/{teammember_id},silent,Delete a team member for the specific project. | Delete a team member for the specific project.
+nordigen.com,/api/v2/requisitions/{id}/,silent,| Delete requisition and its end user agreement
+notion.com,/v1/blocks/{id},silent,Delete a block | Delete a block
+nowpayments.io,/v1/subscriptions/{sub_id},silent,Delete recurring payment | Completely removes a particular payment from the recurring payment plan. You need to specify the payment plan id in the request.
+npr.org/identity,/v2/user,clear,"Delete the user's account | Use with caution as some steps are irreverisble. Initiates the user account deletion process, including removal of all user PII and account access."
+okta.local,/api/v1/users/{userId}/sessions,silent,Clear User Sessions | Clear User Sessions
+onsched.com/setup,/setup/v1/services/block/{id},clear,Delete Block | Use this endpoint to permanently Delete a Service Block. A valid serviceBlock id is required.
+openai.com,/models/{model},silent,Delete a fine-tuned model. You must have the Owner role in your organization. |
+openapi.space,/apis/{owner}/{api}/{version},silent,Deletes a particular version of the specified API |
+openbanking.org.uk/account-info-openapi,/account-access-consents/{ConsentId},silent,Delete Account Access Consents |
+openbankingproject.ch,/v1/{payment-service}/{payment-product}/{paymentId},silent,"Payment cancellation request | This method initiates the cancellation of a payment. Depending on the payment-service, the payment-product and the ASPSP's implementation, this TPP call might be sufficient to cancel a payment. If an authorisation of the payment cancellation is mandated by the ASPSP, a corresponding hyperlink will be contained in the response message. Cancels the addressed payment with resource identification paymentId if applicable to the payment-service, payment-product and received in product related timelines (e.g. before end of business day for scheduled payments of the last business day before the scheduled execution day). The response to this DELETE command will tell the TPP whether the * access method was rejected, * access method was successful, or * access method is generally applicable, but further authorisation processes are needed."
+openchannel.io/market,/apps/{appId}/versions/{version},silent,Removes AppVersion | - This method is called on behalf of a developer.
+openlinksw.com/osdb,/api/v1/services/{serviceId},silent,Unload service | Removes a service description from the OSDB Service Registry
+openpolicy.local,/v1/data/{path},silent,Delete a document | This API endpoint deletes an existing document from the server
+openstf.io,/user/devices/{serial},silent,Delete User Device | The User Devices endpoint will request for device release from stf server. It will return request accepted if device is being used by current user
+opensuse.org/obs,/group/{group_title},silent,Delete a group. | Delete a group.
+orbit.love,/{workspace_slug}/webhooks/{id},silent,Delete a webhook |
+orthanc-server.com,/studies/{id}/metadata/{name},silent,Delete metadata | Delete some metadata associated with the given DICOM study. This call will fail if trying to delete a system metadata (i.e. whose index is < 1024).
+osf.io,/schema_responses/{schema_response_id},silent,"Delete a Incomplete Schema Response | This endpoint deletes a new Schema Response. Schema Responses can only be deleted in the `in_progress` state. Once a Schema Response is transitioned to an `approved` it is immutable and another Schema Response must be created to update the Schema Response for that registration. #### Returns Returns a JSON object with a `data` key containing an updated representation of the requested Schema Response, if the request is successful. #### Errors If the request is unsuccessful, an `errors` key containing information about the failure will be returned. Refer to the [list of error codes](#tag/Errors-and-Error-Codes) to understand why this request may have failed."
+osisoft.com,/eventframes/{webId},silent,Delete an event frame. |
+ote-godaddy.com/shoppers,/v1/shoppers/{shopperId},silent,Request the deletion of a shopper profile | Notes: Shopper deletion is not supported in OTE **shopperId** is **not the same** as **customerId**. **shopperId** is a number of max length 10 digits (*ex:* 1234567890) whereas **customerId** is a UUIDv4 (*ex:* 295e3bc3-b3b9-4d95-aae5-ede41a994d13)
+pandorabots.com,/bot/{app_id}/{botname}/{file-kind}/{filename},silent,"Delete a bot file (AIML, set, map, substitution) | Delete an AIML, set, map or substitution bot file For malformed file-kind, a 404 error is returned. For invalid file or botname, a 412 error is returned. curl -v -X DELETE 'https://aiaas.pandorabots.com/bot/APP_ID/BOTNAME/FILE-KIND/FILENAME?user_key=USER_KEY'"
+patientview.org,/auth/logout/{token},silent,Log Out | Log Out
+paylocity.com,/v2/companies/{companyId}/employees/{employeeId}/localTaxes/{taxCode},silent,Delete local tax by tax code | Delete local tax by tax code
+payrun.io,/Employer/{EmployerId}/PaySchedule/{PayScheduleId}/PayRun/{PayRunId}/Employee/{EmployeeId},silent,Deletes a pay run employee | Delete pay run results for a single employee
+pdfgeneratorapi.com,/templates/templateId,silent,Delete template | Deletes the template from workspace
+pendo.io,/users/{id},silent,Delete a User | This removes most traces of a User's existence from the system. For an EndUser you might want to consider just letting them churn after a period of inactivity.
+personio.de/personnel,/company/attendances/{id},silent,| This endpoint is responsible for deleting attendance data for the company employees.
+pinecone.io,/databases/{indexName},silent,Delete Index | This operation deletes an existing index.
+pocketsmith.com,/attachments/{id},silent,Delete attachment | Deletes a particular attachment by its ID.
+postmarkapp.com/account,/senders/{signatureid},silent,Delete a Sender Signature |
+powerdns.local,/servers/{server_id}/zones/{zone_id},silent,"Deletes this zone, all attached metadata and rrsets. |"
+presalytics.io/story,/{id}/collaborators/{story_collaborator_userid},silent,Story Collaborators: Remove User | Remove a collaborator from this story
+probely.com,/labels/{id}/,silent,Delete label |
+prss.org,/api/v2/spotinsertions/{id},silent,Deletes the spot insertion with the given ID. |
+qualtrics.com,/eventsubscriptions/,silent,Remove subscription to response event | Remove event subscription
+quotes.rest,/quote/image/background,silent,| Delete a background image file. The user needs to be the owner of the background image to be able to delete it.
+rbaskets.in,/api/baskets/{name}/requests,silent,Delete all requests | Deletes all requests collected by this basket.
+readme.io,/custompages/{slug},silent,Delete custom page | Delete the custom page with this slug
+rebilly.com,/customers/{id},silent,Merge and delete a customer | Merge one duplicate customer to another target customer and delete the. former.
+redhat.local/patchman-engine,/api/patch/v1/systems/{inventory_id},silent,Delete system by inventory id | Delete system by inventory id
+redirection.io,/users/{id},silent,Removes the User resource. |
+rev.ai,/jobs/{id},clear,"Delete Job by Id | Deletes a transcription job. All data related to the job, such as input media and transcript, will be permanently deleted. A job can only be deleted once it's completed (either with success or failure)."
+reverb.com,/wants/{id},silent,Unmark an item wanted. | Unmark an item wanted.
+ritc.io,/users/{user_id}/channels/{channel_id},silent,| Remove a user channel assignment
+royalmail.com/click-and-drop,/orders/{orderIdentifiers},silent,"Delete orders | Reserved for ChannelShipper customers only - please visit ChannelShipper.com for more information Please be aware labels generated on orders which are deleted are no longer valid and must be destroyed. Cancelled label information is automatically shared with Royal Mail Revenue Protection, and should a cancelled label be identified on an item in the Royal Mail Network, you will be charged on your account and an additional handling fee applied."
+rubrikinc.github.io,/hdfs_template/{id},silent,Delete a HDFS directory template | Deletes the specfied HDFS directory template. All associated HDFS directories are deleted.
+rudder.example.local,/rules/{ruleId},silent,Delete a rule | Delete a rule.
+rumble.run,/account/orgs/{org_id},silent,Remove this organization |
+runscope.com,/buckets/{bucketKey}/messages,silent,Clear a bucket (remove all messages). |
+salesforce.local/einstein,/v2/vision/models/{modelId},silent,Delete a Model | Deletes the specified model.
+salesloft.com,/v2/person_stages/{id}.json,clear,Delete an person stage | Deletes a person stage. This operation is not reversible without contacting support. This operation can be called multiple times successfully.
+semantria.com,/document/{document_id}.{content_type},silent,Cancel document analysis | This method cancels document analysis by unique ID on Semantria side if it is waiting for analysis in queue.
+shipengine.com,/v1/batches/{batch_id},silent,Delete Batch By Id | Delete Batch By Id
+shop-pro.jp,/appstore/v1/script_tags/{scriptTagId}.json,silent,スクリプトタグの削除 |
+shorten.rest,/aliases,silent,Delete alias | Deletes a single alias by providing alias and domain. If no domain is provided the API will search for the matching alias within the Short.fyi domain
+shotstack.io,/assets/{id},silent,"Delete Asset | Delete an asset by its asset id. If a render creates multiple assets, such as thumbnail and poster images, each asset must be deleted individually by the asset id. **base URL:** https://api.shotstack.io/serve/{version}"
+shutterstock.com,/v2/catalog/collections/{collection_id}/items,silent,Remove items from catalog collection | This endpoint removes assets from a catalog collection. It does not remove the assets from the user's account's catalog.
+signl4.com,/webhooks/{webhookId},silent,Delete Webhook by Id | Deletes the specified webhook so that it will no longer be notified.
+slicebox.local,/import/sessions/{id},silent,| deletes the import session with the supplied ID
+slideroom.com,/api/v2/applicant/attributes,silent,Deletes a custom attribute for an applicant. |
+smart-me.com,/api/folder/user/assign,silent,Deletes a user to folder assignement |
+snyk.io,/org/{orgId}/provision,silent,Delete pending user provision |
+soundcloud.com,/reposts/playlists/{playlist_id},silent,Removes a repost on a playlist as the authenticated user |
+spoonacular.com,/mealplanner/{username}/day/{date},silent,Clear Meal Plan Day | Delete all planned items from the user's meal plan for a specific day.
+spotify.com/sonallux,/me/shows,silent,Remove User's Saved Shows | Delete one or more shows from current Spotify user's library.
+storecove.com,/webhook_instances/{guid},silent,DELETE a WebhookInstance | DELETE a specific WebhookInstance
+stream-io-api.com,/push_providers/{type}/{name},silent,Delete a push provider | Delete a push provider from v2 with multi bundle/package support. v1 isn't supported in this endpoint
+stripe.com,/v1/customers/{customer}/bank_accounts/{id},silent,| Delete a specified source for a given customer.
+superset.apache.local/superset,/dashboard/,silent,| Deletes multiple Dashboards in a bulk operation.
+surevoip.co.uk,/customers/{account}/announcements/{announcement_id},silent,Delete an announcement audio file |
+svix.com,/api/v1/app/{app_id}/msg/{msg_id}/content/,borderline,Delete message payload | Delete the given message's payload. Useful in cases when a message was accidentally sent with sensitive content. The message can't be replayed or resent once its payload has been deleted or expired.
+swaggerhub.com,/projects/{owner}/{projectId},silent,Delete a project |
+taggun.io,/api/validation/v1/campaign/settings/delete/{campaignId},silent,delete campaign settings for a client |
+taxamo.com,/api/v1/transactions/{key},silent,Delete transaction |
+telnyx.com,/documents/{id},silent,"Delete a document | Delete a document. A document can only be deleted if it's not linked to a service. If it is linked to a service, it must be unlinked prior to deleting."
+telstra.com,/virtual-numbers/{virtual-number},silent,delete a virtual number | Use **virtual-number** to remove a Virtual Number that's been assigned to your account.
+thesmsworks.co.uk,/messages/schedule/{messageid},silent,| Cancels a scheduled SMS message
+thetvdb.com,/user/ratings/{itemType}/{itemId},silent,| This route deletes a given rating of a given type.
+threatjammer.com,/v1/allowlist/private/{allowlist_id},silent,"Delete all the bindings between a user and a private allowlist. | ### What Delete all the bindings between a user and a private allowlist. This will remove the content of the allowlist, the allowlist from the user and also all the origins that are using the allowlist. This is an asynchronous operation. It can take several seconds until the operation completes, but the request willimmediately return a 202 Accepted response. ### Parameters In the query string the ID of the private allow list to delete. ### Result It should always return a 202 Accepted response with an empty body. ### Errors - If the list does not exist, it will return a 404 error. - If the allow list is not a valid UUID, it will return a 422 error. It will return the API Global errors described in the API description."
+tl-api.azurewebsites.net,/api/Package,silent,Delete existing package |
+traccar.org,/devices/{id},silent,Delete a Device |
+tradematic.com,/cloud/connections/{connectionid},silent,Delete connection by ID | Delete connection by ID
+trakt.tv,/comments/{id},silent,"Delete a comment or reply | #### &#128274; OAuth Required Delete a single comment. The OAuth user must match the author of the comment in order to delete it. If not, a `401` HTTP status code is returned. The comment must also be less than 2 weeks old or have 0 replies. If not, a `409` HTTP status is returned."
+trello.com,/members/{idMember}/savedSearches/{idSavedSearch},silent,deleteMembersSavedSearchesByIdMemberByIdSavedSearch() |
+truora.com,/v1/config,silent,"Delete Custom Type | Allows deleting a custom type. Person, vehicle, and company types cannot be deleted"
+turbinelabs.io,/listener/{listenerKey},silent,delete listener | Delete existing listener
+tvmaze.com,/user/votes/episodes/{episode_id},silent,Remove an episode vote |
+twilio.com/twilio_ip_messaging_v1,/v1/Services/{ServiceSid}/Channels/{Sid},silent,|
+twinehealth.com,/calendar_event/{id},silent,Delete a calendar event | Delete a calendar event by id
+twitter.com/current,/2/users/{id}/likes/{tweet_id},silent,Causes the User (in the path) to unlike the specified Tweet | Causes the User (in the path) to unlike the specified Tweet. The User must match the User context authorizing the request
+tyk.com,/tyk/oauth/clients/{apiId}/{clientId},silent,| Delete the OAuth client
+uebermaps.com,/maps/{id}/subscriptions,silent,Unsubscribe from map | Unsubscribe from map.
+up.com.au,/webhooks/{id},silent,"Delete webhook | Delete a specific webhook by providing its unique identifier. Once deleted, webhook events will no longer be sent to the configured URL."
+vatapi.com,/invoice/{id},silent,Delete an invoice |
+velopayments.com,/v3/sourceAccounts/{sourceAccountId},silent,Delete a source account by ID | Mark a source account as deleted by ID
+vercel.com,/v1/edge-config/{edgeConfigId}/tokens,silent,Delete one or more Edge Config tokens | Deletes one or more tokens of an existing Edge Config.
+vestorly.com,/custom_feed_filters/{id},silent,| Deletes the Category's filter
+victorops.com,/api-public/v1/user/{user}/contact-methods/phones/{contactId},silent,Delete a contact phone for a user | Delete the indicated contact phone for the user This API may be called a maximum of 60 times per minute.
+vimeo.com,/me/projects/{project_id}/videos,silent,Remove a list of videos from a project | This method removed multiple videos from the specified project.
+visagecloud.com,/rest/v1.1/collection/{id},silent,Delete existing collection with associated profiles and faces. |
+visma.com,/v1/projectworktypes/{guid},silent,"Deletes a project work type. | Returns: No Content (204) if succeeded. The ""UseWorktypesFromSetting"" flag for the Project should be false (the project should not use the organization list of work types)."
+visma.net,/controller/api/v1/customerCreditNote/{creditNoteNumber},silent,Deletes a specific Customer Credit Note | Response Message has StatusCode NoContent if DELETE operation succeed
+visualstudio.com,/api/v1/tenant/{tenantId}/PoolGroup/{poolGroupName},silent,|
+vmware.local/vrni,/auth/token,silent,Delete an auth token. | Deletes the auth token provided in Authorization header. Deleting an expired or invalid token will result in 401 Unauthorized error.
+vocadb.net,/api/albums/comments/{commentId},silent,|
+vonage.com/vgis,/self/calls/{id}/hold,silent,Unhold |
+vtex.local/Logistics-API,/api/logistics/pvt/configuration/warehouses/{warehouseId},silent,Remove warehouse | Deletes given warehouse by warehouse ID.
+walmart.com/price,/v3/repricer/strategy/{strategyCollectionId},silent,Delete Repricer Strategy | Deletes the strategy
+watchful.li,/ssousers/{id},silent,Delete a specific SSO User | Delete a specific SSO User
+waterlinked.com,/api/v1/poi/{ID},silent,Delete poi |
+webflow.com,/models/{modelId}/dataBundles/{dataBundleId},silent,|
+whapi.com/sessions,/tickets/{tgt},silent,Log out a customer. | Logs out a customer.
+whatsapp.local,/groups/{GroupId}/icon,silent,Delete-Group-Icon |
+windows.net/graphrbac,/{tenantID}/users/{upnOrObjectId},silent,| Delete a user.
+wiremock.org/admin,/__admin/requests,silent,Delete all requests in journal |
+wowza.com,/players/{player_id}/urls/{id},silent,Delete a player URL | This operation deletes a player URL.
+xero.com/xero_accounting,/ContactGroups/{ContactGroupID}/Contacts/{ContactID},silent,Deletes a specific contact from a contact group using a unique contact Id |
+xtrf.eu,/tasks/{taskId},silent,Removes a task. | Removes a task.
+yodlee.com,/documents/{documentId},silent,Delete Document | The delete document service allows the consumer to delete a document. The deleted document will not be returned in the get documents API. The HTTP response code is 204 (success without content). Documents can be deleted only if the document related dataset attributes are subscribed.
+youneedabudget.com,/budgets/{budget_id}/transactions/{transaction_id},silent,Deletes an existing transaction | Deletes a transaction
+zeit.co,/v1/integrations/webhooks/:id,silent,Remove a webhook by id |
+zeno.fm,/api/v2/podcasts/{podcastKey},silent,| Delete podcast
+zoom.us,/webinars/{webinarId}/panelists,silent,Remove panelists | Remove all the panelists from a Webinar. **Scopes:** `webinar:write:admin` `webinar:write` **[Rate Limit Label](https://marketplace.zoom.us/docs/api-reference/rate-limits#rate-limits):** `Light` **Prerequisites:** * Pro or a higher plan with [Webinar Add-on](https://zoom.us/webinar).
+zoomconnect.com,/api/rest/v1/messages/{messageId},silent,delete | Deletes a message
+zuora.com,/v1/taxationitems/{id},silent,Delete a taxation item | Deletes a specific taxation item by ID.

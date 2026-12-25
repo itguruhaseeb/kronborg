@@ -1,0 +1,13 @@
+{
+  "apis": 2658,
+  "failed_to_parse": 20,
+  "without_operations": 10,
+  "operations": {
+    "delete": 13255,
+    "get": 60188,
+    "head": 113,
+    "patch": 7938,
+    "post": 36280,
+    "put": 7468
+  }
+}
