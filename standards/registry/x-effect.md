@@ -62,7 +62,7 @@ The value is a string, as shorthand for the `state` alone, or an object.
 
 A declaration is a claim by the author of the description. The specification sets out how a consumer derives an effect class (`read`, `reversible`, `compensable`, `irreversible`) and the Model Context Protocol tool annotations from it, and when a consumer may rely on it.
 
-Specification, JSON Schema, test vectors and two implementations: <https://github.com/itguruhaseeb/toolgantry/tree/main/standards>
+Specification, JSON Schema, test vectors and two implementations: <https://github.com/itguruhaseeb/kronborg/tree/main/standards>
 
 Used by: Kronborg.
 {% endcapture %}

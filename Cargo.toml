@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 license = "AGPL-3.0-only"
-repository = "https://github.com/itguruhaseeb/toolgantry"
+repository = "https://github.com/itguruhaseeb/kronborg"
 authors = ["Haseeb Mohammed Afsar"]
 
 [workspace.dependencies]

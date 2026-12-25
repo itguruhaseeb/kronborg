@@ -4,8 +4,8 @@ description: MCP gateway that turns reviewed APIs into governed tools
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
-home: https://github.com/itguruhaseeb/toolgantry
-sources: [https://github.com/itguruhaseeb/toolgantry]
+home: https://github.com/itguruhaseeb/kronborg
+sources: [https://github.com/itguruhaseeb/kronborg]
 kubeVersion: ">=1.27.0-0"
 annotations:
   artifacthub.io/license: AGPL-3.0-only

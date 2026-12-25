@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 FROM ${RUNTIME_IMAGE}
 LABEL org.opencontainers.image.title="Kronborg" \
       org.opencontainers.image.description="MCP gateway that turns reviewed APIs into governed tools" \
-      org.opencontainers.image.source="https://github.com/itguruhaseeb/toolgantry" \
+      org.opencontainers.image.source="https://github.com/itguruhaseeb/kronborg" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY --from=build /kronborg /usr/local/bin/kronborg
 COPY --from=build --chown=65532:65532 --chmod=700 /data /data

@@ -1,6 +1,6 @@
 replicaCount: 2
 image:
-  repository: ghcr.io/itguruhaseeb/toolgantry
+  repository: ghcr.io/itguruhaseeb/kronborg
   tag: ""  # defaults to the chart's appVersion
   pullPolicy: IfNotPresent
 imagePullSecrets: []

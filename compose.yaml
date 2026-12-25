@@ -18,7 +18,7 @@ services:
       retries: 10
 
   gateway:
-    image: ${KRONBORG_IMAGE:-ghcr.io/itguruhaseeb/toolgantry:latest}
+    image: ${KRONBORG_IMAGE:-ghcr.io/itguruhaseeb/kronborg:latest}
     build: .
     deploy:
       replicas: 2
@@ -49,7 +49,7 @@ services:
 
   demo-api:
     profiles: [demo]
-    image: ${KRONBORG_IMAGE:-ghcr.io/itguruhaseeb/toolgantry:latest}
+    image: ${KRONBORG_IMAGE:-ghcr.io/itguruhaseeb/kronborg:latest}
     build: .
     command: [demo-api, --listen, "0.0.0.0:9100"]
     # Reachable from this machine only, so that the end-to-end test can look at what really happened.

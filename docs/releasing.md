@@ -1,7 +1,7 @@
 # Releasing
 
 1. Update the version in `Cargo.toml`, `deploy/helm/kronborg/Chart.yaml`, `CITATION.cff` and `CHANGELOG.md`, and add `date-released` to `CITATION.cff`.
-2. Push a tag such as `v0.1.0`. The release workflow publishes the image to `ghcr.io/itguruhaseeb/toolgantry`.
+2. Push a tag such as `v0.1.0`. The release workflow publishes the image to `ghcr.io/itguruhaseeb/kronborg`.
 3. Create the GitHub release from the tag.
 
 ## A DOI for citations

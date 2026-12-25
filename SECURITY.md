@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please report it privately through [GitHub's vulnerability reporting](https://github.com/itguruhaseeb/toolgantry/security/advisories/new), not in a public issue. Include the version, what an attacker gains and the steps to reproduce it.
+Please report it privately through [GitHub's vulnerability reporting](https://github.com/itguruhaseeb/kronborg/security/advisories/new), not in a public issue. Include the version, what an attacker gains and the steps to reproduce it.
 
 This is a young project with one maintainer. Expect a first answer within about a week. You will be credited in the advisory unless you prefer otherwise.
 

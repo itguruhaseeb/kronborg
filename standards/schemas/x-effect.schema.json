@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/itguruhaseeb/toolgantry/blob/main/standards/schemas/x-effect.schema.json",
+  "$id": "https://github.com/itguruhaseeb/kronborg/blob/main/standards/schemas/x-effect.schema.json",
   "title": "Operation Effects 0.1: the value of x-effect on an OpenAPI Operation Object",
   "description": "What a successful call to the operation does. A value this schema rejects counts as no declaration.",
   "oneOf": [

@@ -30,7 +30,7 @@ Most MCP gateways route to servers that already exist and trust what those serve
 You need Docker and `git`. The first build takes a few minutes.
 
 ```bash
-git clone https://github.com/itguruhaseeb/toolgantry && cd toolgantry
+git clone https://github.com/itguruhaseeb/kronborg && cd kronborg
 cat > .env <<EOF
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
 KRONBORG_MASTER_KEY=$(openssl rand -base64 32)
@@ -155,7 +155,7 @@ Use GitHub's "Cite this repository" button or [CITATION.cff](CITATION.cff):
   title   = {Kronborg: a governed gateway from organizational APIs to Model Context Protocol servers},
   year    = {2026},
   version = {0.1.0},
-  url     = {https://github.com/itguruhaseeb/toolgantry}
+  url     = {https://github.com/itguruhaseeb/kronborg}
 }
 ```
 
