@@ -102,4 +102,4 @@ To check your own implementation, read the same files. Their format is described
 
 ## Cite
 
-Each specification ends with a "How to cite" section that has a plain reference and a BibTeX entry. Name the version, for example "Operation Effects, version 0.1". To cite the gateway, use [`CITATION.cff`](../CITATION.cff).
+Each specification ends with a "How to cite" section that has a plain reference and a BibTeX entry. Name the version, for example "Operation Effects, version 0.1". Version 0.1 of both is archived with Kronborg 0.1.0 at <https://doi.org/10.5281/zenodo.25641310>. To cite the gateway, use [`CITATION.cff`](../CITATION.cff).

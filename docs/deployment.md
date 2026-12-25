@@ -14,17 +14,18 @@ Replicas keep no state of their own. MCP 2026-07-28 has no sessions and the gate
 ## Container
 
 ```bash
-docker build -t kronborg .
 docker run -d --name kronborg -p 8080:8080 -v kronborg:/data \
-  -e KRONBORG_PUBLIC_URL=http://localhost:8080 kronborg
+  -e KRONBORG_PUBLIC_URL=http://localhost:8080 ghcr.io/itguruhaseeb/kronborg:0.1.0
 docker logs kronborg    # shows the first administrator token, once
 ```
 
-The image is about 21 MB compressed, has no shell, and runs as user 65532. It works with a read-only root file system and no capabilities. Behind a company mirror, pass `--build-arg NODE_IMAGE=`, `RUST_IMAGE=` and `RUNTIME_IMAGE=`.
+Released images are at `ghcr.io/itguruhaseeb/kronborg` for amd64 and arm64, tagged with the version and with `latest`. The image is about 21 MB compressed, has no shell, and runs as user 65532. It works with a read-only root file system and no capabilities.
+
+To build it yourself, run `docker build -t kronborg .` in a clone of the repository. Behind a company mirror, pass `--build-arg NODE_IMAGE=`, `RUST_IMAGE=` and `RUNTIME_IMAGE=`.
 
 ## Docker Compose
 
-`compose.yaml` runs two replicas behind nginx with PostgreSQL. Copy `.env.example` to `.env`, fill in the three secrets and run `docker compose up -d --build`. Scale with `--scale gateway=4`.
+`compose.yaml` runs two replicas behind nginx with PostgreSQL. Copy `.env.example` to `.env`, fill in the three secrets and run `docker compose up -d`. This pulls the latest released image. Add `--build` to build from the source instead, or set `KRONBORG_IMAGE`, for example to `ghcr.io/itguruhaseeb/kronborg:0.1.0`, to stay on one version. Scale with `--scale gateway=4`.
 
 Put TLS in front of it before real use, and set `KRONBORG_PUBLIC_URL` to the `https://` address.
 
@@ -37,12 +38,11 @@ kubectl create secret generic kronborg \
   --from-literal=bootstrap-token="kbo_$(openssl rand -hex 24)"
 
 helm install kronborg deploy/helm/kronborg \
-  --set image.repository=registry.example.com/kronborg \
   --set publicUrl=https://mcp.example.com \
   --set ingress.enabled=true --set ingress.host=mcp.example.com
 ```
 
-The chart sets probes, a disruption budget, and a restricted security context. Autoscaling and a Prometheus `ServiceMonitor` are options in [values.yaml](../deploy/helm/kronborg/values.yaml). The chart is linted and rendered in tests. It has not been run on a live cluster yet.
+The chart uses the released image of its own version. To take the image from your own registry, set `image.repository`. The chart sets probes, a disruption budget, and a restricted security context. Autoscaling and a Prometheus `ServiceMonitor` are options in [values.yaml](../deploy/helm/kronborg/values.yaml). The chart is linted and rendered in tests. It has not been run on a live cluster yet.
 
 ## The load balancer
 

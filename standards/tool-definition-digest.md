@@ -181,7 +181,7 @@ node standards/reference/make-vectors.mjs      # regenerates the vectors
 
 ## How to cite
 
-> H. Mohammed Afsar. "Tool Definition Digest: one identifier for exactly what a client was shown when it approved a tool." Version 0.1, December 2026. <https://github.com/itguruhaseeb/kronborg/blob/main/standards/tool-definition-digest.md>
+> H. Mohammed Afsar. "Tool Definition Digest: one identifier for exactly what a client was shown when it approved a tool." Version 0.1, December 2026. <https://github.com/itguruhaseeb/kronborg/blob/main/standards/tool-definition-digest.md>. Archived with Kronborg 0.1.0, <https://doi.org/10.5281/zenodo.25641310>.
 
 ```bibtex
 @misc{mohammedafsar2026tooldefinitiondigest,
@@ -189,7 +189,8 @@ node standards/reference/make-vectors.mjs      # regenerates the vectors
   title        = {Tool Definition Digest: one identifier for exactly what a client was shown when it approved a tool},
   year         = {2026},
   month        = dec,
-  note         = {Specification, version 0.1},
+  note         = {Specification, version 0.1. Archived with Kronborg v0.1.0},
+  doi          = {10.5281/zenodo.25641310},
   howpublished = {\url{https://github.com/itguruhaseeb/kronborg/blob/main/standards/tool-definition-digest.md}}
 }
 ```

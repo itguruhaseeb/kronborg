@@ -40,7 +40,8 @@ The paper and the labels are under [CC BY 4.0](https://creativecommons.org/licen
   author = {Mohammed Afsar, Haseeb},
   title  = {Can It Be Undone? What Public API Definitions Tell an AI Agent},
   year   = {2026},
-  note   = {Preprint, version 1},
+  note   = {Preprint, version 1. Archived with Kronborg v0.1.0},
+  doi    = {10.5281/zenodo.25641310},
   url    = {https://github.com/itguruhaseeb/kronborg/tree/main/research/can-it-be-undone}
 }
 ```

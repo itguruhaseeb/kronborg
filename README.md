@@ -2,6 +2,8 @@
 
 # Kronborg
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25641309.svg)](https://doi.org/10.5281/zenodo.25641309)
+
 **Turn your organization's APIs into governed MCP servers.**
 
 Kronborg is a self-hosted gateway between AI agents and the systems they use. You register an API, the gateway compiles it into tools, a person reviews them, and agents get one MCP endpoint with access control, confirmation, masking, limits and an audit log.
@@ -29,7 +31,7 @@ Most MCP gateways route to servers that already exist and trust what those serve
 
 ## Quick start
 
-You need Docker and `git`. The first build takes a few minutes.
+You need Docker and `git`.
 
 ```bash
 git clone https://github.com/itguruhaseeb/kronborg && cd kronborg
@@ -38,10 +40,12 @@ POSTGRES_PASSWORD=$(openssl rand -hex 24)
 KRONBORG_MASTER_KEY=$(openssl rand -base64 32)
 KRONBORG_BOOTSTRAP_TOKEN=kbo_$(openssl rand -hex 24)
 EOF
-docker compose --profile demo up -d --build
+docker compose --profile demo up -d
 ```
 
-This starts two gateway replicas behind nginx, PostgreSQL and a sample order API. Fill it with sample data, then sign in at <http://localhost:8080> with the bootstrap token from `.env`:
+This pulls the released image, about 21 MB for amd64 or arm64, and starts two gateway replicas behind nginx, PostgreSQL and a sample order API. To run the code you cloned instead of the latest release, add `--build`. The first build takes a few minutes.
+
+Fill it with sample data, then sign in at <http://localhost:8080> with the bootstrap token from `.env`:
 
 ```bash
 scripts/demo.py --token "$(grep -oP 'BOOTSTRAP_TOKEN=\K.*' .env)" --url http://localhost:8080 --api http://172.31.250.10:9100
@@ -167,7 +171,7 @@ Kronborg is new and there is room to shape it. Good places to start:
 
 ## Citing
 
-Use GitHub's "Cite this repository" button or [CITATION.cff](CITATION.cff). Each [specification](standards/README.md) has its own citation at its end.
+Use GitHub's "Cite this repository" button or [CITATION.cff](CITATION.cff). Every release is archived at Zenodo: [10.5281/zenodo.25641310](https://doi.org/10.5281/zenodo.25641310) is version 0.1.0, and [10.5281/zenodo.25641309](https://doi.org/10.5281/zenodo.25641309) always leads to the latest version. Each [specification](standards/README.md) has its own citation at its end.
 
 ```bibtex
 @software{kronborg,
@@ -175,6 +179,7 @@ Use GitHub's "Cite this repository" button or [CITATION.cff](CITATION.cff). Each
   title   = {Kronborg: a governed gateway from organizational APIs to Model Context Protocol servers},
   year    = {2026},
   version = {0.1.0},
+  doi     = {10.5281/zenodo.25641310},
   url     = {https://github.com/itguruhaseeb/kronborg}
 }
 ```

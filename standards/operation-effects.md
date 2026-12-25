@@ -445,7 +445,7 @@ The OpenAPI Initiative keeps a registry of extension names. The entry for `x-eff
 
 ## How to cite
 
-> H. Mohammed Afsar. "Operation Effects: an OpenAPI extension that says what an operation does." Version 0.1, December 2026. <https://github.com/itguruhaseeb/kronborg/blob/main/standards/operation-effects.md>
+> H. Mohammed Afsar. "Operation Effects: an OpenAPI extension that says what an operation does." Version 0.1, December 2026. <https://github.com/itguruhaseeb/kronborg/blob/main/standards/operation-effects.md>. Archived with Kronborg 0.1.0, <https://doi.org/10.5281/zenodo.25641310>.
 
 ```bibtex
 @misc{mohammedafsar2026operationeffects,
@@ -453,7 +453,8 @@ The OpenAPI Initiative keeps a registry of extension names. The entry for `x-eff
   title        = {Operation Effects: an {OpenAPI} extension that says what an operation does},
   year         = {2026},
   month        = dec,
-  note         = {Specification, version 0.1},
+  note         = {Specification, version 0.1. Archived with Kronborg v0.1.0},
+  doi          = {10.5281/zenodo.25641310},
   howpublished = {\url{https://github.com/itguruhaseeb/kronborg/blob/main/standards/operation-effects.md}}
 }
 ```
