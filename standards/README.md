@@ -87,7 +87,7 @@ To check your own implementation, read the same files. Their format is described
 | `vectors/digests.json` | 19 tool definitions with digests, and 4 texts that must be refused |
 | `vectors/numbers.json` | 2,244 doubles with their ECMAScript text |
 | `reference/` | Python implementations, the vector generator, the schema check |
-| `registry/x-effect.md` | Draft entry for the OpenAPI Initiative extension registry. Not submitted. |
+| `registry/x-effect.md` | Entry for the OpenAPI Initiative extension registry. Submitted as [OAI/spec.openapis.org#175](https://github.com/OAI/spec.openapis.org/pull/175), under review. |
 | `PROCESS.md` | How a specification changes, how versions work and how contributors are credited |
 | `IMPLEMENTATIONS.md` | Implementations that pass the vectors, and how to add yours |
 | `LICENSE.md` | Licences for this directory: CC BY 4.0 for text, Apache-2.0 for the rest |
@@ -95,7 +95,7 @@ To check your own implementation, read the same files. Their format is described
 ## Status and what comes next
 
 - The names under `_meta` (`io.github.itguruhaseeb/effect` and `…/digest`) are placeholders tied to this repository. They move to neutral names if a standards body takes either proposal up.
-- `x-effect` is meant for the OpenAPI Initiative's extension registry, which accepts entries by pull request.
+- `x-effect` was submitted to the OpenAPI Initiative's extension registry on 25 December 2026 as [OAI/spec.openapis.org#175](https://github.com/OAI/spec.openapis.org/pull/175). It is under review and not in the registry yet. The reviewers of that registry have asked earlier submissions for a namespaced name and for use beyond one project, so [an implementation of your own](IMPLEMENTATIONS.md) or an API description that declares `x-effect` helps it along.
 - The digest is meant as input to the MCP community's work on tool identity. The MCP process asks for a sponsor from a working group before a formal proposal, so the first step there is discussion.
 - Feedback is welcome through the ["Standards" issue form](https://github.com/itguruhaseeb/kronborg/issues/new?template=standard.yml). [`PROCESS.md`](PROCESS.md) says how a specification changes.
 - Implementations in other languages are wanted. [`IMPLEMENTATIONS.md`](IMPLEMENTATIONS.md) says how to get yours listed.

@@ -34,7 +34,7 @@ To cite a specification, use the entry in its "How to cite" section.
 
 ## Where the specifications may go
 
-`x-effect` is meant for the OpenAPI Initiative's registry of extensions. The digest is meant as input to the Model Context Protocol community's work on the identity of tools. If either is taken up there, the names under `_meta` move from this repository's prefix to neutral names, further changes are made in that body's process, and the text here stays as the record of the draft.
+`x-effect` is meant for the OpenAPI Initiative's registry of extensions, and its entry is under review there as [OAI/spec.openapis.org#175](https://github.com/OAI/spec.openapis.org/pull/175). The digest is meant as input to the Model Context Protocol community's work on the identity of tools. If either is taken up there, the names under `_meta` move from this repository's prefix to neutral names, further changes are made in that body's process, and the text here stays as the record of the draft.
 
 ## Licence of contributions
 

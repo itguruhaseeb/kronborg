@@ -2,6 +2,10 @@
 
 This project follows [semantic versioning](https://semver.org). Before 1.0, a minor version can contain breaking changes, which are listed here.
 
+## Unreleased
+
+- Standards: the registry entry for `x-effect` was submitted to the OpenAPI Initiative as [OAI/spec.openapis.org#175](https://github.com/OAI/spec.openapis.org/pull/175) and is under review. The specification, the standards overview and the README say so.
+
 ## 0.1.0, 2026-12-25
 
 First version.

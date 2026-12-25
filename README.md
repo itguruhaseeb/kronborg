@@ -100,7 +100,7 @@ To see it for an API of your own, open [Can it be undone?](https://itguruhaseeb.
 
 [![The page checking the sample API: with nothing declared, six of ten operations say nothing about undoing; with declarations, none](docs/images/can-it-be-undone.gif)](https://itguruhaseeb.github.io/kronborg/)
 
-Both are version 0.1, published as public drafts for comment. [Read more](standards/README.md), [say what is wrong with them](https://github.com/itguruhaseeb/kronborg/issues/new?template=standard.yml), or [implement one in your language](standards/IMPLEMENTATIONS.md).
+Both are version 0.1, published as public drafts for comment. The entry for `x-effect` in the OpenAPI Initiative's extension registry is [under review](https://github.com/OAI/spec.openapis.org/pull/175). [Read more](standards/README.md), [say what is wrong with them](https://github.com/itguruhaseeb/kronborg/issues/new?template=standard.yml), or [implement one in your language](standards/IMPLEMENTATIONS.md).
 
 ## How it looks
 

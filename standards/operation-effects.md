@@ -441,7 +441,7 @@ cargo test -p kronborg-compiler --test standards
 
 ## 14. Registration
 
-The OpenAPI Initiative keeps a registry of extension names. A draft entry for `x-effect` is in [`registry/x-effect.md`](registry/x-effect.md). It has not been submitted.
+The OpenAPI Initiative keeps a registry of extension names. The entry for `x-effect` is in [`registry/x-effect.md`](registry/x-effect.md). It was submitted on 25 December 2026 as [OAI/spec.openapis.org#175](https://github.com/OAI/spec.openapis.org/pull/175) and is under review. Until that pull request is merged, `x-effect` is not in the registry.
 
 ## How to cite
 
