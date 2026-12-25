@@ -62,12 +62,15 @@ The value is a string, as shorthand for `state` alone, or an object with these f
 
 A declaration is a claim by the author of the description. The specification says how a consumer derives an effect class (`read`, `reversible`, `compensable` or `irreversible`) and the Model Context Protocol tool annotations from it, and when a consumer may rely on it.
 
+The extension describes what a call does. What the data is belongs to other entries in this registry, such as `x-data-classification` and `x-sensitive-data`.
+
 It can appear as a property in the following objects: `{{page.objects|jsonify}}`.
 
 References:
 - [Operation Effects, version 0.1](https://github.com/itguruhaseeb/kronborg/blob/main/standards/operation-effects.md): the specification, with a JSON Schema and 50 test vectors.
 - [JSON Schema](https://github.com/itguruhaseeb/kronborg/blob/main/standards/schemas/x-effect.schema.json): the complete schema. The one on this page leaves out patterns and descriptions.
 - [Discussion #5255](https://github.com/OAI/OpenAPI-Specification/discussions/5255): the request for standard metadata about the effects of operations.
+- [Can it be undone?](https://itguruhaseeb.github.io/kronborg/): a page that checks an API description in the browser and shows which operations state their effect. The description is not uploaded.
 
 Used by: (informational)
 
