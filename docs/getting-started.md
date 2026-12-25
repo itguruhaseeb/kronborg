@@ -91,4 +91,4 @@ export TOOLGANTRY_URL=https://mcp.example.com TOOLGANTRY_TOKEN=tgo_...   # publi
 toolgantry push --service orders --note "Release 4.2" openapi.yaml
 ```
 
-The service is created if it does not exist. The submission waits for a reviewer like any other change.
+The service is created if it does not exist. Add `--base-url https://orders.example.com` if the definition names no server. The submission waits for a reviewer like any other change.
