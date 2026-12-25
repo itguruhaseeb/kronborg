@@ -9,6 +9,7 @@ const BLANK: Server = {
   mode: "direct",
   enabled: true,
   members: [],
+  prefix_names: true,
   access: [],
   confirm_at: "destructive",
   redact: ["credential", "financial"],
@@ -175,12 +176,21 @@ function Editor({ view, services, consumers, onSaved }: { view: ServerView; serv
             </tbody>
           </table>
         </div>
+        {s.members.length === 1 && (
+          <label className="check pad">
+            <input type="checkbox" checked={s.prefix_names} onChange={(e) => set({ prefix_names: e.target.checked })} />
+            <span>
+              Start tool names with the service
+              <small>Turn this off to keep the names an existing MCP server already uses.</small>
+            </span>
+          </label>
+        )}
         {free.length > 0 && (
           <div className="pad">
             <select
               aria-label="Add a service"
               value=""
-              onChange={(e) => set({ members: [...s.members, { service_id: e.target.value, include: [], exclude: [] }] })}
+              onChange={(e) => set({ members: [...s.members, { service_id: e.target.value, include: [], exclude: [] }], prefix_names: true })}
             >
               <option value="">Add a service…</option>
               {free.map((x) => (

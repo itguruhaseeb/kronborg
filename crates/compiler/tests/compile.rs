@@ -218,3 +218,33 @@ fn garbage_is_an_error_not_a_panic() {
         assert!(compile(s).is_err(), "{s:?}");
     }
 }
+
+#[test]
+fn yaml_oddities() {
+    let v = toolgantry_compiler::parse("200: ok\ntrue: 1\nbig: 18446744073709552000\nneg: -5\nf: 1.5\nn: ~\nt: !x [1, a]\n").unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({ "200": "ok", "true": 1, "big": 18446744073709552000.0, "neg": -5, "f": 1.5, "n": null, "t": [1, "a"] })
+    );
+    assert!(toolgantry_compiler::parse("? [a]\n: 1\n").is_err());
+}
+
+/// Large APIs link most of their types to each other. The result must stay bounded and still be a valid schema.
+#[test]
+fn densely_linked_types_stay_bounded() {
+    let n = 400;
+    let schemas: serde_json::Map<String, serde_json::Value> = (0..n)
+        .map(|i| {
+            let props: serde_json::Map<String, serde_json::Value> = (1..=20)
+                .map(|k| (format!("p{k}"), serde_json::json!({ "$ref": format!("#/components/schemas/T{}", (i * k + 1) % n) })))
+                .collect();
+            (format!("T{i}"), serde_json::json!({ "type": "object", "properties": props }))
+        })
+        .collect();
+    let spec = serde_json::json!({ "openapi": "3.1.0", "info": { "title": "t", "version": "1" }, "servers": [{ "url": "https://x.test" }],
+        "components": { "schemas": schemas }, "paths": { "/a": { "post": { "operationId": "a",
+            "requestBody": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/T1" } } } } } } } });
+    let c = toolgantry_compiler::compile(&spec.to_string()).unwrap();
+    assert!(c.tools[0].est_tokens < 60_000, "{}", c.tools[0].est_tokens);
+    jsonschema::validator_for(&c.tools[0].input_schema).unwrap();
+}

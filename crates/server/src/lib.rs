@@ -17,5 +17,6 @@ pub mod mcp;
 pub mod metrics;
 pub mod redact;
 pub mod registry;
+pub mod search;
 pub mod state;
 pub mod upstream;

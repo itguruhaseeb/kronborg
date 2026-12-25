@@ -30,6 +30,15 @@ fn write_private(path: &Path, body: &str) -> anyhow::Result<()> {
     o.open(path).and_then(|mut f| f.write_all(body.as_bytes())).with_context(|| format!("cannot write {}", path.display()))
 }
 
+/// Creates the data directory so that only its owner can read the database in it.
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(path)
+}
+
 fn master_key(cfg: &Config) -> anyhow::Result<[u8; 32]> {
     if let Some(k) = cfg.master_key.as_deref().filter(|k| !k.is_empty()) {
         return Keys::parse_master(k);
@@ -51,7 +60,7 @@ pub async fn build(cfg: Config) -> anyhow::Result<(App, tokio::task::JoinHandle<
     let url = match cfg.database_url.as_deref().filter(|u| !u.is_empty()) {
         Some(u) => u.to_string(),
         None => {
-            std::fs::create_dir_all(&cfg.data_dir).with_context(|| format!("cannot create {}", cfg.data_dir.display()))?;
+            private_dir(&cfg.data_dir).with_context(|| format!("cannot create {}", cfg.data_dir.display()))?;
             format!("sqlite://{}?mode=rwc", cfg.data_dir.join("toolgantry.db").display())
         }
     };
@@ -82,7 +91,8 @@ pub async fn build(cfg: Config) -> anyhow::Result<(App, tokio::task::JoinHandle<
         }
     }
     let (audit, writer) = Audit::start(db.clone(), keys.clone()).await?;
-    let egress = Egress::with_proxy(cfg.egress_allow.clone(), cfg.egress_proxy.as_deref().filter(|p| !p.is_empty()))?;
+    let egress =
+        Egress::with_proxy(cfg.egress_allow.iter().flatten().copied().collect(), cfg.egress_proxy.as_deref().filter(|p| !p.is_empty()))?;
     let app = App::new(cfg, db, keys, audit, egress).await?;
     tokio::spawn(registry::background(app.clone()));
     Ok((app, writer))

@@ -21,6 +21,7 @@ pub mod model;
 pub mod openapi;
 pub mod schema;
 mod swagger2;
+mod yaml;
 
 pub use diff::{CatalogDiff, ToolChange, diff};
 pub use model::*;
@@ -69,40 +70,5 @@ pub fn parse(source: &str) -> Result<Value, CompileError> {
     {
         return Ok(v);
     }
-    let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(trimmed).map_err(|e| CompileError::Parse(e.to_string()))?;
-    yaml_to_json(y).ok_or_else(|| CompileError::Parse("a mapping has a non-scalar key".into()))
-}
-
-fn yaml_to_json(v: serde_yaml_ng::Value) -> Option<Value> {
-    use serde_yaml_ng::Value as Y;
-    Some(match v {
-        Y::Null => Value::Null,
-        Y::Bool(b) => Value::Bool(b),
-        Y::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i.into()
-            } else if let Some(u) = n.as_u64() {
-                u.into()
-            } else {
-                serde_json::Number::from_f64(n.as_f64()?).map_or(Value::Null, Value::Number)
-            }
-        }
-        Y::String(s) => Value::String(s),
-        Y::Sequence(s) => Value::Array(s.into_iter().map(yaml_to_json).collect::<Option<_>>()?),
-        Y::Mapping(m) => {
-            let mut out = serde_json::Map::new();
-            for (k, v) in m {
-                let key = match k {
-                    Y::String(s) => s,
-                    Y::Number(n) => n.to_string(),
-                    Y::Bool(b) => b.to_string(),
-                    Y::Null => "null".into(),
-                    _ => return None,
-                };
-                out.insert(key, yaml_to_json(v)?);
-            }
-            Value::Object(out)
-        }
-        Y::Tagged(t) => yaml_to_json(t.value)?,
-    })
+    serde_yaml_ng::from_str::<yaml::Json>(trimmed).map(|j| j.0).map_err(|e| CompileError::Parse(e.to_string()))
 }

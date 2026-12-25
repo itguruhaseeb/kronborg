@@ -11,6 +11,9 @@ fn meta() -> Value {
     json!({ "io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {} })
 }
 
+/// Headers, body, expected status and JSON-RPC error code (0 for none).
+type Case<'a> = (Vec<(&'a str, &'a str)>, String, u16, i64);
+
 #[tokio::test]
 async fn headers_and_body_must_agree() {
     let g = start().await;
@@ -19,7 +22,7 @@ async fn headers_and_body_must_agree() {
     let list = ("mcp-method", "tools/list");
     let call = json!({ "name": "shop_getOrder", "arguments": { "id": 1001 }, "_meta": meta() });
     let b64 = "=?base64?c2hvcF9nZXRPcmRlcg==?=";
-    let cases: Vec<(Vec<(&str, &str)>, String, u16, i64)> = vec![
+    let cases: Vec<Case> = vec![
         (vec![v, list], body("tools/list", json!({ "_meta": meta() })), 200, 0),
         (vec![list], body("tools/list", json!({ "_meta": meta() })), 400, -32020),
         (vec![v], body("tools/list", json!({ "_meta": meta() })), 400, -32020),

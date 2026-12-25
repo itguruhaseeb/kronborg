@@ -417,7 +417,7 @@ impl Ctx<'_> {
         let query = args.get("query").and_then(Value::as_str).unwrap_or_default();
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5).clamp(1, 20) as usize;
         let visible: Vec<_> = self.server.visible(&self.caller).collect();
-        let hits: Vec<&Value> = call::search(&visible, query, limit).into_iter().map(|t| &t.listing).collect();
+        let hits: Vec<&Value> = crate::search::rank(&visible, query, limit).into_iter().map(|t| &t.listing).collect();
         let body = json!({ "tools": hits, "searched": visible.len() });
         let text = if hits.is_empty() { format!("No match among {} tools. Try other words.", visible.len()) } else { body.to_string() };
         Ok(json!({ "content": [{ "type": "text", "text": text }], "structuredContent": body, "isError": false }))

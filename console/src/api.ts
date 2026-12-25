@@ -124,6 +124,7 @@ export interface Server {
   mode: "direct" | "search";
   enabled: boolean;
   members: Member[];
+  prefix_names: boolean;
   access: AccessRule[];
   confirm_at: Risk | null;
   redact: DataClass[];

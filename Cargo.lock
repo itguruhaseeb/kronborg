@@ -2869,6 +2869,7 @@ dependencies = [
 name = "toolgantry-compiler"
 version = "0.1.0"
 dependencies = [
+ "jsonschema",
  "regex",
  "serde",
  "serde_json",

@@ -213,8 +213,10 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     }
 
     // Counted last, so a refused call does not use up quota.
-    if let Verdict::Limited(s) = app.limiter.per_day(&rq.caller.label, rq.caller.daily_quota, now).await {
-        stop!("quota_exceeded", format!("Daily quota reached. It resets in {} minutes.", s / 60 + 1));
+    match app.limiter.per_day(&rq.caller.label, rq.caller.daily_quota, now).await {
+        Verdict::Allowed => {}
+        Verdict::Limited(s) => stop!("quota_exceeded", format!("Daily quota reached. It resets in {} minutes.", s / 60 + 1)),
+        Verdict::Unavailable => stop!("quota_unavailable", "The gateway cannot check the daily quota right now. Try again shortly."),
     }
 
     let args = args.as_object().cloned().unwrap_or_default();
@@ -387,30 +389,4 @@ pub fn search_listing() -> Vec<Value> {
             "annotations": { "title": "Call a tool", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
         }),
     ]
-}
-
-/// Ranks tools with BM25 over names, titles, tags and descriptions.
-pub fn search<'a>(tools: &[&'a Arc<Exposed>], query: &str, limit: usize) -> Vec<&'a Arc<Exposed>> {
-    fn stem(w: &str) -> &str {
-        w.strip_suffix("ies").or_else(|| w.strip_suffix("es")).or_else(|| w.strip_suffix('s')).filter(|s| s.len() > 2).unwrap_or(w)
-    }
-    let mut terms: Vec<String> = analyze::words(query).iter().map(|w| stem(w).to_string()).filter(|w| w.len() > 1).collect();
-    terms.sort();
-    terms.dedup();
-    let n = tools.len() as f64;
-    let average = tools.iter().map(|t| t.index.len()).sum::<usize>() as f64 / n.max(1.0);
-    let count = |t: &Exposed, term: &str| t.index.iter().filter(|w| stem(w) == term).count() as f64;
-    let mut scores = vec![0.0; tools.len()];
-    for term in &terms {
-        let tf: Vec<f64> = tools.iter().map(|t| count(t, term)).collect();
-        let df = tf.iter().filter(|c| **c > 0.0).count() as f64;
-        let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
-        for (i, f) in tf.iter().enumerate() {
-            let length = 1.2 * (0.25 + 0.75 * tools[i].index.len() as f64 / average);
-            scores[i] += idf * f * 2.2 / (f + length);
-        }
-    }
-    let mut order: Vec<usize> = (0..tools.len()).filter(|i| scores[*i] > 0.0).collect();
-    order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then_with(|| tools[*a].name.cmp(&tools[*b].name)));
-    order.into_iter().take(limit).map(|i| tools[i]).collect()
 }

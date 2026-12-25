@@ -1,0 +1,48 @@
+replicaCount: 2
+image:
+  repository: ghcr.io/itguruhaseeb/toolgantry
+  tag: ""  # defaults to the chart's appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# The address clients use. Access tokens are bound to it, so it must match exactly.
+publicUrl: https://mcp.example.com
+
+# A secret you create, with the keys database-url, master-key and bootstrap-token:
+#   kubectl create secret generic toolgantry \
+#     --from-literal=database-url=postgres://user:password@host/toolgantry \
+#     --from-literal=master-key="$(openssl rand -base64 32)" \
+#     --from-literal=bootstrap-token="tgo_$(openssl rand -hex 24)"
+existingSecret: toolgantry
+
+oidc:
+  issuers: []
+egressAllow: []  # private networks the gateway may call, such as 10.20.0.0/16
+twoPersonReview: true
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 80
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: mcp.example.com
+  tlsSecret: ""
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPU: 70
+resources:
+  requests: { cpu: 100m, memory: 256Mi }
+  limits: { memory: 1Gi }
+# Needs a secret holding an operator token with the auditor role, because /metrics is not public.
+serviceMonitor:
+  enabled: false
+  tokenSecret: { name: toolgantry-metrics, key: token }
+nodeSelector: {}
+tolerations: []
+affinity: {}

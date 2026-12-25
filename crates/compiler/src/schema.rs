@@ -2,12 +2,17 @@
 //!
 //! Non-recursive references are inlined because models read inline schemas more
 //! reliably. If inlining grows past a budget, or a reference is recursive, the
-//! target moves to `$defs` instead.
+//! target moves to `$defs` instead, and nested descriptions are cut to a sentence.
 
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
-const INLINE_NODE_BUDGET: usize = 1_500;
+/// Nodes before inlining gives way to `$defs`, for requests and for responses. Responses get
+/// less, because only reviewers read them.
+const INLINE_NODE_BUDGET: [usize; 2] = [1_500, 300];
+/// Past this, the rest of the schema accepts anything and the service itself does the checking.
+/// Some published APIs link nearly all their types together, which no model could read anyway.
+const TOTAL_NODE_BUDGET: [usize; 2] = [4_000, 600];
 const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,6 +28,9 @@ pub struct Resolver<'a> {
     nodes: usize,
     stack: Vec<String>,
     defs: BTreeMap<String, Value>,
+    /// Which reference each name in `defs` stands for.
+    names: BTreeMap<String, String>,
+    todo: Vec<(String, &'a Value)>,
     pub unresolved: Vec<String>,
 }
 
@@ -40,14 +48,36 @@ pub fn deref<'a>(doc: &'a Value, mut v: &'a Value) -> Option<&'a Value> {
 /// Converts `schema`, returning a standalone schema and any references that could not be resolved.
 pub fn convert(doc: &Value, schema: &Value, direction: Direction) -> (Value, Vec<String>) {
     let run = |inline| {
-        let mut r = Resolver { doc, direction, inline, nodes: 0, stack: vec![], defs: BTreeMap::new(), unresolved: vec![] };
+        let mut r = Resolver {
+            doc,
+            direction,
+            inline,
+            nodes: 0,
+            stack: vec![],
+            defs: BTreeMap::new(),
+            names: BTreeMap::new(),
+            todo: vec![],
+            unresolved: vec![],
+        };
         let mut out = r.walk(schema, 0);
-        let over = inline && r.nodes > INLINE_NODE_BUDGET;
+        // Shared types refer to each other by name from here on.
+        r.inline = false;
+        while let Some((name, target)) = r.todo.pop() {
+            let body = r.walk(target, 1);
+            r.defs.insert(name, body);
+        }
+        let over = inline && r.nodes > INLINE_NODE_BUDGET[direction as usize];
         if !r.defs.is_empty() {
             let defs: Map<String, Value> = std::mem::take(&mut r.defs).into_iter().collect();
             if let Value::Object(m) = &mut out {
                 m.insert("$defs".into(), Value::Object(defs));
             }
+        }
+        if !inline
+            && r.nodes > TOTAL_NODE_BUDGET[direction as usize]
+            && let Value::Object(m) = &mut out
+        {
+            m.insert("$comment".into(), "Parts of this schema were left out because of its size.".into());
         }
         (out, r.unresolved, over)
     };
@@ -59,11 +89,12 @@ pub fn convert(doc: &Value, schema: &Value, direction: Direction) -> (Value, Vec
     (out, unresolved)
 }
 
-impl Resolver<'_> {
+impl<'a> Resolver<'a> {
     fn walk(&mut self, schema: &Value, depth: usize) -> Value {
         self.nodes += 1;
-        // Over budget: this pass is thrown away, so stop doing work.
-        if depth > MAX_DEPTH || (self.inline && self.nodes > INLINE_NODE_BUDGET) {
+        // An inlining pass that goes over its budget is thrown away, so it stops doing work.
+        let budget = if self.inline { INLINE_NODE_BUDGET } else { TOTAL_NODE_BUDGET }[self.direction as usize];
+        if depth > MAX_DEPTH || self.nodes > budget {
             return json!({});
         }
         let Value::Object(m) = schema else {
@@ -109,6 +140,9 @@ impl Resolver<'_> {
                         out.insert(k.clone(), Value::Array(w));
                     }
                 }
+                "description" if !self.inline && depth > 0 => {
+                    out.insert(k.clone(), v.as_str().map_or(Value::Null, |d| first_sentence(d).into()));
+                }
                 "type" | "enum" | "const" | "format" | "description" | "title" | "default" | "required" | "minimum" | "maximum"
                 | "multipleOf" | "minLength" | "maxLength" | "pattern" | "minItems" | "maxItems" | "uniqueItems" | "minProperties"
                 | "maxProperties" | "dependentRequired" | "examples" | "exclusiveMinimum" | "exclusiveMaximum" => {
@@ -141,13 +175,13 @@ impl Resolver<'_> {
             }
             return out;
         }
-        let name = def_name(r);
-        if !self.defs.contains_key(&name) {
-            self.defs.insert(name.clone(), json!({}));
-            let was_inline = std::mem::replace(&mut self.inline, false);
-            let body = self.walk(target, 0);
-            self.inline = was_inline;
-            self.defs.insert(name.clone(), body);
+        let mut name = def_name(r);
+        while self.names.get(&name).is_some_and(|x| x != r) {
+            name.push('_');
+        }
+        if self.names.insert(name.clone(), r.to_string()).is_none() {
+            // Built later from a list, not here, because long chains of types would exhaust the stack.
+            self.todo.push((name.clone(), target));
         }
         json!({ "$ref": format!("#/$defs/{name}") })
     }
@@ -179,6 +213,12 @@ impl Resolver<'_> {
             out.insert("required".into(), Value::Array(kept));
         }
     }
+}
+
+fn first_sentence(d: &str) -> String {
+    let end = d.find(". ").map_or(d.len(), |i| i + 1);
+    let s = &d[..end];
+    if s.chars().count() <= 200 { s.trim().into() } else { format!("{}…", s.chars().take(200).collect::<String>().trim_end()) }
 }
 
 fn def_name(r: &str) -> String {

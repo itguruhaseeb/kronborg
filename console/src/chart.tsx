@@ -9,7 +9,7 @@ const SERIES = [
 ] as const;
 type Key = (typeof SERIES)[number]["key"];
 
-const STOPPED = ["denied", "unknown_tool", "invalid_arguments", "rate_limited", "quota_exceeded", "declined"];
+const STOPPED = ["denied", "unknown_tool", "invalid_arguments", "rate_limited", "quota_exceeded", "quota_unavailable", "declined"];
 const group = (outcome: string): Key =>
   outcome === "ok" ? "ok" : STOPPED.includes(outcome) || outcome.startsWith("confirmation_") ? "stopped" : "failed";
 

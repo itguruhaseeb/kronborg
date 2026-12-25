@@ -1,0 +1,41 @@
+# Scenarios of the official suite that Toolgantry does not pass at 2026-07-28, and why.
+server:
+  # Resources, prompts, completion and logging are not proxied yet.
+  - completion-complete
+  - resources-list
+  - resources-read-text
+  - resources-read-binary
+  - resources-templates-read
+  - prompts-list
+  - prompts-get-simple
+  - prompts-get-with-args
+  - prompts-get-embedded-resource
+  - prompts-get-with-image
+  - caching:sep-2549-prompts-list-caching-hints
+  - caching:sep-2549-resources-list-caching-hints
+  - caching:sep-2549-resources-templates-list-caching-hints
+  # Requests from the upstream server to the client (elicitation, sampling, roots) are not relayed yet.
+  - input-required-result-basic-elicitation
+  - input-required-result-basic-sampling
+  - input-required-result-basic-list-roots
+  - input-required-result-request-state
+  - input-required-result-multiple-input-requests
+  - input-required-result-multi-round
+  - input-required-result-non-tool-request
+  - input-required-result-result-type
+  - input-required-result-tampered-state
+  - input-required-result-capability-check
+  # Progress and log messages from the upstream are not relayed yet.
+  - tools-call-with-progress
+  # The gateway publishes no x-mcp-header annotations, so there is nothing to validate.
+  - http-custom-header-server-validation
+  # These checks need diagnostic tools for features listed above.
+  - server-stateless:sep-2575-server-rejects-undeclared-capability
+  - server-stateless:sep-2575-missing-capability-http-400
+  - server-stateless:sep-2575-http-server-no-independent-requests-on-stream
+  - server-stateless:sep-2575-server-no-log-without-loglevel
+  # Warnings: these need the same missing features or a diagnostic tool.
+  - server-stateless:sep-2575-server-sends-tools-list-changed-on-subscription
+  - sep-2164-resource-not-found
+  - input-required-result-missing-input-response
+  - input-required-result-ignore-extra-params

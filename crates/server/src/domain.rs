@@ -245,6 +245,9 @@ pub struct Server {
     pub enabled: bool,
     #[serde(default)]
     pub members: Vec<Member>,
+    /// Starts every tool name with its service. Off only makes sense for a server with one service.
+    #[serde(default = "yes")]
+    pub prefix_names: bool,
     #[serde(default)]
     pub access: Vec<AccessRule>,
     /// Ask a person before running tools at or above this risk. Null never asks.

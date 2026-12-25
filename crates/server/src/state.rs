@@ -67,7 +67,7 @@ pub struct Exposed {
     /// The entry for `tools/list`, built once.
     pub listing: Value,
     /// Lowercase words for `search_tools`.
-    pub index: Vec<String>,
+    pub index: crate::search::Index,
     validator: OnceLock<Result<jsonschema::Validator, String>>,
 }
 
@@ -156,7 +156,7 @@ impl Snapshot {
                         if !matches_any(&m.include, &t.name) || m.exclude.iter().any(|p| glob(p, &t.name)) {
                             continue;
                         }
-                        let name = exposed_name(&svc.service.slug, &t.name);
+                        let name = if server.prefix_names { exposed_name(&svc.service.slug, &t.name) } else { t.name.clone() };
                         tools.insert(name.clone(), Arc::new(expose(name, t.clone(), svc.clone())));
                     }
                 }
@@ -183,10 +183,7 @@ fn expose(name: String, tool: Arc<Tool>, service: Arc<LiveService>) -> Exposed {
         "name": name, "title": tool.title, "description": description,
         "inputSchema": schema, "annotations": tool.annotations(),
     });
-    let mut index = toolgantry_compiler::analyze::words(&format!("{name} {} {}", tool.title, tool.tags.join(" ")));
-    // Name words count double, because they are chosen more carefully than prose.
-    index.extend(index.clone());
-    index.extend(toolgantry_compiler::analyze::words(&tool.description));
+    let index = crate::search::Index::new(&tool);
     Exposed { name, tool, service, listing, index, validator: OnceLock::new() }
 }
 

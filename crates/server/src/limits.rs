@@ -17,6 +17,8 @@ pub enum Verdict {
     Allowed,
     /// Seconds until the window resets.
     Limited(i64),
+    /// The count could not be read.
+    Unavailable,
 }
 
 impl Limiter {
@@ -45,7 +47,7 @@ impl Limiter {
         if n > i64::from(limit) { Verdict::Limited(60 - now % 60) } else { Verdict::Allowed }
     }
 
-    /// Fails closed: a quota that cannot be checked is treated as spent.
+    /// Fails closed: a call whose quota cannot be checked is refused.
     pub async fn per_day(&self, key: &str, limit: u64, now: i64) -> Verdict {
         if limit == 0 {
             return Verdict::Allowed;
@@ -55,7 +57,7 @@ impl Limiter {
             Ok(_) => Verdict::Limited(86_400 - now % 86_400),
             Err(e) => {
                 tracing::error!(error = %e, "cannot check the daily quota; refusing the call");
-                Verdict::Limited(5)
+                Verdict::Unavailable
             }
         }
     }
@@ -71,5 +73,21 @@ impl Limiter {
 
     pub fn sweep(&self, now: i64) {
         self.local.retain(|_, (b, _)| *b >= now / 60 - 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_outage_loosens_rate_limits_and_stops_quotas() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.pool.close().await;
+        let l = Limiter::new(db, true);
+        assert_eq!(l.per_minute("a", 1, 0).await, Verdict::Allowed);
+        assert_eq!(l.per_minute("a", 1, 0).await, Verdict::Limited(60));
+        assert_eq!(l.per_day("a", 1, 0).await, Verdict::Unavailable);
+        assert_eq!(l.per_day("a", 0, 0).await, Verdict::Allowed);
     }
 }

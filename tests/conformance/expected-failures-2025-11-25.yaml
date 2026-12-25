@@ -1,0 +1,27 @@
+# Scenarios of the official suite that Toolgantry does not pass at 2025-11-25, and why.
+server:
+  # Resources, prompts, completion and logging are not proxied yet.
+  - logging-set-level
+  - completion-complete
+  - resources-list
+  - resources-read-text
+  - resources-read-binary
+  - resources-templates-read
+  - resources-subscribe
+  - resources-unsubscribe
+  - prompts-list
+  - prompts-get-simple
+  - prompts-get-with-args
+  - prompts-get-embedded-resource
+  - prompts-get-with-image
+  # Requests from the upstream server to the client (elicitation, sampling, roots) are not relayed yet.
+  - tools-call-sampling
+  - tools-call-elicitation
+  - elicitation-sep1034-defaults
+  - elicitation-sep1330-enums
+  # Progress and log messages from the upstream are not relayed yet.
+  - tools-call-with-logging
+  - tools-call-with-progress
+  # Warnings: the gateway answers legacy clients with JSON and keeps no sessions, so it opens no event streams.
+  - server-sse-polling
+  - server-sse-multiple-streams

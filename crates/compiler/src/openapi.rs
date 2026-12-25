@@ -216,7 +216,7 @@ fn operation(doc: &Value, path: &str, method: &str, item: &Value, op: &Value, au
     findings.extend(analyze::injection(&[
         ("description", &Value::String(raw_description.clone())),
         ("input schema", &input),
-        ("output schema", &out_ref),
+        // The output schema is for reviewers. Models never see it.
     ]));
     // Hidden characters are reported above, then removed so they never reach a model.
     clean_strings(&mut input);

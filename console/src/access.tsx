@@ -49,42 +49,44 @@ export function Consumers() {
           }
         >
           {c.keys.length > 0 && (
-            <table>
-              <thead>
-                <tr>
-                  <th>Key</th>
-                  <th>State</th>
-                  <th>Created</th>
-                  <th>Expires</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {c.keys.map((k) => (
-                  <tr key={k.id} className={k.active ? "" : "off"}>
-                    <td>
-                      {k.name}
-                      <small className="mono">{k.hint}</small>
-                    </td>
-                    <td>{k.active ? <Badge tone="good">active</Badge> : <Badge>{k.revoked_at ? "revoked" : "expired"}</Badge>}</td>
-                    <td>{when(k.created_at)}</td>
-                    <td>{when(k.expires_at)}</td>
-                    <td className="n">
-                      {k.active && (
-                        <Confirm
-                          label="Revoke"
-                          sure="Stops working at once."
-                          onYes={async () => {
-                            await api("DELETE", `/credentials/${k.id}`);
-                            await reload();
-                          }}
-                        />
-                      )}
-                    </td>
+            <div className="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Key</th>
+                    <th>State</th>
+                    <th>Created</th>
+                    <th>Expires</th>
+                    <th />
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {c.keys.map((k) => (
+                    <tr key={k.id} className={k.active ? "" : "off"}>
+                      <td>
+                        {k.name}
+                        <small className="mono">{k.hint}</small>
+                      </td>
+                      <td>{k.active ? <Badge tone="good">active</Badge> : <Badge>{k.revoked_at ? "revoked" : "expired"}</Badge>}</td>
+                      <td>{when(k.created_at)}</td>
+                      <td>{when(k.expires_at)}</td>
+                      <td className="n">
+                        {k.active && (
+                          <Confirm
+                            label="Revoke"
+                            sure="Stops working at once."
+                            onYes={async () => {
+                              await api("DELETE", `/credentials/${k.id}`);
+                              await reload();
+                            }}
+                          />
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </Panel>
       ))}
@@ -192,42 +194,44 @@ export function Operators() {
       <Problem text={error} />
       {data && (
         <Panel>
-          <table>
-            <thead>
-              <tr>
-                <th>Operator</th>
-                <th>Roles</th>
-                <th>State</th>
-                <th>Created</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {data.map((o) => (
-                <tr key={o.id} className={o.active ? "" : "off"}>
-                  <td>
-                    {o.name}
-                    <small className="mono">{o.hint}</small>
-                  </td>
-                  <td>{o.roles.join(", ")}</td>
-                  <td>{o.active ? <Badge tone="good">active</Badge> : <Badge>{o.revoked_at ? "revoked" : "expired"}</Badge>}</td>
-                  <td>{when(o.created_at)}</td>
-                  <td className="n">
-                    {o.active && (
-                      <Confirm
-                        label="Revoke"
-                        sure="Signs them out at once."
-                        onYes={async () => {
-                          await api("DELETE", `/credentials/${o.id}`);
-                          await reload();
-                        }}
-                      />
-                    )}
-                  </td>
+          <div className="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Operator</th>
+                  <th>Roles</th>
+                  <th>State</th>
+                  <th>Created</th>
+                  <th />
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {data.map((o) => (
+                  <tr key={o.id} className={o.active ? "" : "off"}>
+                    <td>
+                      {o.name}
+                      <small className="mono">{o.hint}</small>
+                    </td>
+                    <td>{o.roles.join(", ")}</td>
+                    <td>{o.active ? <Badge tone="good">active</Badge> : <Badge>{o.revoked_at ? "revoked" : "expired"}</Badge>}</td>
+                    <td>{when(o.created_at)}</td>
+                    <td className="n">
+                      {o.active && (
+                        <Confirm
+                          label="Revoke"
+                          sure="Signs them out at once."
+                          onYes={async () => {
+                            await api("DELETE", `/credentials/${o.id}`);
+                            await reload();
+                          }}
+                        />
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </Panel>
       )}
       {adding && (

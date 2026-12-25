@@ -58,8 +58,8 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
 
     /// Private networks upstream APIs may live in, as CIDRs. Everything private is blocked otherwise.
-    #[arg(long, env = "TOOLGANTRY_EGRESS_ALLOW", value_delimiter = ',')]
-    pub egress_allow: Vec<IpNet>,
+    #[arg(long, env = "TOOLGANTRY_EGRESS_ALLOW", value_delimiter = ',', value_parser = network)]
+    pub egress_allow: Vec<Option<IpNet>>,
 
     /// Forward proxy for all outbound requests. The proxy must then block private addresses itself.
     #[arg(long, env = "TOOLGANTRY_EGRESS_PROXY", hide_env_values = true)]
@@ -86,6 +86,14 @@ pub struct Config {
     pub log_json: bool,
 }
 
+/// Deployment templates pass an empty variable for an empty list, so empty items count as nothing.
+fn network(s: &str) -> Result<Option<IpNet>, String> {
+    match s.trim() {
+        "" => Ok(None),
+        s => s.parse().map(Some).map_err(|_| format!("{s} is not a network like 10.0.0.0/8")),
+    }
+}
+
 impl Config {
     pub fn public_url(&self) -> &str {
         self.public_url.trim_end_matches('/')
@@ -97,5 +105,26 @@ impl Config {
 
     pub fn issuers(&self) -> impl Iterator<Item = &str> {
         self.oidc_issuers.iter().map(|s| s.trim()).filter(|s| !s.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        config: Config,
+    }
+
+    #[test]
+    fn empty_lists_mean_none() {
+        let c = Cli::parse_from(["x", "--egress-allow", "", "--oidc-issuers", ""]).config;
+        assert_eq!((c.egress_allow.iter().flatten().count(), c.issuers().count()), (0, 0));
+        let c = Cli::parse_from(["x", "--egress-allow", "10.0.0.0/8, fd00::/8"]).config;
+        assert_eq!(c.egress_allow.iter().flatten().count(), 2);
+        assert!(Cli::try_parse_from(["x", "--egress-allow", "ten"]).is_err());
     }
 }

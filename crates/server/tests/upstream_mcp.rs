@@ -108,6 +108,21 @@ async fn check(legacy: bool) {
     let r = g.call(&key, "dir_lookup_user", json!({ "region": "EU" })).await;
     assert_eq!(r["isError"], false, "{r}");
 
+    // One service alone may keep its own names, so agents need no change when a server moves behind the gateway.
+    let mut s = g.api("GET", "/servers/ops", Value::Null).await.ok();
+    for k in ["url", "tools"] {
+        s.as_object_mut().unwrap().remove(k);
+    }
+    s["prefix_names"] = false.into();
+    g.api("PUT", "/servers/ops", s.clone()).await.ok();
+    assert_eq!(g.tools(&key).await, ["lookup_user"]);
+    let (other, _) = g.register().await;
+    s["members"].as_array_mut().unwrap().push(json!({ "service_id": other }));
+    assert_eq!(g.api("PUT", "/servers/ops", s.clone()).await.status, 400);
+    s["members"].as_array_mut().unwrap().pop();
+    s["prefix_names"] = true.into();
+    g.api("PUT", "/servers/ops", s).await.ok();
+
     let svc = v["id"].as_str().unwrap();
     assert_eq!(g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok()["result"], "changed");
     let l = g.rpc(&key, "tools/list", json!({})).await.ok();

@@ -762,6 +762,9 @@ async fn check_server(app: &App, s: &Server) -> Result<(), ApiError> {
     if s.name.trim().is_empty() {
         return Err(bad("The server needs a name."));
     }
+    if !s.prefix_names && s.members.len() > 1 {
+        return Err(bad("Tool names need the service prefix when a server offers more than one service."));
+    }
     for m in &s.members {
         if app.db.get::<Service>(Table::Services, &m.service_id).await?.is_none() {
             return Err(bad(format!("There is no service with the id {}.", m.service_id)));
