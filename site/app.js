@@ -8,12 +8,14 @@ const MAX_BYTES = 40 * 1024 * 1024;
 const SHOW_IN_BOX = 300 * 1024;
 const PAGE = 200;
 
+// From what an agent should worry about most to what it need not worry about.
 const KINDS = [
-  { key: "nothing", name: "Changes nothing", hint: "Reads, or declared to change nothing" },
-  { key: "yes", name: "Can be restored", hint: "Declared: another operation puts it back" },
-  { key: "partly", name: "Can be compensated", hint: "Declared: can be made good, a trace remains" },
+  { key: "unknown", name: "Not stated", hint: "Changes something and says nothing about undoing it" },
+  { key: "words", name: "Said in words only", hint: "The text speaks of undoing or permanence. A program cannot rely on that" },
   { key: "no", name: "Cannot be undone", hint: "Declared: nothing takes it back" },
-  { key: "unknown", name: "Not stated", hint: "Changes something and says nothing about undo" },
+  { key: "partly", name: "Can be compensated", hint: "Declared: can be made good, a trace remains" },
+  { key: "yes", name: "Can be restored", hint: "Declared: another operation puts it back" },
+  { key: "nothing", name: "Changes nothing", hint: "Reads, or declared to change nothing" },
 ];
 const KIND = Object.fromEntries(KINDS.map((k) => [k.key, k]));
 const RISK = {
@@ -200,14 +202,18 @@ const count = (key) => state.report.counts[`recovery_${key}`] || 0;
 
 function headline() {
   const { operations } = state.report;
-  const unknown = count("unknown");
+  const [unknown, words] = [count("unknown"), count("words")];
   const changing = operations - count("nothing");
   const of = `of ${number.format(operations)} ${operations === 1 ? "operation" : "operations"}`;
-  if (unknown > 0) {
-    return `${of} ${unknown === 1 ? "changes" : "change"} something, and the definition does not say whether that can be undone.`;
+  const first = unknown === 1 ? `${of} changes something and says nothing about whether that can be undone.` : `${of} change something and say nothing about whether that can be undone.`;
+  if (changing === 0) return `${first} None of them changes anything.`;
+  if (unknown === 0) {
+    const all = changing === 1 ? "The one that changes something says it" : `All ${number.format(changing)} that change something say it`;
+    if (words === 0) return `${first} ${all} in a form a program can read.`;
+    return `${first} ${all}, ${words === changing ? (changing === 1 ? "but" : "but all") : `${number.format(words)} of them`} only in words.`;
   }
-  if (changing === 0) return `${of} change something without saying whether that can be undone. None of them changes anything.`;
-  return `${of} change something without saying whether that can be undone. All ${number.format(changing)} that change something say it.`;
+  if (words > 0) return `${first} ${number.format(words)} more ${words === 1 ? "says" : "say"} it only in words.`;
+  return first;
 }
 
 function summaryText() {
@@ -278,7 +284,7 @@ function renderSummary() {
     { class: "how" },
     el("summary", { text: "How this is counted" }),
     el("p", {
-      text: "An operation counts as changing something when its method is POST, PUT, PATCH or DELETE, unless it declares that it changes nothing. Whether it can be undone is read from its x-effect declaration and from nowhere else. Sentences in descriptions and other extensions are not read, because a program cannot rely on them.",
+      text: "An operation counts as changing something when its method is POST, PUT, PATCH or DELETE, unless it declares that it changes nothing. Whether it can be undone is read from its x-effect declaration, which a program can rely on. Where there is none, the page looks in the summary and description for words about undoing, restoring or permanence and reports the operation as saying it in words only. For DELETE it uses the vocabulary of the study linked below, in which about three of four matches really spoke of recovery. For other methods it counts only statements such as \"cannot be undone\". Unusual wording is missed, and other extensions are not read.",
     }),
   );
 
@@ -318,7 +324,11 @@ function renderTool(tool) {
   );
   const facts = el("dl");
   const row = (term, text) => facts.append(el("dt", { text: term }), el("dd", { text }));
-  row("The definition says", tool.effect ? sentence(tool.effect.summary) : tool.recovery === "nothing" ? "Nothing, and nothing is needed: the method only reads." : "Nothing about what the call does or whether it can be undone.");
+  const says = tool.effect
+    ? sentence(tool.effect.summary)
+    : { nothing: "Nothing, and nothing is needed: the method only reads.", words: "Nothing a program can read." }[tool.recovery] || "Nothing about what the call does or whether it can be undone.";
+  row("The definition says", says);
+  if (tool.mention) row("Its text says", `“${tool.mention}”`);
   row("Going by the method", RISK[tool.risk] || tool.risk);
   if (tool.effect && !tool.effect.inForce) row("Note", "This declaration asks for less care than the method implies. A gateway would wait for a reviewer before relying on it.");
   const more = el("div", { class: "more" }, facts);
@@ -327,12 +337,12 @@ function renderTool(tool) {
     for (const f of tool.findings) list.append(el("li", { text: f.message }));
     more.append(list);
   }
-  if (tool.recovery === "unknown") {
+  if (tool.recovery === "unknown" || tool.recovery === "words") {
     const text = starter(tool.method);
     const button = el("button", { type: "button", text: "Copy" });
     button.addEventListener("click", () => copy(text, button));
     more.append(
-      el("div", { class: "actions" }, el("span", { text: "To state it, add this to the operation and adjust it:" }), button),
+      el("div", { class: "actions" }, el("span", { text: tool.recovery === "words" ? "To say it in a form a program can read, add this to the operation and adjust it:" : "To state it, add this to the operation and adjust it:" }), button),
       el("pre", {}, el("code", { text })),
       el("p", { class: "note" }, el("a", { href: SPEC, text: "What each member means" })),
     );

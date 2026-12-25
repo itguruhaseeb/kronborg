@@ -22,9 +22,18 @@ Then open <http://localhost:8000>. `make site` runs `scripts/site_check.mjs`, wh
 
 ## What it counts
 
-An operation counts as changing something when its method is POST, PUT, PATCH or DELETE, unless it declares that it changes nothing. Whether it can be undone is read from its [`x-effect`](../standards/operation-effects.md) declaration and from nowhere else. Sentences in descriptions and other extensions are not read, because a program cannot rely on them.
+An operation counts as changing something when its method is POST, PUT, PATCH or DELETE, unless it declares that it changes nothing. The page then puts each operation in one of six groups:
 
-Measured on 25 December 2026 with Chromium on a small cloud machine: Cloudflare's API description (31 MB, 4,127 operations read) is checked in 5 to 7 seconds.
+| Group | When |
+|---|---|
+| Not stated | It changes something, declares nothing, and its text says nothing about undoing it |
+| Said in words only | It declares nothing, but its summary or description speaks of undoing, restoring or permanence. The page quotes the sentence |
+| Cannot be undone, can be compensated, can be restored | Its [`x-effect`](../standards/operation-effects.md) declaration says so |
+| Changes nothing | It reads, or declares that it changes nothing |
+
+For DELETE the words are the vocabulary of the [study](../research/can-it-be-undone/README.md), unchanged. Run over the study's 13,255 delete operations, the page marks the same 265 as the study's script. In the study, 195 of those 265 really spoke of recovery, so about one match in four is a false one, such as the name "recovery group". For other methods the same words are often what the operation is called ("Restore a backup"), so only statements such as "cannot be undone" or "can be restored" count. Unusual wording is missed, and other extensions are not read.
+
+Measured on 25 December 2026 with Chromium on a small cloud machine: Cloudflare's API description (31 MB, 4,127 operations read) is checked in 5 to 7 seconds. It has 2,066 operations in the first group and 37 in the second.
 
 ## Publishing
 

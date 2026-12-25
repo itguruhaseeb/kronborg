@@ -7,8 +7,9 @@
   src: url("fonts/fraunces-latin-600.woff2") format("woff2");
 }
 
-/* The brand colours are in docs/brand.md. The five colours of the bar are not brand colours:
-   they were checked for readers with colour vision deficiency on both surfaces, in this order. */
+/* The brand colours are in docs/brand.md. The colours of the bar are not brand colours. The three declared
+   classes are steps of one blue, deeper for more final. The two colours beside them and the grey were checked
+   against every step for readers with and without colour vision deficiency, on both surfaces. */
 :root {
   color-scheme: light dark;
   --page: light-dark(#f6f4ef, #0a121d);
@@ -21,11 +22,12 @@
   --on-accent: light-dark(#ffffff, #06201c);
   --wash: light-dark(#e3f1ee, #12313a);
   --bad: light-dark(#b62324, #f07b7b);
-  --kind-nothing: light-dark(#aab0b8, #4c5c72);
-  --kind-yes: light-dark(#257de0, #338ced);
-  --kind-partly: light-dark(#00b894, #00a888);
-  --kind-no: light-dark(#6a4ce2, #9887ef);
   --kind-unknown: light-dark(#f47230, #e76624);
+  --kind-words: light-dark(#00b894, #00a888);
+  --kind-no: light-dark(#0f4a96, #9dc8f7);
+  --kind-partly: light-dark(#257de0, #338ced);
+  --kind-yes: light-dark(#84b9f3, #1757ac);
+  --kind-nothing: light-dark(#8f8878, #5a5549);
   --display: "Fraunces", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -106,11 +108,12 @@ button:disabled { opacity: 0.55; cursor: progress; }
 .parts .n { font-variant-numeric: tabular-nums; font-weight: 600; }
 .parts small { grid-column: 2 / -1; }
 .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; flex: none; }
-.k-nothing { background: var(--kind-nothing); }
-.k-yes { background: var(--kind-yes); }
-.k-partly { background: var(--kind-partly); }
-.k-no { background: var(--kind-no); }
 .k-unknown { background: var(--kind-unknown); }
+.k-words { background: var(--kind-words); }
+.k-no { background: var(--kind-no); }
+.k-partly { background: var(--kind-partly); }
+.k-yes { background: var(--kind-yes); }
+.k-nothing { background: var(--kind-nothing); }
 details.how summary { cursor: pointer; color: var(--accent); width: fit-content; }
 details.how p { margin-top: 0.6rem; max-width: 70ch; color: var(--soft); }
 

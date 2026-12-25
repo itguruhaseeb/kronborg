@@ -27,18 +27,20 @@ function expect(what, got, want) {
   if (!same) failed += 1;
   console.log(`${same ? "ok  " : "FAIL"} ${what}${same ? "" : `: got ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`}`);
 }
-const counts = (r) => Object.fromEntries(["nothing", "yes", "partly", "no", "unknown"].map((k) => [k, r.counts[`recovery_${k}`] || 0]));
+const counts = (r) => Object.fromEntries(["unknown", "words", "no", "partly", "yes", "nothing"].map((k) => [k, r.counts[`recovery_${k}`] || 0]));
 
 const sample = await readFile(path.join(site, "sample.json"), "utf8");
 let { report, failure } = await check(sample);
 expect("the worker answers", failure, undefined);
 expect("the sample is read", [report.ok, report.title, report.operations], [true, "Northwind Orders", 10]);
-expect("the sample states every effect", counts(report), { nothing: 4, yes: 2, partly: 1, no: 3, unknown: 0 });
+expect("the sample states every effect", counts(report), { unknown: 0, words: 0, no: 3, partly: 1, yes: 2, nothing: 4 });
 
 const bare = JSON.parse(sample);
 for (const item of Object.values(bare.paths)) for (const op of Object.values(item)) if (op && typeof op === "object") delete op["x-effect"];
 ({ report } = await check(JSON.stringify(bare)));
-expect("the sample with nothing declared", counts(report), { nothing: 3, yes: 0, partly: 0, no: 0, unknown: 7 });
+expect("the sample with nothing declared", counts(report), { unknown: 6, words: 1, no: 0, partly: 0, yes: 0, nothing: 3 });
+const inWords = report.tools.find((t) => t.recovery === "words");
+expect("what it says in words is quoted", [inWords?.name, inWords?.mention], ["deleteOrder", "This cannot be undone."]);
 
 // The declaration the page offers has to be one the compiler accepts, as written and with "undo" removed.
 const yaml = (method, declaration) => `openapi: 3.0.3
