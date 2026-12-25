@@ -40,6 +40,8 @@ The last number is the cost of coarse information. With one bit per tool, a host
 
 **Vendor extensions.** `x-openai-isConsequential` is one boolean. Other vendors have built their own keys. Cloudflare's API description puts `x-forge-require-confirmation` on 289 of its 4,159 operations, 215 of them deletions. Its value is a sentence for a person, such as "Are you sure? This action cannot be undone." [Cloudflare]. Sentry's marks 24 of its 295 operations with `x-sentry-idempotent` [Sentry]. These show that API owners already want to say this. Each key covers one part of the question for one vendor's tools, and a program cannot learn from a sentence whether the effect can be taken back, or by which operation. A discussion in the OpenAPI repository asked for standard metadata about operation effects, and pointed to an extension as the place to start [OAI 5255]. An Internet-Draft on APIs for agents recommends that providers "mark high-risk operations with explicit metadata" and offer a dry-run mode, and leaves the format open [Gaikwad 2026].
 
+**The prose.** The text of a definition rarely says it either. In the newest version of each API in the APIs.guru directory, 195 of 13,255 delete operations (1.5%; 95% interval 0.7 to 3.3) say anything about whether the deletion can be taken back, and only 39 of 298 providers say it for any delete operation. The labels in that study were assigned by a language model and have not yet been checked by a person [Afsar 2026b].
+
 So the gap is specific. There is no small, shared, checkable way for the owner of an API to state what each operation does, at the one place every downstream tool already reads: the API description.
 
 ## 2. Design
@@ -461,6 +463,7 @@ This draft rests on the measurements it cites. People whose proposals change it 
 ## References
 
 - [Afsar 2026] H. M. Afsar. "What a random draw from the MCP registry contains, and what tool-use benchmarks contain instead." arXiv:2609.10962.
+- [Afsar 2026b] H. M. Afsar. "Can It Be Undone? What Public API Definitions Tell an AI Agent." Preprint, version 1, December 2026. <https://github.com/itguruhaseeb/kronborg/tree/main/research/can-it-be-undone>
 - [Cloudflare] Cloudflare API description, `openapi.json` at commit `194ec6f`, read on 25 December 2026. <https://github.com/cloudflare/api-schemas>
 - [Gaikwad 2026] M. Gaikwad. "Design Considerations and Profile for HTTP APIs Consumed by AI Agents." Internet-Draft draft-gaikwad-agent-friendly-http-api-profile-01, June 2026. Work in progress.
 - [MCP] Model Context Protocol specification, version 2026-07-28. <https://modelcontextprotocol.io/specification/2026-07-28>

@@ -1,6 +1,6 @@
 {
   "title": "Kronborg: a governed gateway from organizational APIs to Model Context Protocol servers",
-  "description": "<p>Kronborg is a self-hosted gateway that compiles API definitions into reviewed, pinned and access-controlled tools for language model agents over the Model Context Protocol. It includes the benchmarks and conformance runs reported in its documentation.</p><p>The release also contains two open specifications, version 0.1, each with test vectors and two reference implementations: Operation Effects (<code>x-effect</code>), an OpenAPI extension that declares what an operation changes, whether it can be undone and whether anything leaves the API, and Tool Definition Digest, a canonical hash that ties an approval to the exact tool definition an agent was shown.</p><p>The gateway is under AGPL-3.0-only. The texts of the specifications are under CC BY 4.0, and their schemas, test vectors and reference code are under Apache-2.0.</p>",
+  "description": "<p>Kronborg is a self-hosted gateway that compiles API definitions into reviewed, pinned and access-controlled tools for language model agents over the Model Context Protocol. It includes the benchmarks and conformance runs reported in its documentation.</p><p>The release also contains two open specifications, version 0.1, each with test vectors and two reference implementations: Operation Effects (<code>x-effect</code>), an OpenAPI extension that declares what an operation changes, whether it can be undone and whether anything leaves the API, and Tool Definition Digest, a canonical hash that ties an approval to the exact tool definition an agent was shown.</p><p>It also contains the preprint \"Can It Be Undone? What Public API Definitions Tell an AI Agent\" with its data, labels and scripts: a measurement of how often 13,255 delete operations in 2,628 public API definitions say whether a deletion can be taken back.</p><p>The gateway is under AGPL-3.0-only. The texts of the specifications are under CC BY 4.0, and their schemas, test vectors and reference code are under Apache-2.0. The preprint and its labels are under CC BY 4.0, and its scripts under Apache-2.0.</p>",
   "upload_type": "software",
   "access_right": "open",
   "license": "agpl-3.0-only",
@@ -21,6 +21,8 @@
     "OpenAPI",
     "x-effect",
     "reversibility",
-    "tool definition digest"
+    "tool definition digest",
+    "API documentation",
+    "empirical study"
   ]
 }

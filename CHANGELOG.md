@@ -18,4 +18,5 @@ First version.
 - Operation Effects 0.1 (`x-effect`): specification, JSON Schema, 50 test vectors, implementations in Rust and Python. The gateway reads declarations as claims, publishes the ones in force to agents, and lets a reviewer accept the rest
 - Tool Definition Digest 0.1: specification, test vectors, implementations in Rust, Python and JavaScript. Every published tool carries its digest, audit records and confirmations refer to it, and `kronborg digest` checks any MCP server against a lock file
 - Sample order API with declared effects, `make demo`, and an end-to-end test (`make e2e`) that runs against any deployment
+- "Can It Be Undone?", a study of what public API definitions say about undoing a deletion, with its data, labels and scripts (`research/can-it-be-undone`)
 - Contributor guide, project governance, a written process for changing the specifications, a list of implementations, and checks in CI for the contributor agreement and for the licences of dependencies

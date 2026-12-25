@@ -23,6 +23,8 @@ Each step is useful alone. An API team can adopt `x-effect` without running this
 
 | Finding | Source |
 |-|-|
+| 195 of 13,255 delete operations in public API definitions (1.5%) say anything about whether the deletion can be taken back. Labels assigned by a language model, not yet checked by a person. | [Can It Be Undone?](../research/can-it-be-undone/README.md), this repository |
+| Cloudflare's API description carries a confirmation prompt in a field of its own on 289 of 4,159 operations. | [Cloudflare's API description](https://github.com/cloudflare/api-schemas), read on 25 December 2026 |
 | An estimated 90% of destructive MCP tools have no confirmation on the server side, and 32 of 41 hosts and SDKs have no approval step by default. | Yao et al., arXiv:2611.02527 |
 | "Ask unless annotated safe" would raise the share of harmless tools that prompt from 32.5% to 82.6%. | Yao et al., arXiv:2611.02527 |
 | MCP's hints cannot express an effect that can be compensated but not erased. A mapping from the hints disagrees with a reversibility classification for 118 of 481 tools. | Waghmare and Sufi, arXiv:2611.22075 |

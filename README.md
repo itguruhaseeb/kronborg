@@ -92,6 +92,8 @@ destructive irreversible     100    120  notifyCustomer
 $ kronborg digest tools-list.json --lock mcp.lock.json
 ```
 
+Why this matters: in 2,628 public API definitions, only 195 of 13,255 delete operations (1.5%) say anything about whether the deletion can be taken back. A language model assigned those labels and no person has checked them yet. [The study, its data and its scripts](research/can-it-be-undone/README.md) are in this repository.
+
 Both are version 0.1, published as public drafts for comment. [Read more](standards/README.md), [say what is wrong with them](https://github.com/itguruhaseeb/kronborg/issues/new?template=standard.yml), or [implement one in your language](standards/IMPLEMENTATIONS.md).
 
 ## How it looks
@@ -135,6 +137,7 @@ Kronborg is young. Version 0.1 has automated tests and no production users yet. 
 | [Publish your first API](docs/getting-started.md) | From a definition to a working agent |
 | [Governance](docs/governance.md) | Reviews, risk, declared effects, digests, drift, access rules, confirmation, audit |
 | [Standards](standards/README.md) | Operation Effects and Tool Definition Digest: specifications, vectors, reference code |
+| [Research](research/can-it-be-undone/README.md) | "Can It Be Undone?": what 13,255 delete operations in public API definitions say about recovery, with data and scripts |
 | [Sample application](examples/orders/README.md) | The order API, and the end-to-end test that runs against any deployment |
 | [Deployment](docs/deployment.md) | Docker, Compose, Kubernetes, scaling, backup, monitoring |
 | [Configuration](docs/configuration.md) | Every setting |
