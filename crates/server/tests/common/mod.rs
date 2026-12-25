@@ -187,11 +187,27 @@ impl Gateway {
         v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().into()).collect()
     }
 
-    /// Waits for the audit writer, then returns the newest records.
+    /// Waits until every record queued so far is committed, then returns the newest records.
     pub async fn audit(&self, query: &str) -> Vec<Value> {
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        flush(&self.app).await;
         self.api("GET", &format!("/audit?{query}"), Value::Null).await.ok().as_array().unwrap().clone()
     }
+}
+
+/// Waits until the audit writer of one replica has committed everything queued before this call.
+///
+/// The writer commits in order, so once a marker that asks for confirmation is in, so is everything before it.
+/// A fixed pause instead of this made tests fail now and then on a slow machine.
+pub async fn flush(app: &App) {
+    let marker = kronborg::audit::Event {
+        kind: "system",
+        actor: "test".into(),
+        action: "test.flush".into(),
+        target: "audit".into(),
+        outcome: "ok".into(),
+        detail: Value::Null,
+    };
+    app.audit.reserve().await.expect("the audit log accepts records").fill_sync(marker).await.expect("the marker is committed");
 }
 
 pub fn text(result: &Value) -> &str {

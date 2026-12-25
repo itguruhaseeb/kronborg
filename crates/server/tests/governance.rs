@@ -246,7 +246,7 @@ async fn a_later_chain_exposes_truncation_of_an_earlier_one() {
     g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await;
     g.audit("").await;
     let second = replica(&g.url, &g.db, &[]).await;
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    flush(&second).await;
     assert_eq!(g.api("GET", "/audit/verify", Value::Null).await.ok()["ok"], true);
     sqlx::query("DELETE FROM audit WHERE kind = 'call'").execute(&second.db.pool).await.unwrap();
     let v = g.api("GET", "/audit/verify", Value::Null).await.ok();
