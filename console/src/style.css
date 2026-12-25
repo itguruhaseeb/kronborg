@@ -94,6 +94,7 @@ legend { margin-bottom: 0.4rem; }
 
 .badge { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0 0.5rem; border-radius: 99px; border: 1px solid var(--line); font-size: 0.8rem; line-height: 1.5rem; font-weight: 500; vertical-align: middle; }
 .badge i { font-style: normal; font-weight: 700; font-size: 0.72rem; }
+.badge, .nowrap { white-space: nowrap; }
 .badge.good { color: var(--good); }
 .badge.warn { color: var(--warn); }
 .badge.bad { color: var(--bad); }
@@ -142,6 +143,9 @@ legend { margin-bottom: 0.4rem; }
 .compare > div { padding: 0.7rem 0.9rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 .compare .new { border-color: var(--bad); }
 .compare p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.effect { display: grid; gap: 0.35rem; padding: 0.7rem 0.9rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.effect.claim { border-color: var(--warn); }
+.effect .actions { margin-top: 0.3rem; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 1rem; font-size: 0.92rem; }
 dt { color: var(--soft); }
 .tag { display: inline-block; margin-right: 0.6rem; }

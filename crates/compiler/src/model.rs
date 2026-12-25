@@ -1,3 +1,4 @@
+use crate::effect::{Effect, Hints};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -113,6 +114,9 @@ pub struct Tool {
     pub sensitive: Vec<SensitiveField>,
     #[serde(default)]
     pub findings: Vec<Finding>,
+    /// What the definition declares the operation does (`x-effect`). A claim: see [`Tool::effect_in_force`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<Effect>,
     /// 0 to 100. How usable the definition is for a model.
     pub quality: u8,
     /// Rough context cost: bytes of the model-visible definition divided by four.
@@ -131,18 +135,36 @@ impl Tool {
         let pinned = json!({
             "name": self.name, "title": self.title, "description": self.description,
             "input": self.input_schema, "output": self.output_schema,
-            "risk": self.risk, "idempotent": self.idempotent, "binding": self.binding,
+            "risk": self.risk, "idempotent": self.idempotent, "binding": self.binding, "effect": self.effect,
         });
         self.hash = hex(&Sha256::digest(canonical(&pinned).as_bytes()));
     }
 
+    /// The declared effect, once the tool's risk agrees with it.
+    ///
+    /// A declaration that asks for more caution than the method implies takes hold at once.
+    /// One that asks for less stays a claim until a reviewer sets the risk it implies.
+    pub fn effect_in_force(&self) -> Option<&Effect> {
+        self.effect.as_ref().filter(|e| e.risk() == self.risk)
+    }
+
+    pub fn hints(&self) -> Hints {
+        self.effect_in_force().map(Effect::hints).unwrap_or(Hints {
+            read_only: self.risk == Risk::Read,
+            destructive: self.risk == Risk::Destructive,
+            idempotent: self.idempotent,
+            open_world: true,
+        })
+    }
+
     pub fn annotations(&self) -> Value {
+        let h = self.hints();
         json!({
             "title": self.title,
-            "readOnlyHint": self.risk == Risk::Read,
-            "destructiveHint": self.risk == Risk::Destructive,
-            "idempotentHint": self.idempotent,
-            "openWorldHint": true,
+            "readOnlyHint": h.read_only,
+            "destructiveHint": h.destructive,
+            "idempotentHint": h.idempotent,
+            "openWorldHint": h.open_world,
         })
     }
 }
@@ -180,41 +202,7 @@ impl Catalog {
     }
 }
 
-/// JSON with object keys sorted, so equal values serialize to equal bytes.
-pub fn canonical(v: &Value) -> String {
-    fn write(v: &Value, out: &mut String) {
-        match v {
-            Value::Object(m) => {
-                let mut keys: Vec<&String> = m.keys().collect();
-                keys.sort_unstable();
-                out.push('{');
-                for (i, k) in keys.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&Value::String(k.clone()).to_string());
-                    out.push(':');
-                    write(&m[k], out);
-                }
-                out.push('}');
-            }
-            Value::Array(a) => {
-                out.push('[');
-                for (i, x) in a.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write(x, out);
-                }
-                out.push(']');
-            }
-            other => out.push_str(&other.to_string()),
-        }
-    }
-    let mut out = String::new();
-    write(v, &mut out);
-    out
-}
+pub use crate::jcs::canonical;
 
 pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;

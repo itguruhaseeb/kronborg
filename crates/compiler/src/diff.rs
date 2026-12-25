@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolChange {
     pub name: String,
-    /// Which parts differ: `description`, `input`, `output`, `risk`, `binding`, `other`.
+    /// Which parts differ: `description`, `input`, `output`, `risk`, `effect`, `binding`, `other`.
     pub fields: Vec<String>,
     /// Reasons an existing caller could fail.
     pub breaking: Vec<String>,
@@ -65,6 +65,17 @@ fn change(x: &Tool, y: &Tool) -> ToolChange {
     if x.risk != y.risk {
         c.fields.push("risk".into());
         c.security.push(format!("Risk went from {} to {}.", x.risk.as_str(), y.risk.as_str()));
+    }
+    if x.effect != y.effect {
+        c.fields.push("effect".into());
+        let class = |t: &Tool| t.effect.as_ref().map(|e| e.class());
+        match (class(x), class(y)) {
+            (Some(a), Some(b)) if b < a => {
+                c.security.push(format!("The declared effect went from {} to {}, which asks for less caution.", a.as_str(), b.as_str()))
+            }
+            (Some(a), None) => c.security.push(format!("The definition no longer declares an effect. It was {}.", a.as_str())),
+            _ => {}
+        }
     }
     if x.binding != y.binding {
         c.fields.push("binding".into());

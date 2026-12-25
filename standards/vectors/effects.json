@@ -1,0 +1,1124 @@
+{
+  "specification": "Operation Effects",
+  "version": "0.1",
+  "about": "Each vector gives an HTTP method and the value of x-effect. A valid declaration yields its normal form, its class, its projections and its findings. An invalid one counts as absent.",
+  "vectors": [
+    {
+      "id": "read-shorthand",
+      "method": "GET",
+      "declaration": "none",
+      "expect": {
+        "normal": {
+          "state": "none",
+          "idempotent": true,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "read",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": false,
+        "findings": []
+      }
+    },
+    {
+      "id": "read-object",
+      "method": "GET",
+      "declaration": {
+        "state": "none"
+      },
+      "expect": {
+        "normal": {
+          "state": "none",
+          "idempotent": true,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "read",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": false,
+        "findings": []
+      }
+    },
+    {
+      "id": "read-head",
+      "method": "HEAD",
+      "declaration": "none",
+      "expect": {
+        "normal": {
+          "state": "none",
+          "idempotent": true,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "read",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": false,
+        "findings": []
+      }
+    },
+    {
+      "id": "read-by-post",
+      "method": "POST",
+      "declaration": "none",
+      "expect": {
+        "normal": {
+          "state": "none",
+          "idempotent": true,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "read",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": false,
+        "findings": []
+      },
+      "note": "A search sent by POST. An operation that changes nothing is idempotent whatever its method."
+    },
+    {
+      "id": "add-shorthand",
+      "method": "POST",
+      "declaration": "add",
+      "expect": {
+        "normal": {
+          "state": "add",
+          "idempotent": false,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": false,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      },
+      "note": "Nothing existing is touched, so the destructive hint is false, yet the addition cannot be taken back."
+    },
+    {
+      "id": "add-compensate",
+      "method": "POST",
+      "declaration": {
+        "state": "add",
+        "undo": {
+          "by": "compensate",
+          "operationId": "cancelOrder"
+        }
+      },
+      "expect": {
+        "normal": {
+          "state": "add",
+          "idempotent": false,
+          "external": [],
+          "scope": "one",
+          "undo": {
+            "by": "compensate",
+            "operationId": "cancelOrder"
+          }
+        },
+        "class": "compensable",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": false,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "add-restore",
+      "method": "POST",
+      "declaration": {
+        "state": "add",
+        "undo": {
+          "by": "restore",
+          "operationId": "deleteDraft"
+        }
+      },
+      "expect": {
+        "normal": {
+          "state": "add",
+          "idempotent": false,
+          "external": [],
+          "scope": "one",
+          "undo": {
+            "by": "restore",
+            "operationId": "deleteDraft"
+          }
+        },
+        "class": "reversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": false,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "add-idempotent",
+      "method": "PUT",
+      "declaration": "add",
+      "expect": {
+        "normal": {
+          "state": "add",
+          "idempotent": true,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "change-shorthand",
+      "method": "PATCH",
+      "declaration": "change",
+      "expect": {
+        "normal": {
+          "state": "change",
+          "idempotent": false,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "change-put",
+      "method": "PUT",
+      "declaration": "change",
+      "expect": {
+        "normal": {
+          "state": "change",
+          "idempotent": true,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "change-restore",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "idempotent": true,
+        "undo": {
+          "by": "restore",
+          "operationId": "reopenOrder",
+          "within": "P7D"
+        }
+      },
+      "expect": {
+        "normal": {
+          "state": "change",
+          "idempotent": true,
+          "external": [],
+          "scope": "one",
+          "undo": {
+            "by": "restore",
+            "operationId": "reopenOrder",
+            "within": "P7D"
+          }
+        },
+        "class": "reversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      },
+      "note": "Nothing is lost while the undo stays possible, so the destructive hint is false."
+    },
+    {
+      "id": "change-compensate",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "undo": {
+          "by": "compensate",
+          "operationId": "reverseEntry"
+        }
+      },
+      "expect": {
+        "normal": {
+          "state": "change",
+          "idempotent": false,
+          "external": [],
+          "scope": "one",
+          "undo": {
+            "by": "compensate",
+            "operationId": "reverseEntry"
+          }
+        },
+        "class": "compensable",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      },
+      "note": "A compensation leaves a trace, so the projection stays cautious."
+    },
+    {
+      "id": "remove-shorthand",
+      "method": "DELETE",
+      "declaration": "remove",
+      "expect": {
+        "normal": {
+          "state": "remove",
+          "idempotent": true,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "remove-soft",
+      "method": "DELETE",
+      "declaration": {
+        "state": "remove",
+        "undo": {
+          "by": "restore",
+          "operationId": "restoreOrder",
+          "within": "P30D"
+        }
+      },
+      "expect": {
+        "normal": {
+          "state": "remove",
+          "idempotent": true,
+          "external": [],
+          "scope": "one",
+          "undo": {
+            "by": "restore",
+            "operationId": "restoreOrder",
+            "within": "P30D"
+          }
+        },
+        "class": "reversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      },
+      "note": "A soft delete."
+    },
+    {
+      "id": "remove-many",
+      "method": "DELETE",
+      "declaration": {
+        "state": "remove",
+        "scope": "many"
+      },
+      "expect": {
+        "normal": {
+          "state": "remove",
+          "idempotent": true,
+          "external": [],
+          "scope": "many"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "remove-all",
+      "method": "POST",
+      "declaration": {
+        "state": "remove",
+        "scope": "all"
+      },
+      "expect": {
+        "normal": {
+          "state": "remove",
+          "idempotent": false,
+          "external": [],
+          "scope": "all"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "message-only",
+      "method": "POST",
+      "declaration": {
+        "state": "none",
+        "external": [
+          "message"
+        ]
+      },
+      "expect": {
+        "normal": {
+          "state": "none",
+          "idempotent": false,
+          "external": [
+            "message"
+          ],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": true
+        },
+        "consequential": true,
+        "findings": []
+      },
+      "note": "No stored state changes, but a sent message cannot be recalled."
+    },
+    {
+      "id": "message-retract",
+      "method": "POST",
+      "declaration": {
+        "state": "none",
+        "external": [
+          "message"
+        ],
+        "undo": {
+          "by": "compensate",
+          "operationId": "retractMessage"
+        }
+      },
+      "expect": {
+        "normal": {
+          "state": "none",
+          "idempotent": false,
+          "external": [
+            "message"
+          ],
+          "scope": "one",
+          "undo": {
+            "by": "compensate",
+            "operationId": "retractMessage"
+          }
+        },
+        "class": "compensable",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": true
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "payment-refundable",
+      "method": "POST",
+      "declaration": {
+        "state": "add",
+        "external": [
+          "payment"
+        ],
+        "undo": {
+          "by": "compensate",
+          "operationId": "refundPayment"
+        }
+      },
+      "expect": {
+        "normal": {
+          "state": "add",
+          "idempotent": false,
+          "external": [
+            "payment"
+          ],
+          "scope": "one",
+          "undo": {
+            "by": "compensate",
+            "operationId": "refundPayment"
+          }
+        },
+        "class": "compensable",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": true
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "external-caps-restore",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "external": [
+          "publication"
+        ],
+        "undo": {
+          "by": "restore",
+          "operationId": "unpublish"
+        }
+      },
+      "expect": {
+        "normal": {
+          "state": "change",
+          "idempotent": false,
+          "external": [
+            "publication"
+          ],
+          "scope": "one",
+          "undo": {
+            "by": "restore",
+            "operationId": "unpublish"
+          }
+        },
+        "class": "compensable",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": true
+        },
+        "consequential": true,
+        "findings": []
+      },
+      "note": "What has left the API cannot be restored, only compensated, whatever the declaration says."
+    },
+    {
+      "id": "external-sorted",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "external": [
+          "payment",
+          "message",
+          "payment"
+        ]
+      },
+      "expect": {
+        "normal": {
+          "state": "change",
+          "idempotent": false,
+          "external": [
+            "message",
+            "payment"
+          ],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": true
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "external-custom",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "external": [
+          "x-ledger"
+        ]
+      },
+      "expect": {
+        "normal": {
+          "state": "change",
+          "idempotent": false,
+          "external": [
+            "x-ledger"
+          ],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": true
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "external-read-get",
+      "method": "GET",
+      "declaration": {
+        "state": "none",
+        "external": [
+          "message"
+        ]
+      },
+      "expect": {
+        "normal": {
+          "state": "none",
+          "idempotent": true,
+          "external": [
+            "message"
+          ],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": true,
+          "openWorldHint": true
+        },
+        "consequential": true,
+        "findings": [
+          "effect_unsafe_method"
+        ]
+      },
+      "note": "A GET that sends a message is not safe."
+    },
+    {
+      "id": "preview-default-value",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "external": [
+          "payment"
+        ],
+        "preview": {
+          "parameter": "dry_run"
+        }
+      },
+      "expect": {
+        "normal": {
+          "state": "change",
+          "idempotent": false,
+          "external": [
+            "payment"
+          ],
+          "scope": "one",
+          "preview": {
+            "parameter": "dry_run",
+            "value": true
+          }
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": true
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "preview-value",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "preview": {
+          "parameter": "mode",
+          "value": "plan"
+        }
+      },
+      "expect": {
+        "normal": {
+          "state": "change",
+          "idempotent": false,
+          "external": [],
+          "scope": "one",
+          "preview": {
+            "parameter": "mode",
+            "value": "plan"
+          }
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "unsafe-get",
+      "method": "GET",
+      "declaration": "change",
+      "expect": {
+        "normal": {
+          "state": "change",
+          "idempotent": true,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": [
+          "effect_unsafe_method"
+        ]
+      }
+    },
+    {
+      "id": "delete-none",
+      "method": "DELETE",
+      "declaration": "none",
+      "expect": {
+        "normal": {
+          "state": "none",
+          "idempotent": true,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "read",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": false,
+        "findings": [
+          "effect_contradicts_method"
+        ]
+      }
+    },
+    {
+      "id": "put-not-idempotent",
+      "method": "PUT",
+      "declaration": {
+        "state": "change",
+        "idempotent": false
+      },
+      "expect": {
+        "normal": {
+          "state": "change",
+          "idempotent": false,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": [
+          "effect_not_idempotent"
+        ]
+      }
+    },
+    {
+      "id": "delete-not-idempotent",
+      "method": "DELETE",
+      "declaration": {
+        "state": "remove",
+        "idempotent": false
+      },
+      "expect": {
+        "normal": {
+          "state": "remove",
+          "idempotent": false,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": [
+          "effect_not_idempotent"
+        ]
+      }
+    },
+    {
+      "id": "ignores-description-and-x",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "description": "Posts a ledger entry.",
+        "x-team": "billing"
+      },
+      "expect": {
+        "normal": {
+          "state": "change",
+          "idempotent": false,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      }
+    },
+    {
+      "id": "lowercase-method",
+      "method": "delete",
+      "declaration": "remove",
+      "expect": {
+        "normal": {
+          "state": "remove",
+          "idempotent": true,
+          "external": [],
+          "scope": "one"
+        },
+        "class": "irreversible",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "consequential": true,
+        "findings": []
+      },
+      "note": "Method names compare without regard to case."
+    },
+    {
+      "id": "unknown-state",
+      "method": "POST",
+      "declaration": "write",
+      "note": "\"write\" is not a state.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "missing-state",
+      "method": "POST",
+      "declaration": {
+        "idempotent": true
+      },
+      "note": "\"state\" is required.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "unknown-member",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "reversible": true
+      },
+      "note": "A consumer that meets a member it does not know cannot tell what it means.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "wrong-type-number",
+      "method": "POST",
+      "declaration": 1,
+      "note": "Neither a string nor an object.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "wrong-type-null",
+      "method": "POST",
+      "declaration": null,
+      "note": "Neither a string nor an object.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "wrong-type-list",
+      "method": "POST",
+      "declaration": [
+        "change"
+      ],
+      "note": "Neither a string nor an object.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "idempotent-not-boolean",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "idempotent": "yes"
+      },
+      "note": "\"idempotent\" must be a boolean.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "read-not-idempotent",
+      "method": "POST",
+      "declaration": {
+        "state": "none",
+        "idempotent": false
+      },
+      "note": "An operation that changes nothing is idempotent.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "external-unregistered",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "external": [
+          "email"
+        ]
+      },
+      "note": "Not registered and not prefixed with x-.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "external-not-list",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "external": "message"
+      },
+      "note": "\"external\" must be a list.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "scope-unknown",
+      "method": "DELETE",
+      "declaration": {
+        "state": "remove",
+        "scope": "tenant"
+      },
+      "note": "\"scope\" must be one, many or all.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "undo-on-read",
+      "method": "GET",
+      "declaration": {
+        "state": "none",
+        "undo": {
+          "by": "restore",
+          "operationId": "x"
+        }
+      },
+      "note": "There is nothing to undo.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "undo-without-operation",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "undo": {
+          "by": "restore"
+        }
+      },
+      "note": "An undo that names no operation cannot be called.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "undo-unknown-kind",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "undo": {
+          "by": "manual",
+          "operationId": "x"
+        }
+      },
+      "note": "\"by\" must be restore or compensate.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "undo-bad-duration",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "undo": {
+          "by": "restore",
+          "operationId": "x",
+          "within": "7 days"
+        }
+      },
+      "note": "Not an ISO 8601 duration.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "undo-empty-duration",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "undo": {
+          "by": "restore",
+          "operationId": "x",
+          "within": "PT"
+        }
+      },
+      "note": "A duration needs at least one component.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "undo-unknown-member",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "undo": {
+          "by": "restore",
+          "operationId": "x",
+          "cost": 5
+        }
+      },
+      "note": "Unknown member in \"undo\".",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "preview-on-read",
+      "method": "GET",
+      "declaration": {
+        "state": "none",
+        "preview": {
+          "parameter": "dry_run"
+        }
+      },
+      "note": "There is nothing to preview.",
+      "expect": {
+        "invalid": true
+      }
+    },
+    {
+      "id": "preview-without-parameter",
+      "method": "POST",
+      "declaration": {
+        "state": "change",
+        "preview": {
+          "value": true
+        }
+      },
+      "note": "A preview must name its parameter.",
+      "expect": {
+        "invalid": true
+      }
+    }
+  ]
+}

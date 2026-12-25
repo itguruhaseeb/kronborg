@@ -86,8 +86,10 @@ For `basic`, the secret is `user:password`.
 **Overrides** of a revision, by tool name:
 
 ```json
-{"overrides": {"searchOrders": {"risk": "read"}, "deleteOrder": {"enabled": false}, "getOrder": {"description": "..."}}}
+{"overrides": {"searchOrders": {"accept_effect": true}, "deleteOrder": {"enabled": false}, "getOrder": {"description": "..."}, "listOrders": {"risk": "write"}}}
 ```
+
+`accept_effect` accepts what the definition [declares](governance.md#declared-effects) for that tool, and the risk follows the declaration. It is refused for a tool without a declaration. A `risk` given in the same override wins. In a revision, each entry of `effective` has `declared` with the declared `class`, the `risk` it asks for, a `summary` in words, and `in_force`.
 
 **MCP server:**
 

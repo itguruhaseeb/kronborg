@@ -20,8 +20,9 @@ async fn register_review_publish_call() {
     assert!(g.tools(&key).await.is_empty());
     g.approve(&rev).await.ok();
 
-    // The grant stops at write, so destructive tools are invisible.
-    assert_eq!(g.tools(&key).await, ["shop_createOrder", "shop_getCustomer", "shop_getOrder", "shop_listOrders"]);
+    // The grant stops at write, so destructive tools are invisible. Reopening an order is one of them here:
+    // it is declared as undone by cancelling, and this caller cannot cancel, so for this caller it is final.
+    assert_eq!(g.tools(&key).await, ["shop_createOrder", "shop_getCustomer", "shop_getOrder", "shop_listOrders", "shop_searchOrders"]);
 
     let r = g.call(&key, "shop_listOrders", json!({ "status": "pending", "limit": 1 })).await;
     assert_eq!(r["isError"], false);

@@ -37,6 +37,15 @@ jobs:
         env: { TEST_POSTGRES_URL: "postgres://postgres:test@127.0.0.1:5432" }
       - name: MCP conformance
         run: cargo build --locked && tests/conformance/run.sh
+      - name: Standards, checked by the second implementation
+        run: |
+          python3 standards/reference/effects.py standards/vectors/effects.json
+          python3 standards/reference/digest.py
+          python3 -m venv "$RUNNER_TEMP/schema" && "$RUNNER_TEMP/schema/bin/pip" install --quiet jsonschema==4.26.0
+          "$RUNNER_TEMP/schema/bin/python" standards/reference/schema.py
+      - name: End to end, with the sample API
+        run: scripts/local.sh e2e
+        env: { BIN: target/debug/toolgantry }
 
   image:
     runs-on: ubuntu-latest

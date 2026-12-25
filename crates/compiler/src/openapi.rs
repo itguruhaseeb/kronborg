@@ -1,9 +1,9 @@
-use crate::analyze;
 use crate::model::*;
 use crate::schema::{self, Direction, deref};
 use crate::{CompileError, MAX_OPERATIONS};
+use crate::{analyze, effect};
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const METHODS: [&str; 7] = ["get", "head", "post", "put", "patch", "delete", "query"];
 /// Several model providers reject tool names longer than this.
@@ -29,6 +29,8 @@ pub fn compile(doc: &Value) -> Result<Catalog, CompileError> {
     }
     let auth_params: HashSet<String> = catalog.auth.iter().filter_map(|a| a.param.as_ref()).map(|s| s.to_lowercase()).collect();
     let mut names = HashSet::new();
+    // operationId to tool name, so a declared undo can be resolved.
+    let mut by_operation: HashMap<String, String> = HashMap::new();
     for (path, item) in paths {
         let Some(item) = deref(doc, item) else {
             catalog.findings.push(skip(path, "its path item is an external reference"));
@@ -39,7 +41,9 @@ pub fn compile(doc: &Value) -> Result<Catalog, CompileError> {
             match operation(doc, path, method, item, op, &auth_params) {
                 Ok(mut tool) => {
                     tool.name = unique(&tool.name, &mut names);
-                    tool.seal();
+                    if let Some(id) = op.get("operationId").and_then(Value::as_str) {
+                        by_operation.entry(id.to_string()).or_insert_with(|| tool.name.clone());
+                    }
                     catalog.tools.push(tool);
                 }
                 Err(why) => catalog.findings.push(skip(&format!("{} {path}", method.to_uppercase()), &why)),
@@ -49,7 +53,77 @@ pub fn compile(doc: &Value) -> Result<Catalog, CompileError> {
     if catalog.tools.is_empty() {
         return Err(CompileError::Empty);
     }
+    for tool in &mut catalog.tools {
+        settle(tool, &by_operation);
+        tool.seal();
+    }
     Ok(catalog)
+}
+
+/// Resolves a declared effect against the rest of the document, then sets the tool's risk.
+///
+/// The declaration is a claim. It can raise the risk on its own. Where it would lower the
+/// risk, the tool keeps the risk its method implies and the reviewer is told.
+fn settle(tool: &mut Tool, by_operation: &HashMap<String, String>) {
+    let Some(mut effect) = tool.effect.take() else { return };
+    if let Some(undo) = &mut effect.undo {
+        match by_operation.get(&undo.operation_id) {
+            Some(name) if *name != tool.name => undo.tool = Some(name.clone()),
+            found => {
+                let why = if found.is_some() { "is this operation itself" } else { "is not defined in this document" };
+                tool.findings.push(Finding::new(
+                    Severity::Warning,
+                    "effect_undo_missing",
+                    format!(
+                        "The declared undo names operation \"{}\", which {why}. The effect counts as one that cannot be undone.",
+                        undo.operation_id
+                    ),
+                ));
+                effect = effect.without_undo();
+            }
+        }
+    }
+    if let Some(p) = &effect.preview
+        && tool.input_schema.pointer("/properties").and_then(|props| props.get(&p.parameter)).is_none()
+    {
+        tool.findings.push(Finding::new(
+            Severity::Warning,
+            "effect_preview_missing",
+            format!(
+                "The declared preview names parameter \"{}\", which this operation does not take. The preview is ignored.",
+                p.parameter
+            ),
+        ));
+        effect.preview = None;
+    }
+    // A declaration can stop retries. It cannot start them.
+    tool.idempotent &= effect.idempotent;
+    let (inferred, declared) = (tool.risk, effect.risk());
+    if declared > inferred {
+        tool.findings.push(Finding::new(
+            Severity::Info,
+            "effect_raises_risk",
+            format!(
+                "The definition declares that this operation {}. Risk raised from {} to {}.",
+                effect.summary(),
+                inferred.as_str(),
+                declared.as_str()
+            ),
+        ));
+        tool.risk = declared;
+    } else if declared < inferred {
+        tool.findings.push(Finding::new(
+            Severity::Info,
+            "effect_claims_lower",
+            format!(
+                "The definition declares that this operation {}, which would make it {}. It stays {} until a reviewer accepts that.",
+                effect.summary(),
+                declared.as_str(),
+                inferred.as_str()
+            ),
+        ));
+    }
+    tool.effect = Some(effect);
 }
 
 fn skip(what: &str, why: &str) -> Finding {
@@ -225,6 +299,17 @@ fn operation(doc: &Value, path: &str, method: &str, item: &Value, op: &Value, au
         o
     });
     let risk = analyze::risk(&method, path, op_id, &mut findings);
+    let effect = match op.get(effect::EXTENSION).map(|decl| effect::parse(decl, &method)) {
+        Some(Ok(e)) => {
+            findings.extend(e.check(&method));
+            Some(e)
+        }
+        Some(Err(why)) => {
+            findings.push(Finding::new(Severity::Warning, "effect_invalid", format!("The x-effect declaration was ignored: {why}.")));
+            None
+        }
+        None => None,
+    };
     let mut sensitive = analyze::sensitive(&input, "input");
     sensitive.extend(analyze::sensitive(&out_ref, "output"));
 
@@ -241,6 +326,7 @@ fn operation(doc: &Value, path: &str, method: &str, item: &Value, op: &Value, au
         binding: Binding::Http { method, path: path.into(), params: bindings, body },
         sensitive,
         findings,
+        effect,
         quality: 0,
         est_tokens: 0,
         hash: String::new(),

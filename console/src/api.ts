@@ -92,6 +92,16 @@ export interface Override {
   enabled?: boolean;
   risk?: Risk;
   description?: string;
+  /** The reviewer accepts what the API definition declares about this tool (x-effect), and the risk follows it. */
+  accept_effect?: boolean;
+}
+export type EffectClass = "read" | "reversible" | "compensable" | "irreversible";
+/** What the API definition declares a tool does. It is published to agents only while it is in force. */
+export interface Declared {
+  class: EffectClass;
+  risk: Risk;
+  summary: string;
+  in_force: boolean;
 }
 export interface Revision extends Omit<RevisionRow, "tools"> {
   base_url: string;
@@ -100,7 +110,7 @@ export interface Revision extends Omit<RevisionRow, "tools"> {
   diff: Diff | null;
   edited_by: string[];
   content_hash: string;
-  effective: { name: string; exposed_name: string; enabled: boolean; risk: Risk; description: string; est_tokens: number }[];
+  effective: { name: string; exposed_name: string; enabled: boolean; risk: Risk; description: string; est_tokens: number; declared?: Declared | null }[];
   previous?: Record<string, Tool>;
   previous_base_url?: string;
   service: { id: string; slug: string; name: string; kind: string };
@@ -134,7 +144,17 @@ export interface Server {
 export type ServerRow = Server & { url: string; tools: number; tokens: number };
 export type ServerView = Server & {
   url: string;
-  tools: { name: string; title: string; risk: Risk; service: string; est_tokens: number; description: string; allowed: boolean }[];
+  tools: {
+    name: string;
+    title: string;
+    risk: Risk;
+    service: string;
+    est_tokens: number;
+    description: string;
+    allowed: boolean;
+    digest: string;
+    effect?: { class: EffectClass; summary: string } | null;
+  }[];
 };
 export interface Key {
   id: string;

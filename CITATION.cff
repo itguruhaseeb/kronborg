@@ -9,8 +9,12 @@ abstract: >-
   injected instructions, reviewed, and pinned by a content hash before any
   agent sees it. At run time the gateway enforces access rules, human
   confirmation, argument validation, quotas and response masking, and records
-  every call in a tamper-evident log. The repository includes the benchmarks
-  and conformance runs reported in its documentation.
+  every call in a tamper-evident log. The repository also specifies two small
+  open formats with test vectors and reference implementations: Operation
+  Effects (an OpenAPI extension that declares what an operation changes and
+  whether it can be undone) and Tool Definition Digest (a canonical hash that
+  ties an approval to the exact definition an agent was shown). It includes the
+  benchmarks and conformance runs reported in its documentation.
 type: software
 authors:
   - given-names: Haseeb
@@ -28,4 +32,6 @@ keywords:
   - large language models
   - agent security
   - tool poisoning
+  - OpenAPI
+  - reversibility
   - governance

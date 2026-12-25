@@ -45,6 +45,49 @@ Detection is pattern matching. It catches known shapes of prompt injection, not 
 
 Tools from another MCP server count as writes. Their own annotations can raise the risk and never lower it. Only a reviewer can lower a risk.
 
+## Declared effects
+
+An HTTP method is a poor guide to what an operation does. A `POST` may only search, a "cancel" may be undone for a week, and a `POST` that sends an email creates nothing you could delete. The author of an API knows, and can say so in the definition with [`x-effect`](../standards/operation-effects.md):
+
+```yaml
+/orders/{id}/cancel:
+  post:
+    operationId: cancelOrder
+    x-effect:
+      state: change
+      undo: { by: restore, operationId: reopenOrder, within: P7D }
+```
+
+The gateway reads the declaration as a claim by the API's author, not as a fact.
+
+| The declaration asks for | What happens |
+|---|---|
+| More caution than the gateway would apply | The risk goes up at once. |
+| The same | The declaration is in force. Agents are told the effect, the undo tool and the preview. |
+| Less caution | Nothing changes. The review shows the claim, and a reviewer can **accept the declaration**. |
+
+![A declaration that asks for less caution, waiting for the reviewer](images/effect.png)
+
+An acceptance is tied to the content of the declaration. If a later revision declares something else, the acceptance lapses and the claim waits again. A new claim that asks for less caution than the approved one is called out in the comparison.
+
+Two parts of a declaration depend on the server that publishes the tool:
+
+- **Undo.** A tool counts as undoable only where the caller can reach the undo tool: it must be on the same server, and every rule that gives the tool must give the undo tool as well. Otherwise the tool counts as irreversible there, and its risk rises to match.
+- **Preview.** If an operation declares a preview argument, such as `dry_run`, a call with that argument counts as a read. It needs no confirmation and is logged as a preview.
+
+`toolgantry lint` prints the declared class next to the risk, with an asterisk on claims that are waiting.
+
+## Definition digests
+
+Every tool the gateway publishes carries a [digest](../standards/tool-definition-digest.md) of its definition in `_meta`: a SHA-256 over the canonical form of exactly what the agent reads. A client can remember the digest when a person approves a tool, and ask again when it changes. Remembering the name is not enough, since a server can keep a name and change everything else.
+
+The gateway uses the same value on its side: each audit record of a call names the digest that was in force, and a person's confirmation is bound to it, so an answer given for one text cannot be used after the text changed. To check any MCP server, including one that is not behind this gateway:
+
+```bash
+toolgantry digest tools-list.json --write-lock mcp.lock.json   # remember
+toolgantry digest tools-list.json --lock mcp.lock.json         # exit 1 if anything was added, changed or removed
+```
+
 ## When a source changes
 
 The gateway checks registered URLs every `TOOLGANTRY_DRIFT_INTERVAL` seconds. A difference becomes a pending revision with a comparison: added and removed tools, changed text, new required inputs. Meanwhile agents keep the approved version.
@@ -70,6 +113,8 @@ By default a destructive call needs a person's yes. The gateway answers the firs
 
 Clients on a protocol older than 2026-07-28 cannot be asked this way. The gateway refuses the call and explains why, unless the caller's rule skips confirmation.
 
+A call that uses an operation's [declared preview](#declared-effects) changes nothing, so it is not confirmed.
+
 The client shows the question, so a malicious client could answer it by itself. Confirmation protects people from a mistaken or manipulated model, not from their own client. For that, use access rules.
 
 ## Limits
@@ -85,7 +130,7 @@ Each server chooses which kinds of data are masked in responses: **credentials**
 
 ## Audit log
 
-Every tool call and every change is recorded: who, what, which definition, the outcome and the time taken. For arguments, the log keeps names and a keyed digest, never values.
+Every tool call and every change is recorded: who, what, the [digest](#definition-digests) of the definition the agent had read, the effect class in force, the outcome and the time taken. For arguments, the log keeps names and a keyed digest, never values.
 
 Each record's signature covers the record before it, keyed by the master key. Editing, removing or inserting a record breaks the chain, which **Verify the chains** reports. Each process writes its own chain, and a new chain records where the others ended. Someone who can write to the database could still cut off the end of the newest chain. The process log carries the same records, so ship it elsewhere if that matters to you.
 

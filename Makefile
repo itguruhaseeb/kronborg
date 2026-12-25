@@ -1,0 +1,34 @@
+# Shortcuts. Each target is one or two plain commands you can also run by hand.
+.PHONY: help build console test standards e2e demo lint
+
+help:
+	@echo "make demo        run the gateway with a sample API and sample data, and print how to sign in"
+	@echo "make e2e         run the end-to-end test against a local gateway and the sample API"
+	@echo "make test        run the unit and integration tests"
+	@echo "make standards   run the test vectors of both standards against both implementations"
+	@echo "make build       build the console and a release binary"
+	@echo "make lint        formatting and clippy, as CI runs them"
+
+console:
+	cd console && npm ci && npm run build
+
+build: console
+	cargo build --release --locked
+
+test:
+	cargo test --workspace --locked
+
+standards:
+	python3 standards/reference/effects.py standards/vectors/effects.json
+	python3 standards/reference/digest.py
+	cargo test -p toolgantry-compiler --test standards --locked
+
+e2e:
+	scripts/local.sh e2e
+
+demo:
+	scripts/local.sh demo
+
+lint:
+	cargo fmt --check
+	cargo clippy --workspace --all-targets --locked -- -D warnings

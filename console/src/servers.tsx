@@ -420,6 +420,8 @@ export function ServerPage({ slug }: { slug: string }) {
                   {as && <th>Access</th>}
                   <th>Tool</th>
                   <th>Risk</th>
+                  <th>Effect</th>
+                  <th>Digest</th>
                   <th>Service</th>
                 </tr>
               </thead>
@@ -433,6 +435,10 @@ export function ServerPage({ slug }: { slug: string }) {
                     </td>
                     <td>
                       <RiskBadge risk={t.risk} />
+                    </td>
+                    <td title={t.effect?.summary}>{t.effect?.class ?? "–"}</td>
+                    <td className="mono nowrap" title={t.digest}>
+                      {t.digest.slice(7, 15)}…
                     </td>
                     <td>{t.service}</td>
                   </tr>

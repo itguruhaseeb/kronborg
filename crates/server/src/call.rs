@@ -152,6 +152,10 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     let args = Value::Object(rq.args);
     rec.detail["risk"] = tool.tool.risk.as_str().into();
     rec.detail["definition"] = tool.tool.hash[..16].into();
+    rec.detail["digest"] = tool.digest.as_str().into();
+    if let Some(e) = tool.tool.effect_in_force() {
+        rec.detail["effect"] = e.class().as_str().into();
+    }
     rec.detail["arguments"] = json!(args.as_object().map(|m| m.keys().collect::<Vec<_>>()));
     rec.detail["arguments_digest"] = app.keys.digest(&canonical(&args)).into();
 
@@ -191,7 +195,12 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
         stop!("invalid_arguments", format!("The arguments do not match the tool's schema:\n- {}", problems.join("\n- ")));
     }
 
-    if rq.server.server.confirm_at.is_some_and(|c| tool.tool.risk >= c) && !grant.skip_confirmation {
+    // The declared preview form changes nothing, so it needs no confirmation.
+    let preview = tool.tool.effect_in_force().is_some_and(|e| args.as_object().is_some_and(|a| e.is_preview(a)));
+    if preview {
+        rec.detail["preview"] = true.into();
+    }
+    if rq.server.server.confirm_at.is_some_and(|c| tool.tool.risk >= c) && !grant.skip_confirmation && !preview {
         match confirm(app, &rq.server.server.slug, rq.caller, tool, &args, rq.input_responses, rq.request_state, now).await {
             Confirmed::Yes => rec.detail["confirmed"] = true.into(),
             Confirmed::Declined => stop!("declined", "The person declined this call. Do not retry it without asking them."),
@@ -312,7 +321,9 @@ async fn confirm(
     state: Option<&str>,
     now: i64,
 ) -> Confirmed {
-    let digest = app.keys.digest(&format!("{}\n{}", tool.tool.hash, canonical(args)));
+    // Bound to where the call goes (the compiled tool), to what the agent was shown (the published
+    // definition) and to the arguments. A change to any of them makes the person's answer worthless.
+    let digest = app.keys.digest(&format!("{}\n{}\n{}", tool.tool.hash, tool.digest, canonical(args)));
     let fresh = || {
         let c = Confirmation {
             server: server.into(),

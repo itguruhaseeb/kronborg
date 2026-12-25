@@ -16,7 +16,8 @@ Most MCP gateways route to servers that already exist and trust what those serve
 
 - **Any API becomes tools.** Register OpenAPI 3.x, Swagger 2.0 or another MCP server. For an application with no definition, record its traffic in a browser and register the HAR file.
 - **Agents see only what a person approved.** An approval is tied to a hash of the exact definitions. When the source changes later, agents keep the approved version and the change waits for review.
-- **Risk is explicit.** Each tool is read, write or destructive. The gateway raises a doubtful tool's risk but never lowers it on its own.
+- **Risk is explicit.** Each tool is read, write or destructive. An API's author can [declare what an operation does](standards/operation-effects.md), and the gateway treats that as a claim: it can raise a risk at once, and lower one only after a reviewer accepts it.
+- **Definitions are pinned.** Every published tool carries a [digest](standards/tool-definition-digest.md) of exactly what the agent reads. Approvals, confirmations and audit records refer to it, and clients can check it themselves.
 - **People stay in the loop.** Destructive calls ask the person through MCP elicitation. One approval covers one call with those exact arguments.
 - **Credentials stay put.** Upstream secrets are encrypted and bound to the host they were stored for. Agents never see them.
 - **Large APIs fit.** Search mode replaces GitHub's 1,307 tools, about 565,000 tokens of definitions, with two tools of about 275 tokens.
@@ -58,6 +59,39 @@ The script prints an agent key. Point any MCP client at the published server:
 
 To register your own API instead, follow [Publish your first API](docs/getting-started.md).
 
+Without Docker, with Rust and Python 3 installed, `make demo` starts a gateway and the sample API on your machine and prints how to sign in.
+
+## Check that it works
+
+The repository carries a [sample application](examples/orders/README.md) and an end-to-end test that uses it the way a team would: register the API, review it, connect clients, make calls that should work and calls that should be stopped, change the API behind the gateway's back, and read the audit log. After each step the test looks at the sample API directly.
+
+```bash
+make e2e                # a local gateway and the sample API: 58 checks, a few seconds once built
+examples/orders/e2e.py --url http://localhost:8080 --token tgo_... \
+    --api http://172.31.250.10:9100 --api-direct http://127.0.0.1:9100     # the Compose stack above
+```
+
+## Standards
+
+Building the gateway turned up two questions that every gateway, agent host and API team answers alone today, each in its own way. Both answers are written up as short specifications that work without this gateway. Each has test vectors and two implementations that were written separately and agree. The text is under CC BY 4.0 and the schemas, vectors and reference code under Apache-2.0, so anyone can implement them.
+
+| Specification | Question | In one line |
+|---|---|---|
+| [Operation Effects](standards/operation-effects.md) | What does this operation do, and can it be taken back? | `x-effect` on an OpenAPI operation: what changes, what leaves the API, how to undo it, how to preview it |
+| [Tool Definition Digest](standards/tool-definition-digest.md) | Is this tool exactly the one that was approved? | One SHA-256 over the canonical form of an MCP tool definition |
+
+```console
+$ toolgantry lint examples/orders/openapi.json
+RISK        EFFECT       QUALITY TOKENS  NAME
+write       read*            100    133  searchOrders
+destructive reversible*      100     75  cancelOrder
+destructive irreversible     100    120  notifyCustomer
+…
+$ toolgantry digest tools-list.json --lock mcp.lock.json
+```
+
+Both are version 0.1 drafts and have not been submitted to a standards body. [Read more](standards/README.md).
+
 ## How it looks
 
 | | |
@@ -91,7 +125,9 @@ Toolgantry is young. Version 0.1 has automated tests and no production users yet
 | | |
 |---|---|
 | [Publish your first API](docs/getting-started.md) | From a definition to a working agent |
-| [Governance](docs/governance.md) | Reviews, risk, drift, access rules, confirmation, audit |
+| [Governance](docs/governance.md) | Reviews, risk, declared effects, digests, drift, access rules, confirmation, audit |
+| [Standards](standards/README.md) | Operation Effects and Tool Definition Digest: specifications, vectors, reference code |
+| [Sample application](examples/orders/README.md) | The order API, and the end-to-end test that runs against any deployment |
 | [Deployment](docs/deployment.md) | Docker, Compose, Kubernetes, scaling, backup, monitoring |
 | [Configuration](docs/configuration.md) | Every setting |
 | [Sign-in and OAuth](docs/authentication.md) | API keys, OpenID Connect, roles |

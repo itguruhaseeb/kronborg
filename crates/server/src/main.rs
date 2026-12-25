@@ -23,12 +23,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Compute the Tool Definition Digest of every tool in a `tools/list` answer from any MCP server.
+    /// Exits 1 when a published digest is wrong or the tools differ from the lock file.
+    Digest {
+        /// A `tools/list` answer, its `result`, or a plain list of tools, as JSON. `-` reads standard input.
+        file: PathBuf,
+        /// Compare with a lock file that `--write-lock` wrote earlier.
+        #[arg(long)]
+        lock: Option<PathBuf>,
+        /// Write the tool names and digests to this file.
+        #[arg(long)]
+        write_lock: Option<PathBuf>,
+    },
     /// Submit a definition to a gateway for review. Meant for CI.
     Push(Push),
     /// Run a sample order API to register with a gateway. Its key is `demo-key`.
     DemoApi {
         #[arg(long, default_value = "127.0.0.1:9100")]
         listen: String,
+        /// Print the API's OpenAPI definition and exit.
+        #[arg(long)]
+        print_definition: bool,
     },
     /// Check that a local gateway answers. Used as the container health check.
     Healthcheck {
@@ -59,8 +74,13 @@ async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Serve(cfg) => serve(*cfg).await,
         Command::Lint { file, json } => lint(&file, json),
+        Command::Digest { file, lock, write_lock } => digest(&file, lock.as_ref(), write_lock.as_ref()),
         Command::Push(p) => push(p).await,
-        Command::DemoApi { listen } => {
+        Command::DemoApi { print_definition: true, .. } => {
+            println!("{}", serde_json::to_string_pretty(&demo::spec(1))?);
+            Ok(())
+        }
+        Command::DemoApi { listen, .. } => {
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             println!("Sample API on http://{listen}, definition at /openapi.json, header X-Api-Key: {}", demo::API_KEY);
             axum::serve(listener, demo::router(demo::Demo::default())).with_graceful_shutdown(signal()).await?;
@@ -125,11 +145,17 @@ fn lint(file: &PathBuf, as_json: bool) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&c)?);
     } else {
         println!("{} {}: {} tools, about {} tokens", c.title, c.version, c.tools.len(), c.tools.iter().map(|t| t.est_tokens).sum::<u32>());
-        println!("{:<11} {:>7} {:>6}  NAME", "RISK", "QUALITY", "TOKENS");
+        println!("{:<11} {:<12} {:>7} {:>6}  NAME", "RISK", "EFFECT", "QUALITY", "TOKENS");
         for t in &c.tools {
-            println!("{:<11} {:>7} {:>6}  {}", t.risk.as_str(), t.quality, t.est_tokens, t.name);
+            // An asterisk marks a declaration that asks for less caution than the gateway applies.
+            let effect = match (&t.effect, t.effect_in_force()) {
+                (Some(e), Some(_)) => e.class().as_str().to_string(),
+                (Some(e), None) => format!("{}*", e.class().as_str()),
+                (None, _) => "-".into(),
+            };
+            println!("{:<11} {:<12} {:>7} {:>6}  {}", t.risk.as_str(), effect, t.quality, t.est_tokens, t.name);
             for f in t.findings.iter().filter(|f| f.severity > Severity::Info) {
-                println!("{:>27} {:?}: {}", "", f.severity, f.message);
+                println!("{:>40} {:?}: {}", "", f.severity, f.message);
             }
         }
         for f in &c.findings {
@@ -137,6 +163,83 @@ fn lint(file: &PathBuf, as_json: bool) -> anyhow::Result<()> {
         }
     }
     if c.tools.iter().flat_map(|t| &t.findings).any(|f| f.severity == Severity::High) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// The version of the Tool Definition Digest specification that lock files follow.
+const DIGEST_VERSION: &str = "0.1";
+
+fn digest(file: &PathBuf, lock: Option<&PathBuf>, write_lock: Option<&PathBuf>) -> anyhow::Result<()> {
+    use std::collections::BTreeMap;
+    use toolgantry_compiler::digest;
+    let text = if file.as_os_str() == "-" {
+        std::io::read_to_string(std::io::stdin())?
+    } else {
+        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?
+    };
+    // A server may answer as an event stream. The answer is then the last `data:` line.
+    let body =
+        text.lines().rev().find_map(|l| l.strip_prefix("data:")).filter(|_| !text.trim_start().starts_with(['{', '['])).unwrap_or(&text);
+    let v = toolgantry_compiler::jcs::parse_strict(body).map_err(|e| anyhow::anyhow!("the input has no digest: {e}"))?;
+    let tools = [v.pointer("/result/tools"), v.get("tools"), Some(&v)]
+        .into_iter()
+        .flatten()
+        .find_map(Value::as_array)
+        .context("found no list of tools: expected a tools/list answer, its result, or a list")?;
+
+    let mut now = BTreeMap::new();
+    let mut problems = 0;
+    println!("{:<71}  {:<9}  NAME", "DIGEST", "PUBLISHED");
+    for t in tools {
+        let name = t["name"].as_str().context("a tool has no name")?;
+        let d = digest::of(t);
+        let published = match digest::verify(t) {
+            Some(true) => "matches",
+            Some(false) => {
+                problems += 1;
+                "DIFFERS"
+            }
+            None => "-",
+        };
+        println!("{d}  {published:<9}  {name}");
+        if now.insert(name.to_string(), d).is_some() {
+            bail!("two tools are named {name}");
+        }
+    }
+    if let Some(path) = lock {
+        let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let old: Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))?;
+        if old["digestVersion"] != DIGEST_VERSION {
+            bail!("{} is not a lock file of version {DIGEST_VERSION}", path.display());
+        }
+        let old: BTreeMap<String, String> = serde_json::from_value(old["tools"].clone()).context("the lock file has no tools")?;
+        let mut differences = 0;
+        for (name, d) in &now {
+            let what = match old.get(name) {
+                None => "new",
+                Some(o) if o != d => "changed",
+                Some(_) => continue,
+            };
+            differences += 1;
+            println!("{what:<8} {name}");
+        }
+        for name in old.keys().filter(|n| !now.contains_key(*n)) {
+            differences += 1;
+            println!("{:<8} {name}", "removed");
+        }
+        if differences == 0 {
+            println!("All {} tools match {}.", now.len(), path.display());
+        }
+        problems += differences;
+    }
+    if let Some(path) = write_lock {
+        let out = json!({ "digestVersion": DIGEST_VERSION, "tools": now });
+        std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&out)?))
+            .with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    if problems > 0 {
         std::process::exit(1);
     }
     Ok(())

@@ -66,6 +66,8 @@ pub struct Exposed {
     pub service: Arc<LiveService>,
     /// The entry for `tools/list`, built once.
     pub listing: Value,
+    /// The Tool Definition Digest of `listing`.
+    pub digest: String,
     /// Lowercase words for `search_tools`.
     pub index: crate::search::Index,
     validator: OnceLock<Result<jsonschema::Validator, String>>,
@@ -149,7 +151,7 @@ impl Snapshot {
             .into_iter()
             .filter(|s| s.enabled)
             .map(|server| {
-                let mut tools = BTreeMap::new();
+                let mut members = vec![];
                 for m in &server.members {
                     let Some(svc) = by_id.get(&m.service_id) else { continue };
                     for t in &svc.tools {
@@ -157,9 +159,22 @@ impl Snapshot {
                             continue;
                         }
                         let name = if server.prefix_names { exposed_name(&svc.service.slug, &t.name) } else { t.name.clone() };
-                        tools.insert(name.clone(), Arc::new(expose(name, t.clone(), svc.clone())));
+                        members.push((name, t.clone(), svc.clone()));
                     }
                 }
+                // Where each service's tools ended up, so a declared undo can be checked against this server.
+                let placed: HashMap<(String, String), String> =
+                    members.iter().map(|(name, t, svc)| ((svc.service.id.clone(), t.name.clone()), name.clone())).collect();
+                let mut members: Vec<Member> = members
+                    .into_iter()
+                    .map(|(name, t, svc)| {
+                        let undo = t.effect.as_ref().and_then(|e| e.undo.as_ref()).and_then(|u| u.tool.as_ref());
+                        let undo = undo.and_then(|u| placed.get(&(svc.service.id.clone(), u.clone()))).cloned();
+                        (name, t, svc, undo)
+                    })
+                    .collect();
+                settle_reach(&server.access, &mut members);
+                let tools = members.into_iter().map(|(name, t, svc, undo)| (name.clone(), Arc::new(expose(name, t, svc, undo)))).collect();
                 (server.slug.clone(), Arc::new(LiveServer { server, tools }))
             })
             .collect();
@@ -172,19 +187,65 @@ impl Snapshot {
     }
 }
 
-fn expose(name: String, tool: Arc<Tool>, service: Arc<LiveService>) -> Exposed {
+/// A tool on its way into a server: exposed name, definition, service, and the exposed name of its undo.
+type Member = (String, Arc<Tool>, Arc<LiveService>, Option<String>);
+
+/// Decides which declared undos count on one server.
+///
+/// An undo that an agent cannot call is no undo for that agent. So an undo counts only if the
+/// server offers the undo tool to everyone it offers the tool to: every access rule that admits
+/// the tool has to admit the undo tool too. A tool that loses its undo counts as one that cannot
+/// be undone, and its risk rises with that where the declaration was in force. A higher risk can
+/// in turn put the tool out of reach as another tool's undo, so this repeats until nothing
+/// changes. Risks only rise and undos only go away, so it ends.
+fn settle_reach(access: &[crate::domain::AccessRule], members: &mut [Member]) {
+    let admits = |r: &crate::domain::AccessRule, name: &str, risk: Risk| risk <= r.max_risk && matches_any(&r.tools, name);
+    loop {
+        let risk: HashMap<&str, Risk> = members.iter().map(|(name, t, ..)| (name.as_str(), t.risk)).collect();
+        let lost: Vec<usize> = members
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, t, _, undo))| {
+                t.effect.as_ref().is_some_and(|e| e.undo.is_some())
+                    && undo.as_ref().is_none_or(|u| access.iter().any(|r| admits(r, name, t.risk) && !admits(r, u, risk[u.as_str()])))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if lost.is_empty() {
+            return;
+        }
+        for i in lost {
+            let (_, tool, _, undo) = &mut members[i];
+            let mut t = (**tool).clone();
+            let weaker = t.effect.as_ref().expect("filtered on it").without_undo();
+            if t.effect_in_force().is_some() {
+                t.risk = t.risk.max(weaker.risk());
+            }
+            t.effect = Some(weaker);
+            *tool = Arc::new(t);
+            *undo = None;
+        }
+    }
+}
+
+fn expose(name: String, tool: Arc<Tool>, service: Arc<LiveService>, undo: Option<String>) -> Exposed {
     let mut description = tool.description.clone();
     if tool.deprecated {
         description = format!("(Deprecated) {description}");
     }
     let mut schema = tool.input_schema.clone();
     strip_header_hints(&mut schema);
-    let listing = json!({
+    let mut listing = json!({
         "name": name, "title": tool.title, "description": description,
         "inputSchema": schema, "annotations": tool.annotations(),
     });
+    // A declaration reaches clients only once the tool's risk agrees with it.
+    if let Some(e) = tool.effect_in_force() {
+        listing["_meta"][toolgantry_compiler::effect::META_KEY] = e.meta(undo.as_deref());
+    }
+    let digest = toolgantry_compiler::digest::stamp(&mut listing);
     let index = crate::search::Index::new(&tool);
-    Exposed { name, tool, service, listing, index, validator: OnceLock::new() }
+    Exposed { name, tool, service, listing, digest, index, validator: OnceLock::new() }
 }
 
 /// `x-mcp-header` asks a client to mirror arguments into headers. The gateway does that

@@ -119,6 +119,10 @@ pub struct Override {
     pub enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub risk: Option<Risk>,
+    /// Accepts what the API definition declares about the operation (`x-effect`), also where that
+    /// asks for less caution than the gateway inferred. An explicit `risk` still wins.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub accept_effect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
@@ -169,6 +173,9 @@ impl Revision {
     pub fn effective(&self, t: &Tool) -> Tool {
         let mut t = t.clone();
         if let Some(o) = self.overrides.get(&t.name) {
+            if let (true, Some(e)) = (o.accept_effect, &t.effect) {
+                t.risk = e.risk();
+            }
             if let Some(r) = o.risk {
                 t.risk = r;
             }

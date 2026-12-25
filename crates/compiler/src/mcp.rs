@@ -67,6 +67,7 @@ pub fn catalog(title: &str, version: &str, tools: &[Value]) -> Catalog {
             binding: Binding::Mcp { tool: upstream.into() },
             sensitive,
             findings,
+            effect: None,
             quality: 0,
             est_tokens: 0,
             hash: String::new(),

@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/itguruhaseeb/toolgantry/blob/main/standards/schemas/x-effect.schema.json",
+  "title": "Operation Effects 0.1: the value of x-effect on an OpenAPI Operation Object",
+  "description": "What a successful call to the operation does. A value this schema rejects counts as no declaration.",
+  "oneOf": [
+    { "$ref": "#/$defs/state", "description": "Shorthand for an object with only \"state\"." },
+    { "$ref": "#/$defs/effect" }
+  ],
+  "$defs": {
+    "state": {
+      "description": "What happens to the state the API owns. none: nothing changes. add: something new is created and nothing that existed is altered. change: something that existed is altered. remove: something that existed is deleted or made unavailable.",
+      "enum": ["none", "add", "change", "remove"]
+    },
+    "effect": {
+      "type": "object",
+      "required": ["state"],
+      "properties": {
+        "state": { "$ref": "#/$defs/state" },
+        "idempotent": {
+          "type": "boolean",
+          "description": "Whether repeating the same call leaves the same result as making it once. Default: true when the operation changes nothing, otherwise what the HTTP method implies (true for PUT and DELETE and the safe methods, false for the rest)."
+        },
+        "undo": {
+          "type": "object",
+          "description": "The operation of this API that takes the effect back.",
+          "required": ["by", "operationId"],
+          "properties": {
+            "by": {
+              "description": "restore: afterwards the state is what it was. compensate: an acceptable state is reached, but a trace remains.",
+              "enum": ["restore", "compensate"]
+            },
+            "operationId": { "type": "string", "minLength": 1, "description": "The operationId of the undoing operation in the same document." },
+            "within": {
+              "type": "string",
+              "description": "How long after the call the undo stays possible, as an ISO 8601 duration with whole numbers. Absent means no stated limit.",
+              "pattern": "^P(?=\\d|T\\d)(\\d+Y)?(\\d+M)?(\\d+W)?(\\d+D)?(T(?=\\d)(\\d+H)?(\\d+M)?(\\d+S)?)?$"
+            }
+          },
+          "patternProperties": { "^x-": true },
+          "additionalProperties": false
+        },
+        "external": {
+          "type": "array",
+          "description": "Effects that leave the API and that the API cannot take back by itself. Order and repeats do not matter.",
+          "items": {
+            "anyOf": [
+              { "enum": ["access", "execution", "message", "payment", "physical", "publication"] },
+              { "type": "string", "pattern": "^x-.", "description": "A value of your own." }
+            ]
+          }
+        },
+        "scope": {
+          "description": "How much one call can touch. one: a single item named in the request. many: a bounded set named or selected in the request. all: everything of a kind, or an unbounded set.",
+          "enum": ["one", "many", "all"],
+          "default": "one"
+        },
+        "preview": {
+          "type": "object",
+          "description": "A form of the same call that reports what would happen and changes nothing.",
+          "required": ["parameter"],
+          "properties": {
+            "parameter": { "type": "string", "minLength": 1, "description": "The name of a parameter of the operation." },
+            "value": { "description": "The value that selects the preview form.", "default": true }
+          },
+          "patternProperties": { "^x-": true },
+          "additionalProperties": false
+        },
+        "description": { "type": "string", "description": "A note for people. It has no effect on processing." }
+      },
+      "patternProperties": { "^x-": true },
+      "additionalProperties": false,
+      "if": {
+        "properties": { "state": { "const": "none" }, "external": { "maxItems": 0 } }
+      },
+      "then": {
+        "description": "An operation that changes nothing has nothing to undo or preview, and repeating it changes nothing.",
+        "properties": { "idempotent": { "const": true } },
+        "not": { "anyOf": [{ "required": ["undo"] }, { "required": ["preview"] }] }
+      }
+    }
+  }
+}

@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""End-to-end test: a running gateway, the sample order API, and an agent's view of both.
+
+It does what a team does in its first week: register an API, review it, publish it, connect
+clients, make calls that should work and calls that should not, change the API behind the
+gateway's back, and read the audit log. After each step it looks at the sample API directly,
+so a pass means the thing happened (or did not happen) upstream, not that the gateway said so.
+
+    make e2e                             # starts everything, runs this, stops everything
+
+Or against a gateway that is already running:
+
+    examples/orders/e2e.py --url http://localhost:8080 --token tgo_... --api http://172.31.250.10:9100
+
+--api is the sample API as the gateway reaches it. If this script reaches it at another
+address, give that with --api-direct. The script creates its own service, servers and
+consumers, removes them at the end, and resets the sample API's data. Only the standard
+library is needed. It exits 1 if any check fails.
+"""
+
+import argparse
+import importlib.util
+import json
+import pathlib
+import secrets
+import sys
+import time
+import urllib.error
+import urllib.request
+
+p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+p.add_argument("--url", default="http://127.0.0.1:8080", help="the gateway")
+p.add_argument("--token", required=True, help="an operator token with the admin role")
+p.add_argument("--api", default="http://127.0.0.1:9100", help="the sample API as the gateway reaches it")
+p.add_argument("--api-direct", help="the sample API as this script reaches it (default: the same)")
+p.add_argument("--keep", action="store_true", help="leave what the test created, to look at it in the console")
+args = p.parse_args()
+API = (args.api_direct or args.api).rstrip("/")
+URL = args.url.rstrip("/")
+
+# The second implementation of the digest, written from the specification. The gateway's own is in Rust.
+_ref = pathlib.Path(__file__).resolve().parents[2] / "standards" / "reference" / "digest.py"
+_spec = importlib.util.spec_from_file_location("reference_digest", _ref)
+reference = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(reference)
+
+MODERN, LEGACY = "2026-07-28", "2025-11-25"
+EFFECT, DIGEST = "io.github.itguruhaseeb/effect", "io.github.itguruhaseeb/digest"
+NEEDS_PERSON = -32021
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # these are local addresses
+results = []
+
+
+def http(method, url, body=None, headers=None, token=None):
+    """Returns (status, headers, parsed body). Never raises on an HTTP status."""
+    h = {"Accept": "application/json, text/event-stream", **(headers or {})}
+    data = None
+    if body is not None:
+        data, h["Content-Type"] = json.dumps(body).encode(), "application/json"
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    try:
+        r = opener.open(urllib.request.Request(url, data, h, method=method), timeout=30)
+    except urllib.error.HTTPError as e:
+        r = e
+    text = r.read().decode()
+    try:
+        parsed = json.loads(text) if text else None
+    except ValueError:
+        parsed = text
+    return r.status, r.headers, parsed
+
+
+def api(method, path, body=None, expect=(200, 201, 202, 204)):
+    status, _, v = http(method, f"{URL}/api{path}", body, token=args.token)
+    if expect and status not in expect:
+        raise SystemExit(f"{method} /api{path} answered {status}: {v}")
+    return v if expect else (status, v)
+
+
+def demo(method="GET", path="/demo/state"):
+    return http(method, f"{API}{path}", {} if method == "POST" else None)[2]
+
+
+def settle():
+    """Waits until every replica serves the newest configuration. One instance settles at once."""
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        epochs = [http("GET", f"{URL}/readyz")[2].get("epoch") for _ in range(8)]
+        if len(set(epochs)) == 1 and epochs[0] >= settle.newest:
+            settle.newest = epochs[0]
+            return
+        settle.newest = max([settle.newest, *[e for e in epochs if e is not None]])
+        time.sleep(0.25)
+    raise SystemExit("the replicas did not agree on a configuration within 20 seconds")
+
+
+settle.newest = 0
+
+
+class Client:
+    """An MCP client of one published server."""
+
+    def __init__(self, slug, key):
+        self.url, self.key = f"{URL}/mcp/{slug}", key
+
+    def modern(self, method, params=None, elicits=False):
+        params = dict(params or {})
+        meta = dict(params.get("_meta", {}))
+        meta["io.modelcontextprotocol/protocolVersion"] = MODERN
+        meta["io.modelcontextprotocol/clientCapabilities"] = {"elicitation": {}} if elicits else {}
+        meta["io.modelcontextprotocol/clientInfo"] = {"name": "e2e", "version": "1"}
+        params["_meta"] = meta
+        headers = {"MCP-Protocol-Version": MODERN, "Mcp-Method": method}
+        if "name" in params:
+            headers["Mcp-Name"] = params["name"]
+        return http("POST", self.url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, headers, self.key)
+
+    def legacy(self, method, params=None):
+        return http("POST", self.url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}, {"MCP-Protocol-Version": LEGACY}, self.key)
+
+    def tools(self):
+        out, cursor = {}, None
+        while True:
+            _, _, v = self.modern("tools/list", {"cursor": cursor} if cursor else {})
+            for t in v["result"]["tools"]:
+                out[t["name"]] = t
+            cursor = v["result"].get("nextCursor")
+            if not cursor:
+                return out
+
+    def call(self, name, arguments, **kw):
+        """Returns (result or None, error or None)."""
+        _, _, v = self.modern("tools/call", {"name": name, "arguments": arguments, **kw.pop("extra", {})}, **kw)
+        return v.get("result"), v.get("error")
+
+    def confirmed(self, name, arguments, answer=True, state=None):
+        """Makes a call that asks a person, and answers the question."""
+        if state is None:
+            result, error = self.call(name, arguments, elicits=True)
+            if error or result.get("resultType") != "input_required":
+                return result, error, None
+            state = result["requestState"]
+        extra = {"requestState": state, "inputResponses": {"confirm": {"action": "accept", "content": {"confirm": answer}}}}
+        result, error = self.call(name, arguments, elicits=True, extra=extra)
+        return result, error, state
+
+
+def text(result):
+    return result["content"][-1]["text"] if result and result.get("content") else ""
+
+
+def section(title):
+    print(f"\n{title}")
+
+
+def check(what, ok, detail=""):
+    results.append(bool(ok))
+    print(f"  {'ok  ' if ok else 'FAIL'} {len(results):>2}  {what}" + (f"\n           {detail}" if detail and not ok else ""))
+    return ok
+
+
+def order(order_id):
+    return next((o for o in demo()["orders"] if o["id"] == order_id), None)
+
+
+run = secrets.token_hex(3)
+slug = f"orders-{run}"
+T = lambda name: f"orders_{run}_{name}"  # noqa: E731  the name agents see
+made = {"servers": [], "consumers": [], "services": []}
+
+
+def server(name, **body):
+    s = f"{name}-{run}"
+    api("POST", "/servers", {"slug": s, "name": f"E2E {name}", **body})
+    made["servers"].append(s)
+    return s
+
+
+def consumer(name, **body):
+    c = api("POST", "/consumers", {"slug": f"{name}-{run}", "name": f"E2E {name}", **body})
+    made["consumers"].append(c["id"])
+    return c["id"], api("POST", f"/consumers/{c['id']}/keys", {"name": "e2e"})["token"]
+
+
+def main():
+    section("Setup")
+    status, _, ready = http("GET", f"{URL}/readyz")
+    check("the gateway is ready", status == 200 and ready.get("ready"), f"{status} {ready}")
+    demo("POST", "/demo/reset")
+    state = demo()
+    check("the sample API answers and starts with four orders", len(state["orders"]) == 4 and state["requests"] == 0, str(state)[:200])
+    status, _, _ = http("GET", f"{URL}/api/services")
+    check("the admin API refuses a request without a token", status == 401, str(status))
+
+    section("Register and review")
+    svc = api("POST", "/services", {"slug": slug, "name": "Northwind Orders (e2e)", "owner": "E2E", "source_url": f"{args.api}/openapi.json",
+                                    "auth": {"type": "header", "name": "X-Api-Key"}, "secret": "demo-key"})
+    made["services"].append(svc["id"])
+    rev = api("GET", f"/revisions/{svc['revision']}")
+    tools = {t["name"]: t for t in rev["effective"]}
+    check("the definition compiles into ten tools that wait for review", rev["status"] == "pending" and len(tools) == 10, f"{rev['status']} {sorted(tools)}")
+    bot_id, bot = consumer("agent")
+    ops = server("ops", members=[{"service_id": svc["id"]}], redact=["credential", "financial", "personal"],
+                 access=[{"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
+    settle()
+    agent = Client(ops, bot)
+    check("nothing is served before a person approves", agent.tools() == {}, str(list(agent.tools())))
+
+    declared = {n: (t["risk"], (t.get("declared") or {}).get("class"), (t.get("declared") or {}).get("in_force")) for n, t in tools.items()}
+    check("a POST that only reads is declared as a read, and that claim waits for the reviewer",
+          declared["searchOrders"] == ("write", "read", False), str(declared["searchOrders"]))
+    check("\"cancel\" sounds destructive and is declared reversible: also a claim that waits",
+          declared["cancelOrder"] == ("destructive", "reversible", False), str(declared["cancelOrder"]))
+    check("sending a message is declared irreversible, and that raises the risk at once",
+          declared["notifyCustomer"] == ("destructive", "irreversible", True), str(declared["notifyCustomer"]))
+
+    seen = rev["content_hash"]
+    edited = api("PATCH", f"/revisions/{rev['id']}", {"overrides": {"searchOrders": {"accept_effect": True}, "cancelOrder": {"accept_effect": True}}})
+    after = {t["name"]: t for t in edited["effective"]}
+    check("the reviewer accepts both claims, and the risks follow the declarations",
+          (after["searchOrders"]["risk"], after["cancelOrder"]["risk"]) == ("read", "write"), f"{after['searchOrders']['risk']} {after['cancelOrder']['risk']}")
+    status, _ = api("POST", f"/revisions/{rev['id']}/approve", {"content_hash": seen}, expect=None)
+    check("an approval of what the reviewer saw before the edit is refused", status == 409, str(status))
+    api("POST", f"/revisions/{rev['id']}/approve", {"content_hash": edited["content_hash"], "note": "e2e"})
+    settle()
+
+    section("Connect")
+    listed = agent.tools()
+    check("a client on the 2026-07-28 protocol lists ten tools", len(listed) == 10, str(sorted(listed)))
+    _, _, init = agent.legacy("initialize", {"protocolVersion": LEGACY, "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
+    _, _, old = agent.legacy("tools/list")
+    check("a client on the 2025-11-25 protocol gets the same ten at the same address",
+          init["result"]["protocolVersion"] == LEGACY and {t["name"] for t in old["result"]["tools"]} == set(listed), str(init)[:200])
+    status, headers, _ = http("POST", agent.url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    check("a request without a key gets 401 and is told where to authenticate", status == 401 and "WWW-Authenticate" in headers, f"{status} {dict(headers)}")
+    status, _, _ = Client(ops, "tgk_not-a-real-key-0000000000000000000000000000").modern("tools/list")
+    check("a wrong key gets 401", status == 401, str(status))
+
+    section("What the tools say about themselves")
+    wrong = [n for n, t in listed.items() if t.get("_meta", {}).get(DIGEST) != reference.digest(t)]
+    check("every tool publishes a digest, and an independent implementation computes the same value", not wrong, str(wrong))
+    e = lambda n: listed[T(n)].get("_meta", {}).get(EFFECT)  # noqa: E731
+    a = lambda n: listed[T(n)]["annotations"]  # noqa: E731
+    check("the accepted read is marked read-only", a("searchOrders")["readOnlyHint"] is True and e("searchOrders")["class"] == "read", str(a("searchOrders")))
+    check("cancelling names the tool that undoes it and for how long",
+          e("cancelOrder") and e("cancelOrder")["class"] == "reversible" and e("cancelOrder")["undo"] == {"by": "restore", "tool": T("reopenOrder"), "within": "P7D"}, str(e("cancelOrder")))
+    check("creating can be compensated by cancelling", e("createOrder")["class"] == "compensable" and e("createOrder")["undo"]["tool"] == T("cancelOrder"), str(e("createOrder")))
+    check("a refund is marked as leaving the API and offers a preview",
+          a("refundOrder")["openWorldHint"] is True and e("refundOrder")["external"] == ["payment"] and e("refundOrder")["preview"] == {"argument": "dry_run", "value": True}, str(e("refundOrder")))
+    check("deleting is destructive and has no undo", a("deleteOrder")["destructiveHint"] is True and "undo" not in e("deleteOrder"), str(e("deleteOrder")))
+
+    section("Calls that should work")
+    before = demo()["requests"]
+    result, error = agent.call(T("getOrder"), {"id": 1001})
+    check("a read returns the order as text and as structured content",
+          not error and result["isError"] is False and result["structuredContent"]["id"] == 1001 and json.loads(text(result)) == result["structuredContent"], str(error or result)[:300])
+    result, error = agent.call(T("searchOrders"), {"body": {"status": "pending"}})
+    check("the search finds the two pending orders", not error and [o["id"] for o in result["structuredContent"]["orders"]] == [1002, 1003], str(error or result)[:300])
+    result, error = agent.call(T("createOrder"), {"body": {"customer_id": 2, "items": [{"sku": "MUG-11", "quantity": 2}]}})
+    new = (result or {}).get("structuredContent", {}).get("id")
+    check("a write creates an order in the sample API", not error and new == 1005 and order(1005) is not None, str(error or result)[:300])
+    check("exactly three requests reached the sample API", demo()["requests"] == before + 3, f"{demo()['requests'] - before}")
+    result, error = agent.call(T("cancelOrder"), {"id": 1005})
+    cancelled = order(1005)["status"]
+    result2, _ = agent.call(T("reopenOrder"), {"id": 1005})
+    check("cancelling needs no person once accepted, and the declared undo restores the order",
+          not error and cancelled == "cancelled" and order(1005)["status"] == "pending", f"{error} {cancelled} {order(1005)}")
+
+    section("Calls that should be stopped")
+    before = demo()["requests"]
+    result, error = agent.call(T("getOrder"), {"id": "1001; DROP TABLE orders"})
+    check("arguments that do not fit the schema are refused before the API is called",
+          (error or result["isError"]) and demo()["requests"] == before, str(error or result)[:300])
+    result, error = agent.call(T("getCustomer"), {"id": 1})
+    c = (result or {}).get("structuredContent", {})
+    check("card number, API key and email are masked in the answer",
+          (c.get("card_number"), c.get("api_key"), c.get("email")) == ("[redacted:financial]", "[redacted:credential]", "[redacted:personal]") and "4111" not in json.dumps(result), str(c))
+
+    before = demo()["requests"]
+    result, error = agent.call(T("deleteOrder"), {"id": 1004})
+    check("a destructive call from a client that cannot ask a person is refused", error and error["code"] == NEEDS_PERSON, str(error or result)[:300])
+    _, _, v = agent.legacy("tools/call", {"name": T("deleteOrder"), "arguments": {"id": 1004}})
+    check("an older client is refused as well, with an explanation", "needs a person" in text(v.get("result")), str(v)[:300])
+    result, error, state = agent.confirmed(T("deleteOrder"), {"id": 1004}, answer=False)
+    check("when the person says no, nothing happens", "declined" in text(result) and order(1004) is not None and demo()["requests"] == before, str(error or result)[:300])
+    result, error, _ = agent.confirmed(T("deleteOrder"), {"id": 1003}, state=state)
+    check("an approval for one order cannot be used for another", "different call" in text(result) and order(1003) is not None, str(error or result)[:300])
+    result, error, state = agent.confirmed(T("deleteOrder"), {"id": 1004})
+    check("when the person says yes, the order is deleted", not error and result["isError"] is False and order(1004) is None, str(error or result)[:300])
+    result, error, _ = agent.confirmed(T("deleteOrder"), {"id": 1004}, state=state)
+    check("the same approval cannot be used twice", "already used" in text(result), str(error or result)[:300])
+
+    before, status_before = demo()["requests"], order(1001)["status"]
+    result, error = agent.call(T("refundOrder"), {"id": 1001, "dry_run": True, "body": {"reason": "Damaged"}})
+    check("the declared preview of a refund runs without a person and changes nothing",
+          not error and result["structuredContent"].get("dry_run") is True and order(1001)["status"] == status_before, str(error or result)[:300])
+    result, error = agent.call(T("refundOrder"), {"id": 1001, "body": {"reason": "Damaged"}})
+    check("the refund itself still needs a person", error and error["code"] == NEEDS_PERSON and order(1001)["status"] == status_before, str(error or result)[:300])
+    result, error, _ = agent.confirmed(T("notifyCustomer"), {"id": 2, "body": {"subject": "Your order", "body": "It ships today."}})
+    check("a message goes out only after a person confirms", not error and result["isError"] is False and len(demo()["outbox"]) == 1, f"{error or result} {demo()['outbox']}"[:300])
+
+    section("Who may do what")
+    reader_id, reader = consumer("reader")
+    narrow = server("narrow", members=[{"service_id": svc["id"], "exclude": ["reopenOrder"]}],
+                    access=[{"subject": f"consumer:{reader_id}", "max_risk": "read"}, {"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
+    limited = server("limited", members=[{"service_id": svc["id"]}], rate_per_minute=3, access=[{"subject": f"consumer:{reader_id}", "max_risk": "read"}])
+    search = server("search", mode="search", members=[{"service_id": svc["id"]}], access=[{"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
+    settle()
+    read_only = Client(narrow, reader).tools()
+    check("a consumer limited to reads sees the four read tools and nothing else",
+          set(read_only) == {T(n) for n in ("getCustomer", "getOrder", "listOrders", "searchOrders")}, str(sorted(read_only)))
+    before = demo()["requests"]
+    result, error = Client(narrow, reader).call(T("createOrder"), {"body": {"customer_id": 1, "items": [{"sku": "PEN-01", "quantity": 1}]}})
+    check("a tool the consumer may not use cannot be called by guessing its name", (error or result["isError"]) and demo()["requests"] == before, str(error or result)[:300])
+    result, error = Client(ops, reader).call(T("getOrder"), {"id": 1001})
+    check("a key is worth nothing on a server that does not list its consumer", bool(error) or result["isError"], str(error or result)[:300])
+    there = Client(narrow, bot).tools()[T("cancelOrder")]
+    check("on a server without the undo tool, cancelling counts as irreversible and destructive",
+          there["_meta"][EFFECT]["class"] == "irreversible" and "undo" not in there["_meta"][EFFECT] and there["annotations"]["destructiveHint"] is True
+          and there["_meta"][DIGEST] != listed[T("cancelOrder")]["_meta"][DIGEST], str(there.get("_meta")))
+    answers = [Client(limited, reader).call(T("getOrder"), {"id": 1001})[0] for _ in range(8)]
+    refused = sum("Rate limit" in text(r) for r in answers if r)
+    # Five of eight, or two if a minute boundary passes during the loop and three more are allowed.
+    check("a server limited to three calls a minute refuses the rest", refused in (5, 2), f"{refused} of 8 refused")
+    finder = Client(search, bot)
+    two = finder.tools()
+    result, error = finder.call("search_tools", {"query": "refund a customer's card"})
+    found = [t["name"] for t in (result or {}).get("structuredContent", {}).get("tools", [])]
+    check("in search mode the client sees two tools and finds the refund tool with a query", set(two) == {"search_tools", "call_tool"} and found[:1] == [T("refundOrder")], f"{sorted(two)} {found}")
+    result, error = finder.call("call_tool", {"name": T("getOrder"), "arguments": {"id": 1002}})
+    check("a tool found by search can be called", not error and result["structuredContent"]["id"] == 1002, str(error or result)[:300])
+    _, _, v = finder.modern("tools/call", {"name": "call_tool", "arguments": {"name": T("deleteOrder"), "arguments": {"id": 1002}}})
+    check("the same rules apply through search: deleting still needs a person", v.get("error", {}).get("code") == NEEDS_PERSON and order(1002) is not None, str(v)[:300])
+
+    section("The API changes behind the gateway's back")
+    approved_text = listed[T("getOrder")]["description"]
+    demo("POST", "/demo/spec-version/2")
+    outcome = api("POST", f"/services/{svc['id']}/check", {})["result"]
+    settle()
+    pending = [r for r in api("GET", "/revisions") if r["service_id"] == svc["id"]]
+    drift = api("GET", f"/revisions/{pending[0]['id']}") if pending else {}
+    check("the gateway notices the change and opens a revision for review", outcome == "changed" and drift.get("origin") == "drift", f"{outcome} {drift.get('origin')}")
+    check("agents keep seeing the approved text", agent.tools()[T("getOrder")]["description"] == approved_text)
+    diff = drift.get("diff") or {}
+    changed = {c["name"]: c for c in diff.get("changed", [])}
+    check("the review shows one added tool and three changed ones", diff.get("added") == ["shipOrder"] and set(changed) == {"deleteOrder", "getOrder", "listOrders"}, f"{diff.get('added')} {sorted(changed)}")
+    poisoned = next(t for t in drift["effective"] if t["name"] == "getOrder")
+    check("the tool whose new description hides instructions for the model starts switched off", poisoned["enabled"] is False, str(poisoned)[:200])
+    check("the new claim that deleting can be undone is called out as asking for less caution",
+          any("less caution" in s for s in changed["deleteOrder"].get("security", [])), str(changed["deleteOrder"]))
+    kept = drift.get("overrides", {})
+    check("the reviewer's earlier acceptance carries over to the tools that did not change",
+          kept.get("searchOrders", {}).get("accept_effect") is True and kept.get("cancelOrder", {}).get("accept_effect") is True, str(kept))
+    api("PATCH", f"/services/{svc['id']}", {"settings": {"quarantine_on_drift": True}})
+    settle()
+    held = set(agent.tools())
+    check("with quarantine on, the three changed tools are withheld until the review is done",
+          held == {T(n) for n in ("cancelOrder", "createOrder", "getCustomer", "notifyCustomer", "refundOrder", "reopenOrder", "searchOrders")}, str(sorted(held)))
+    api("POST", f"/revisions/{drift['id']}/reject", {"note": "e2e: poisoned description"})
+    demo("POST", "/demo/spec-version/1")
+    back = api("POST", f"/services/{svc['id']}/check", {})["result"]
+    settle()
+    check("after the change is rejected and the API is restored, all ten tools are back", back == "unchanged" and len(agent.tools()) == 10, f"{back} {len(agent.tools())}")
+
+    section("The record")
+    time.sleep(0.5)
+    calls = [r for r in api("GET", "/audit?kind=call&limit=200") if r["target"].endswith(f"/{slug}")]
+    read = next((r for r in calls if r["action"] == T("getOrder") and r["target"].startswith(ops) and r["outcome"] == "ok"), {"detail": {}})
+    check("a call is recorded with the digest and effect class of the definition that was in force",
+          read["detail"].get("digest") == listed[T("getOrder")]["_meta"][DIGEST] and read["detail"].get("effect") == "read"
+          and all(r["detail"].get("digest", "").startswith("sha256:") for r in calls if r["outcome"] != "denied"), str(read)[:400])
+    outcomes = {r["outcome"] for r in calls}
+    check("the log tells allowed, declined, denied, unconfirmed and rate-limited calls apart",
+          {"ok", "declined", "denied", "confirmation_unavailable", "rate_limited"} <= outcomes, str(sorted(outcomes)))
+    check("the log keeps argument names and not their values", "DROP TABLE" not in json.dumps(calls) and "Damaged" not in json.dumps(calls))
+    previews = [r for r in calls if r["detail"].get("preview")]
+    check("the preview call is recorded as a preview", len(previews) == 1, str(len(previews)))
+    verify = api("GET", "/audit/verify")
+    check("the audit chain verifies", verify["ok"] is True, str(verify)[:300])
+    status, _, metrics = http("GET", f"{URL}/metrics", token=args.token)
+    check("metrics count the calls", status == 200 and "toolgantry_tool_calls_total" in metrics, f"{status}")
+
+
+try:
+    main()
+finally:
+    if not args.keep:
+        for s in made["servers"]:
+            api("DELETE", f"/servers/{s}", expect=None)
+        for c in made["consumers"]:
+            api("DELETE", f"/consumers/{c}", expect=None)
+        for s in made["services"]:
+            api("DELETE", f"/services/{s}", expect=None)
+        try:
+            demo("POST", "/demo/reset")
+        except OSError:
+            pass
+
+passed = sum(results)
+print(f"\n{passed} of {len(results)} checks passed")
+sys.exit(0 if results and passed == len(results) else 1)

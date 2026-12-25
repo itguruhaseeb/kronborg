@@ -1,5 +1,5 @@
-import { Fragment, useMemo, useState } from "react";
-import { type Me, type Override, type Revision, type Risk, type Tool, api } from "./api";
+import { Fragment, type ReactNode, useMemo, useState } from "react";
+import { type Declared, type Me, type Override, type Revision, type Risk, type Tool, api } from "./api";
 import { Badge, Empty, Page, Panel, Problem, RiskBadge, StatusBadge, go, num, useAction, useApi, when } from "./ui";
 
 interface Row {
@@ -66,6 +66,65 @@ export function Reviews() {
 }
 
 const tone = { info: "plain", warning: "warn", high: "bad" } as const;
+const rank = { read: 0, write: 1, destructive: 2 } as const;
+/** A declaration that asks for less caution than the gateway applies, and that no reviewer has accepted. */
+const claim = (d: Declared | null | undefined, risk: Risk) => !!d && !d.in_force && rank[d.risk] < rank[risk];
+
+function Effect({
+  declared,
+  risk,
+  accepted,
+  editable,
+  onAccept,
+}: {
+  declared?: Declared | null;
+  risk: Risk;
+  accepted: boolean;
+  editable: boolean;
+  onAccept: (yes: boolean) => void;
+}) {
+  if (!declared)
+    return (
+      <div className="effect">
+        <h4>Declared effect</h4>
+        <p className="note">
+          The API definition says nothing about what this operation does (no <span className="mono">x-effect</span>), so the risk comes from the HTTP method
+          and the wording.
+        </p>
+      </div>
+    );
+  return (
+    <div className={`effect ${claim(declared, risk) ? "claim" : ""}`}>
+      <h4>Declared effect</h4>
+      <p>
+        <b>{declared.class}</b>: {declared.summary}.
+      </p>
+      <p className="note">
+        {declared.in_force
+          ? accepted
+            ? "A reviewer accepted this declaration. The risk follows it, and agents are told."
+            : "The risk on this page matches the declaration, so agents are told."
+          : claim(declared, risk)
+            ? `The API's author asks for this to count as ${declared.risk}. It stays ${risk}, and agents are not told, until a reviewer accepts.`
+            : "The risk on this page was set by hand and differs from the declaration, so agents are not told."}
+      </p>
+      {editable && (claim(declared, risk) || accepted) && (
+        <p className="actions">
+          {claim(declared, risk) && (
+            <button type="button" onClick={() => onAccept(true)}>
+              Accept the declaration
+            </button>
+          )}
+          {accepted && (
+            <button type="button" className="quiet" onClick={() => onAccept(false)}>
+              Withdraw the acceptance
+            </button>
+          )}
+        </p>
+      )}
+    </div>
+  );
+}
 
 function Detail({
   tool,
@@ -73,12 +132,14 @@ function Detail({
   description,
   editable,
   onDescription,
+  children,
 }: {
   tool: Tool;
   before?: Tool;
   description: string;
   editable: boolean;
   onDescription: (d: string | undefined) => void;
+  children?: ReactNode;
 }) {
   const [text, setText] = useState(description);
   const b = tool.binding;
@@ -119,6 +180,7 @@ function Detail({
           </button>
         </p>
       )}
+      {children}
       <dl>
         <dt>Calls</dt>
         <dd className="mono">{b.method ? `${b.method} ${b.path}` : `MCP tool ${String(b.tool ?? b.name ?? tool.name)}`}</dd>
@@ -161,7 +223,10 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
   const mine = me.two_person_review && (r.created_by === me.label || r.edited_by.includes(me.label));
   const changes = new Map(r.diff?.changed.map((c) => [c.name, c]));
   const added = new Set(r.diff?.added);
-  const attention = (t: Tool) => t.findings.some((f) => f.severity !== "info") || !!changes.get(t.name)?.security.length;
+  const attention = (t: Tool) => {
+    const e = effective.get(t.name);
+    return t.findings.some((f) => f.severity !== "info") || !!changes.get(t.name)?.security.length || (!!e && claim(e.declared, e.risk));
+  };
   const tools = r.catalog.tools.filter(
     (t) =>
       (filter === "all" || (filter === "attention" ? attention(t) : changes.has(t.name) || added.has(t.name))) &&
@@ -255,6 +320,7 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
                 <th>On</th>
                 <th>Tool</th>
                 <th>Risk</th>
+                <th>Declared effect</th>
                 <th>Findings</th>
                 <th className="n">Quality</th>
               </tr>
@@ -291,7 +357,9 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
                             aria-label={`Risk of ${t.name}`}
                             value={e.risk}
                             disabled={act.busy}
-                            onChange={(x) => patch(t.name, { risk: x.target.value === t.risk ? undefined : (x.target.value as Risk) })}
+                            onChange={(x) =>
+                              patch(t.name, { risk: x.target.value === t.risk ? undefined : (x.target.value as Risk), accept_effect: undefined })
+                            }
                           >
                             <option value="read">read</option>
                             <option value="write">write</option>
@@ -301,12 +369,21 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
                           <RiskBadge risk={e.risk} />
                         )}
                       </td>
+                      <td>
+                        {e.declared ? (
+                          <>
+                            {e.declared.class} {claim(e.declared, e.risk) && <Badge tone="warn">claim</Badge>}
+                          </>
+                        ) : (
+                          "–"
+                        )}
+                      </td>
                       <td>{worst ? <Badge tone={tone[worst]}>{t.findings.filter((f) => f.severity !== "info").length} to check</Badge> : "–"}</td>
                       <td className="n">{t.quality}</td>
                     </tr>
                     {open === t.name && (
                       <tr className="open">
-                        <td colSpan={5}>
+                        <td colSpan={6}>
                           <Detail
                             key={r.content_hash}
                             tool={t}
@@ -314,7 +391,15 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
                             description={e.description}
                             editable={editable}
                             onDescription={(d) => patch(t.name, { description: d })}
-                          />
+                          >
+                            <Effect
+                              declared={e.declared}
+                              risk={e.risk}
+                              accepted={!!r.overrides[t.name]?.accept_effect}
+                              editable={editable && !act.busy}
+                              onAccept={(yes) => patch(t.name, yes ? { accept_effect: true, risk: undefined } : { accept_effect: undefined })}
+                            />
+                          </Detail>
                         </td>
                       </tr>
                     )}

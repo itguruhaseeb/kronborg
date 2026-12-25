@@ -44,6 +44,11 @@ for (const scheme of ["light", "dark"]) {
   await page.click("table.tools button:has-text('getOrder')");
   await shot("review", true);
   if (scheme === "dark") continue;
+  // A declaration that asks for less caution than the gateway applies, waiting for the reviewer.
+  await page.click("table.tools button:has-text('cancelOrder')");
+  await page.waitForSelector(".effect.claim");
+  await page.locator(".effect.claim").evaluate((e) => e.scrollIntoView({ block: "center" }));
+  await shot("effect");
   await open("services");
   await shot("services");
   await page.click("main td a");

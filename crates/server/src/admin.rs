@@ -605,8 +605,11 @@ fn revision_view(r: &Revision, slug: &str) -> Value {
         .iter()
         .map(|t| {
             let e = r.effective(t);
+            let declared = e.effect.as_ref().map(
+                |x| json!({ "class": x.class(), "risk": x.risk(), "summary": x.summary(), "in_force": e.effect_in_force().is_some() }),
+            );
             json!({ "name": t.name, "exposed_name": exposed_name(slug, &t.name), "enabled": r.enabled(t), "risk": e.risk,
-                    "description": e.description, "est_tokens": e.est_tokens })
+                    "description": e.description, "est_tokens": e.est_tokens, "declared": declared })
         })
         .collect();
     v
@@ -650,8 +653,11 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
         return Err(conflict("Only a pending revision can be changed."));
     }
     for (name, o) in b.overrides {
-        if !r.catalog.tools.iter().any(|t| t.name == name) {
+        let Some(tool) = r.catalog.tools.iter().find(|t| t.name == name) else {
             return Err(bad(format!("There is no tool named {name}.")));
+        };
+        if o.accept_effect && tool.effect.is_none() {
+            return Err(bad(format!("The API definition declares no effect for {name}, so there is nothing to accept.")));
         }
         if let Some(d) = &o.description
             && (d.chars().count() > 4_000 || d.chars().any(toolgantry_compiler::analyze::is_invisible))
@@ -818,7 +824,8 @@ async fn get_server(State(app): State<App>, _op: Operator, Path(id): Path<String
                 .values()
                 .map(|t| {
                     json!({ "name": t.name, "title": t.tool.title, "risk": t.tool.risk, "service": t.service.service.name,
-                            "est_tokens": t.tool.est_tokens, "description": t.tool.description,
+                            "est_tokens": t.tool.est_tokens, "description": t.tool.description, "digest": t.digest,
+                            "effect": t.tool.effect_in_force().map(|e| json!({ "class": e.class(), "summary": e.summary() })),
                             "allowed": l.grant(&caller, &t.name, t.tool.risk).is_some() })
                 })
                 .collect::<Vec<_>>()

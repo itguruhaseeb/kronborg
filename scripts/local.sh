@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Runs the sample order API and a gateway on this machine, on free ports, with a throwaway database.
+#
+#   scripts/local.sh e2e      # run the end-to-end test against them, then stop both
+#   scripts/local.sh demo     # fill the gateway with sample data and keep it running for you
+#
+# Needs Rust and Python 3. Set BIN=/path/to/toolgantry to use a binary you already have.
+# The web console is part of the binary only if it was built first: (cd console && npm ci && npm run build)
+set -euo pipefail
+mode="${1:-}"
+case "$mode" in e2e | demo) ;; *)
+  sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+  ;;
+esac
+cd "$(dirname "$0")/.."
+
+bin="${BIN:-}"
+if [ -z "$bin" ]; then
+  cargo build --locked
+  bin=target/debug/toolgantry
+fi
+
+work=$(mktemp -d)
+pids=()
+stop() {
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  rm -rf "$work"
+}
+trap stop EXIT
+trap 'exit 130' INT TERM
+
+free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+api="127.0.0.1:$(free_port)"
+gateway="127.0.0.1:${PORT:-$(free_port)}"
+token="tgo_$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+
+"$bin" demo-api --listen "$api" >"$work/api.log" 2>&1 &
+pids+=($!)
+TOOLGANTRY_LISTEN="$gateway" TOOLGANTRY_PUBLIC_URL="http://$gateway" TOOLGANTRY_DATA_DIR="$work/data" \
+  TOOLGANTRY_MASTER_KEY="$(python3 -c 'import base64, secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')" \
+  TOOLGANTRY_BOOTSTRAP_TOKEN="$token" TOOLGANTRY_EGRESS_ALLOW=127.0.0.0/8 TOOLGANTRY_DRIFT_INTERVAL=0 \
+  "$bin" serve >"$work/gateway.log" 2>&1 &
+pids+=($!)
+
+ready=
+for _ in $(seq 60); do
+  if curl -fsS --noproxy '*' "http://$gateway/readyz" >/dev/null 2>&1 && curl -fsS --noproxy '*' "http://$api/demo/state" >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 0.5
+done
+if [ -z "$ready" ]; then
+  echo "The gateway or the sample API did not start:" >&2
+  tail -n 20 "$work/gateway.log" "$work/api.log" >&2
+  exit 1
+fi
+
+if [ "$mode" = e2e ]; then
+  status=0
+  python3 examples/orders/e2e.py --url "http://$gateway" --token "$token" --api "http://$api" || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "Last lines of the gateway log:" >&2
+    tail -n 30 "$work/gateway.log" >&2
+  fi
+  exit "$status"
+fi
+
+key=$(python3 scripts/demo.py --url "http://$gateway" --token "$token" --api "http://$api")
+cat <<TEXT
+
+The gateway is running with sample data.
+
+  Console        http://$gateway
+  Sign in with   $token
+  MCP endpoint   http://$gateway/mcp/support
+  Agent key      $key
+  Sample API     http://$api  (definition at /openapi.json)
+
+Press Ctrl-C to stop. Nothing is kept.
+TEXT
+wait

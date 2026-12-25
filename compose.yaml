@@ -52,6 +52,8 @@ services:
     image: ${TOOLGANTRY_IMAGE:-ghcr.io/itguruhaseeb/toolgantry:latest}
     build: .
     command: [demo-api, --listen, "0.0.0.0:9100"]
+    # Reachable from this machine only, so that the end-to-end test can look at what really happened.
+    ports: ["127.0.0.1:${DEMO_API_PORT:-9100}:9100"]
     healthcheck: { disable: true }
     networks:
       upstream: { ipv4_address: 172.31.250.10 }

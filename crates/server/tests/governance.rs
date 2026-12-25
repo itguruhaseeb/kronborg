@@ -88,8 +88,13 @@ async fn a_poisoned_update_waits_for_review() {
     assert_eq!((rev["origin"].as_str(), rev["created_by"].as_str()), (Some("drift"), Some("gateway")));
     assert_eq!(rev["diff"]["added"], json!(["shipOrder"]));
     let changed = rev["diff"]["changed"].as_array().unwrap();
-    assert_eq!(changed.iter().map(|c| c["name"].as_str().unwrap()).collect::<Vec<_>>(), ["getOrder", "listOrders"]);
-    assert_eq!(changed[1]["breaking"], json!(["limit is now required"]));
+    assert_eq!(changed.iter().map(|c| c["name"].as_str().unwrap()).collect::<Vec<_>>(), ["deleteOrder", "getOrder", "listOrders"]);
+    assert_eq!(changed[2]["breaking"], json!(["limit is now required"]));
+    // The new definition also claims that deleting can be undone. That asks for less caution, so it is called out.
+    assert_eq!(changed[0]["fields"], json!(["effect"]));
+    assert!(changed[0]["security"][0].as_str().unwrap().contains("less caution"), "{}", changed[0]);
+    let delete = rev["effective"].as_array().unwrap().iter().find(|t| t["name"] == "deleteOrder").unwrap();
+    assert_eq!((delete["risk"].as_str(), delete["declared"]["in_force"].as_bool()), (Some("destructive"), Some(false)));
     let tool = rev["effective"].as_array().unwrap().iter().find(|t| t["name"] == "getOrder").unwrap();
     assert_eq!(tool["enabled"], false, "a tool with a high-severity finding starts switched off");
     assert!(rev["previous"]["getOrder"]["description"].as_str().unwrap().starts_with("Get one order"));
@@ -109,7 +114,18 @@ async fn quarantine_withholds_changed_tools() {
     g.api("PATCH", &format!("/services/{svc}"), json!({ "settings": { "quarantine_on_drift": true } })).await.ok();
     g.demo.with(|d| d.spec_version = 2);
     g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
-    assert_eq!(g.tools(&key).await, ["shop_createOrder", "shop_deleteOrder", "shop_getCustomer", "shop_refundOrder"]);
+    assert_eq!(
+        g.tools(&key).await,
+        [
+            "shop_cancelOrder",
+            "shop_createOrder",
+            "shop_getCustomer",
+            "shop_notifyCustomer",
+            "shop_refundOrder",
+            "shop_reopenOrder",
+            "shop_searchOrders"
+        ]
+    );
 }
 
 #[tokio::test]

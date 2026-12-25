@@ -69,7 +69,7 @@ async fn discover_and_legacy_handshake() {
         assert_eq!(r.ok()["result"]["protocolVersion"], got);
     }
     let r = g.send("ops", &key, &[("mcp-protocol-version", "2025-06-18")], body("tools/list", json!({}))).await.ok();
-    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 10);
     assert!(r["result"].get("resultType").is_none(), "legacy results keep the legacy shape");
 }
 

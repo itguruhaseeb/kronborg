@@ -15,7 +15,10 @@
 
 pub mod analyze;
 pub mod diff;
+pub mod digest;
+pub mod effect;
 pub mod har;
+pub mod jcs;
 pub mod mcp;
 pub mod model;
 pub mod openapi;
@@ -24,6 +27,7 @@ mod swagger2;
 mod yaml;
 
 pub use diff::{CatalogDiff, ToolChange, diff};
+pub use effect::Effect;
 pub use model::*;
 
 use serde_json::Value;
