@@ -1,0 +1,455 @@
+import { useState } from "react";
+import { type Auth, type Service, type Settings, api } from "./api";
+import { Badge, Confirm, Empty, Field, Modal, Page, Panel, Problem, StatusBadge, go, num, slugify, useAction, useApi, when } from "./ui";
+
+export function AuthFields({ auth, secret, onAuth, onSecret }: { auth: Auth; secret: string; onAuth: (a: Auth) => void; onSecret: (s: string) => void }) {
+  const pick = (type: string) => {
+    if (type === "header") onAuth({ type, name: "X-Api-Key" });
+    else if (type === "query") onAuth({ type, name: "api_key" });
+    else if (type === "client_credentials") onAuth({ type, token_url: "", client_id: "", scope: "" });
+    else onAuth({ type: type as "none" | "bearer" | "basic" });
+  };
+  const label = auth.type === "client_credentials" ? "Client secret" : auth.type === "basic" ? "User and password" : "Secret";
+  return (
+    <>
+      <Field label="Credential the gateway sends">
+        <select value={auth.type} onChange={(e) => pick(e.target.value)}>
+          <option value="none">None</option>
+          <option value="bearer">Bearer token</option>
+          <option value="header">API key in a header</option>
+          <option value="query">API key in the query string</option>
+          <option value="basic">Basic authentication</option>
+          <option value="client_credentials">OAuth client credentials</option>
+        </select>
+      </Field>
+      {(auth.type === "header" || auth.type === "query") && (
+        <Field label={auth.type === "header" ? "Header name" : "Parameter name"}>
+          <input value={auth.name} onChange={(e) => onAuth({ ...auth, name: e.target.value })} required />
+        </Field>
+      )}
+      {auth.type === "client_credentials" && (
+        <>
+          <Field label="Token URL">
+            <input type="url" value={auth.token_url} onChange={(e) => onAuth({ ...auth, token_url: e.target.value })} required />
+          </Field>
+          <div className="row">
+            <Field label="Client ID">
+              <input value={auth.client_id} onChange={(e) => onAuth({ ...auth, client_id: e.target.value })} required />
+            </Field>
+            <Field label="Scope">
+              <input value={auth.scope} onChange={(e) => onAuth({ ...auth, scope: e.target.value })} />
+            </Field>
+          </div>
+        </>
+      )}
+      {auth.type !== "none" && (
+        <Field label={label} hint="Encrypted at rest and sent only to this service's host. Agents never see it.">
+          <input
+            type="password"
+            autoComplete="off"
+            value={secret}
+            onChange={(e) => onSecret(e.target.value)}
+            placeholder={auth.type === "basic" ? "user:password" : ""}
+            required
+          />
+        </Field>
+      )}
+    </>
+  );
+}
+
+function Register({ onClose }: { onClose: () => void }) {
+  const [from, setFrom] = useState<"url" | "file" | "mcp">("url");
+  const [name, setName] = useState("");
+  const [slug, setSlug] = useState("");
+  const [owner, setOwner] = useState("");
+  const [url, setUrl] = useState("");
+  const [base, setBase] = useState("");
+  const [spec, setSpec] = useState("");
+  const [auth, setAuth] = useState<Auth>({ type: "none" });
+  const [secret, setSecret] = useState("");
+  const { busy, error, run } = useAction();
+  const submit = () =>
+    run(async () => {
+      const r = await api<{ revision: string }>("POST", "/services", {
+        name,
+        slug: slug || slugify(name),
+        owner,
+        kind: from === "mcp" ? "mcp" : "http",
+        source_url: from === "url" ? url : "",
+        spec: from === "file" ? spec : "",
+        base_url: from === "mcp" ? url : base,
+        auth,
+        secret,
+      });
+      go(`/revisions/${r.revision}`);
+    });
+  return (
+    <Modal title="Register a service" onClose={onClose}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <div className="tabs" role="tablist">
+          {(
+            [
+              ["url", "From a URL"],
+              ["file", "From a file"],
+              ["mcp", "Existing MCP server"],
+            ] as const
+          ).map(([k, l]) => (
+            <button type="button" role="tab" key={k} aria-selected={from === k} onClick={() => setFrom(k)}>
+              {l}
+            </button>
+          ))}
+        </div>
+        <div className="row">
+          <Field label="Name">
+            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Orders" required autoFocus />
+          </Field>
+          <Field label="Identifier" hint="Starts every tool name.">
+            <input value={slug} onChange={(e) => setSlug(e.target.value)} placeholder={slugify(name) || "orders"} pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" />
+          </Field>
+        </div>
+        {from === "url" && (
+          <Field
+            label="API or definition URL"
+            hint="Point at an OpenAPI or Swagger document, or at the API itself and the gateway looks in the usual places."
+          >
+            <input type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://api.example.com" required />
+          </Field>
+        )}
+        {from === "mcp" && (
+          <Field label="MCP endpoint" hint="Streamable HTTP. The gateway reads the tool list and pins it for review.">
+            <input type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://tools.example.com/mcp" required />
+          </Field>
+        )}
+        {from === "file" && (
+          <Field
+            label="Definition"
+            hint="OpenAPI 3.x or Swagger 2.0 in JSON or YAML. No definition? Record the application in your browser's network panel, export a HAR file, and the gateway infers one from the traffic."
+          >
+            <input
+              type="file"
+              accept=".json,.yaml,.yml,.har"
+              required
+              onChange={async (e) => setSpec((await e.target.files?.[0]?.text()) ?? "")}
+            />
+          </Field>
+        )}
+        {from !== "mcp" && (
+          <Field label="Base URL" hint="Leave empty to use the one in the definition.">
+            <input type="url" value={base} onChange={(e) => setBase(e.target.value)} />
+          </Field>
+        )}
+        <Field label="Owner">
+          <input value={owner} onChange={(e) => setOwner(e.target.value)} placeholder="Team or person to ask" />
+        </Field>
+        <AuthFields auth={auth} secret={secret} onAuth={setAuth} onSecret={setSecret} />
+        <Problem text={error} />
+        <footer>
+          <p className="note">Nothing reaches agents until the result is approved.</p>
+          <button type="submit" className="primary" disabled={busy}>
+            {busy ? "Reading…" : "Register"}
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
+
+export function Services() {
+  const { data, error } = useApi<Service[]>("/services");
+  const [adding, setAdding] = useState(false);
+  const add = (
+    <button type="button" className="primary" onClick={() => setAdding(true)}>
+      Register a service
+    </button>
+  );
+  return (
+    <Page title="Services" note="The APIs and MCP servers the gateway can reach." actions={add}>
+      <Problem text={error} />
+      {data?.length === 0 && (
+        <Empty>
+          <p>No services yet. Register an API by its URL and the gateway turns its operations into tools you can review.</p>
+        </Empty>
+      )}
+      {!!data?.length && (
+        <Panel>
+          <div className="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Service</th>
+                  <th>State</th>
+                  <th className="n">Tools on</th>
+                  <th>By risk</th>
+                  <th className="n">Definition quality</th>
+                  <th>Last checked</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.map((s) => (
+                  <tr key={s.id}>
+                    <td>
+                      <a href={`#/services/${s.id}`}>{s.name}</a>
+                      <small className="mono">
+                        {s.slug} · {s.kind === "mcp" ? "MCP server" : "HTTP API"}
+                      </small>
+                    </td>
+                    <td>
+                      {s.live ? <Badge tone="good">live</Badge> : <Badge>not live</Badge>}{" "}
+                      {s.pending && (
+                        <a href={`#/revisions/${s.pending.id}`}>
+                          <Badge tone="warn">{s.pending.origin === "drift" ? "changed upstream" : "review"}</Badge>
+                        </a>
+                      )}{" "}
+                      {s.breaker === "open" && <Badge tone="bad">paused after failures</Badge>}
+                    </td>
+                    <td className="n">{s.live ? `${s.live.tools.enabled} of ${s.live.tools.total}` : "–"}</td>
+                    <td>{s.live ? `${s.live.tools.read} read, ${s.live.tools.write} write, ${s.live.tools.destructive} destructive` : "–"}</td>
+                    <td className="n">{s.live ? `${s.live.tools.quality}/100` : "–"}</td>
+                    <td>{when(s.last_check?.at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Panel>
+      )}
+      {adding && <Register onClose={() => setAdding(false)} />}
+    </Page>
+  );
+}
+
+function CredentialForm({ s, onDone }: { s: Service; onDone: () => void }) {
+  const [auth, setAuth] = useState<Auth>(s.auth);
+  const [secret, setSecret] = useState("");
+  const { busy, error, run } = useAction();
+  return (
+    <Modal title="Replace the credential" onClose={onDone}>
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (await run(() => api("PUT", `/services/${s.id}/credential`, { auth, secret }))) onDone();
+        }}
+      >
+        <AuthFields auth={auth} secret={secret} onAuth={setAuth} onSecret={setSecret} />
+        <Problem text={error} />
+        <footer>
+          <button type="submit" className="primary" disabled={busy}>
+            Save credential
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
+
+function SettingsForm({ s, onDone }: { s: Service; onDone: () => void }) {
+  const [v, setV] = useState<Settings>(s.settings);
+  const [source, setSource] = useState(s.source_url);
+  const [saved, setSaved] = useState(false);
+  const { busy, error, run } = useAction();
+  const n = (k: "timeout_ms" | "max_response_bytes" | "retries") => (e: { target: { value: string } }) => setV({ ...v, [k]: Number(e.target.value) });
+  return (
+    <form
+      className="pad"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (await run(() => api("PATCH", `/services/${s.id}`, { settings: v, source_url: source }))) {
+          setSaved(true);
+          onDone();
+        }
+      }}
+      onChange={() => setSaved(false)}
+    >
+      <div className="row">
+        <Field label="Timeout (ms)">
+          <input type="number" min={100} max={600000} value={v.timeout_ms} onChange={n("timeout_ms")} />
+        </Field>
+        <Field label="Largest response (bytes)">
+          <input type="number" min={1024} max={33554432} value={v.max_response_bytes} onChange={n("max_response_bytes")} />
+        </Field>
+        <Field label="Retries" hint="Only for calls that are safe to repeat.">
+          <input type="number" min={0} max={5} value={v.retries} onChange={n("retries")} />
+        </Field>
+      </div>
+      {s.kind === "http" && (
+        <Field label="Definition URL" hint="Checked for changes on a schedule. Empty turns the check off.">
+          <input type="url" value={source} onChange={(e) => setSource(e.target.value)} />
+        </Field>
+      )}
+      <label className="check">
+        <input type="checkbox" checked={v.quarantine_on_drift} onChange={(e) => setV({ ...v, quarantine_on_drift: e.target.checked })} />
+        <span>
+          Withhold a tool as soon as its definition changes upstream
+          <small>Otherwise agents keep the approved version while the change waits for review.</small>
+        </span>
+      </label>
+      <Problem text={error} />
+      <footer>
+        {saved && <span className="note">Saved.</span>}
+        <button type="submit" disabled={busy}>
+          Save settings
+        </button>
+      </footer>
+    </form>
+  );
+}
+
+export function ServicePage({ id }: { id: string }) {
+  const { data: s, error, reload } = useApi<Service>(`/services/${id}`);
+  const act = useAction();
+  const [cred, setCred] = useState(false);
+  const [note, setNote] = useState("");
+  if (!s) return <Page title="Service"><Problem text={error} /></Page>;
+  const t = s.live?.tools;
+  return (
+    <Page
+      title={s.name}
+      note={
+        <span className="mono">
+          {s.live?.base_url ?? s.slug}
+          {s.owner && ` · ${s.owner}`}
+        </span>
+      }
+      actions={
+        <>
+          <button
+            type="button"
+            disabled={act.busy}
+            onClick={() =>
+              act.run(async () => {
+                const r = await api<{ result: string; message: string } | null>("POST", `/services/${s.id}/check`, {});
+                setNote(
+                  r?.result === "changed"
+                    ? "The definition changed. The new version is waiting for review."
+                    : r?.result === "error"
+                      ? `The check failed. ${r.message}`
+                      : "No changes upstream.",
+                );
+                await reload();
+              })
+            }
+          >
+            Check for changes
+          </button>
+          {s.live && (
+            <button
+              type="button"
+              disabled={act.busy}
+              onClick={() => act.run(async () => go(`/revisions/${(await api<{ revision: string }>("POST", `/services/${s.id}/edit`, {})).revision}`))}
+            >
+              Change tools
+            </button>
+          )}
+          {s.pending && (
+            <a className="button primary" href={`#/revisions/${s.pending.id}`}>
+              Review revision {s.pending.number}
+            </a>
+          )}
+        </>
+      }
+    >
+      <Problem text={act.error} />
+      {note && <p className="notice">{note}</p>}
+      {t && (
+        <div className="tiles">
+          <div>
+            <span>Tools on</span>
+            <b>{num(t.enabled)}</b>
+            <small>of {num(t.total)} in the definition</small>
+          </div>
+          <div>
+            <span>Can change data</span>
+            <b>{num(t.write + t.destructive)}</b>
+            <small>{num(t.destructive)} destructive</small>
+          </div>
+          <div>
+            <span>Definition quality</span>
+            <b>{t.quality}</b>
+            <small>out of 100</small>
+          </div>
+          <div>
+            <span>Context cost</span>
+            <b>{num(t.tokens)}</b>
+            <small>estimated tokens to list every tool</small>
+          </div>
+        </div>
+      )}
+      <Panel title="Revisions" note="Every definition the gateway has seen, and who decided on it.">
+        <div className="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Revision</th>
+                <th>State</th>
+                <th>Submitted</th>
+                <th>Decided</th>
+                <th>Note</th>
+              </tr>
+            </thead>
+            <tbody>
+              {s.revisions?.map((r) => (
+                <tr key={r.id}>
+                  <td>
+                    <a href={`#/revisions/${r.id}`}>
+                      {r.number} ({r.tools} tools)
+                    </a>
+                  </td>
+                  <td>
+                    <StatusBadge status={r.status} />
+                  </td>
+                  <td>
+                    {r.origin === "drift" ? "Found by the gateway" : r.created_by}
+                    <small>{when(r.created_at)}</small>
+                  </td>
+                  <td>{r.decided_by ? <>{r.decided_by}<small>{when(r.decided_at)}</small></> : "–"}</td>
+                  <td>{r.note}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Panel>
+      <Panel
+        title="Credential"
+        note={
+          s.auth.type === "none"
+            ? "Calls go out without a credential."
+            : `Sent as ${s.auth.type.replace("_", " ")}, only to ${s.credential_origin ?? "nowhere yet"}.`
+        }
+        actions={
+          <button type="button" onClick={() => setCred(true)}>
+            Replace
+          </button>
+        }
+      >
+        {null}
+      </Panel>
+      <Panel title="Settings">
+        <SettingsForm key={s.id} s={s} onDone={reload} />
+      </Panel>
+      <Confirm
+        label="Delete service"
+        sure="This removes the service and all its revisions."
+        onYes={async () => {
+          await api("DELETE", `/services/${s.id}`);
+          go("/services");
+        }}
+      />
+      {cred && (
+        <CredentialForm
+          s={s}
+          onDone={() => {
+            setCred(false);
+            void reload();
+          }}
+        />
+      )}
+    </Page>
+  );
+}

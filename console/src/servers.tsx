@@ -1,0 +1,448 @@
+import { useState } from "react";
+import { type Consumer, type DataClass, type Risk, type Server, type ServerRow, type ServerView, type Service, api } from "./api";
+import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, RiskBadge, go, list, num, slugify, useAction, useApi } from "./ui";
+
+const BLANK: Server = {
+  slug: "",
+  name: "",
+  instructions: "",
+  mode: "direct",
+  enabled: true,
+  members: [],
+  access: [],
+  confirm_at: "destructive",
+  redact: ["credential", "financial"],
+  rate_per_minute: 0,
+};
+
+export function Servers() {
+  const { data, error } = useApi<ServerRow[]>("/servers");
+  const [adding, setAdding] = useState(false);
+  const [name, setName] = useState("");
+  const act = useAction();
+  return (
+    <Page
+      title="MCP servers"
+      note="Endpoints that agents connect to. Each one publishes a chosen set of tools to chosen callers."
+      actions={
+        <button type="button" className="primary" onClick={() => setAdding(true)}>
+          New server
+        </button>
+      }
+    >
+      <Problem text={error} />
+      {data?.length === 0 && (
+        <Empty>
+          <p>No servers yet. Create one, add the services it should offer, and say who may use it.</p>
+        </Empty>
+      )}
+      {!!data?.length && (
+        <Panel>
+          <div className="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Server</th>
+                  <th>Endpoint</th>
+                  <th className="n">Tools</th>
+                  <th>Presented as</th>
+                  <th>Access</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.map((s) => (
+                  <tr key={s.id}>
+                    <td>
+                      <a href={`#/servers/${s.slug}`}>{s.name}</a> {!s.enabled && <Badge>off</Badge>}
+                    </td>
+                    <td>
+                      <span className="mono">{s.url}</span> <Copy text={s.url} />
+                    </td>
+                    <td className="n">{num(s.tools)}</td>
+                    <td>{s.mode === "search" ? "Search, 2 tools" : `Full list, about ${num(s.tokens)} tokens`}</td>
+                    <td>
+                      {s.access.length === 0 ? (
+                        <Badge tone="warn">nobody yet</Badge>
+                      ) : s.access.some((a) => a.subject === "public") ? (
+                        <Badge tone="warn">public</Badge>
+                      ) : (
+                        `${s.access.length} ${s.access.length === 1 ? "rule" : "rules"}`
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Panel>
+      )}
+      {adding && (
+        <Modal title="New MCP server" onClose={() => setAdding(false)}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void act.run(async () => {
+                const slug = slugify(name);
+                await api("POST", "/servers", { ...BLANK, name, slug });
+                go(`/servers/${slug}`);
+              });
+            }}
+          >
+            <Field label="Name" hint={`Agents connect to ${location.origin}/mcp/${slugify(name) || "…"}`}>
+              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Support desk" required autoFocus />
+            </Field>
+            <Problem text={act.error} />
+            <footer>
+              <button type="submit" className="primary" disabled={act.busy}>
+                Create server
+              </button>
+            </footer>
+          </form>
+        </Modal>
+      )}
+    </Page>
+  );
+}
+
+const CLASSES: [DataClass, string][] = [
+  ["credential", "Credentials"],
+  ["financial", "Payment and bank details"],
+  ["personal", "Personal details"],
+];
+
+function Editor({ view, services, consumers, onSaved }: { view: ServerView; services: Service[]; consumers: Consumer[]; onSaved: () => void }) {
+  const { url: _u, tools: _t, ...initial } = view;
+  const [s, setS] = useState<Server>(initial);
+  const [dirty, setDirty] = useState(false);
+  const act = useAction();
+  const set = (c: Partial<Server>) => {
+    setS({ ...s, ...c });
+    setDirty(true);
+  };
+  const at = <T,>(xs: T[], i: number, c: Partial<T>) => xs.map((x, j) => (i === j ? { ...x, ...c } : x));
+  const free = services.filter((x) => !s.members.some((m) => m.service_id === x.id));
+  const custom = (x: string) => /^(user|group):/.test(x);
+  return (
+    <form
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (await act.run(() => api("PUT", `/servers/${s.id}`, s))) {
+          setDirty(false);
+          onSaved();
+        }
+      }}
+    >
+      <Panel title="Services offered" note="Tool names can be narrowed with patterns such as get* or *Order.">
+        <div className="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Service</th>
+                <th>Only these tools</th>
+                <th>Never these</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {s.members.map((m, i) => (
+                <tr key={m.service_id}>
+                  <td>{services.find((x) => x.id === m.service_id)?.name ?? "Deleted service"}</td>
+                  <td>
+                    <input
+                      className="mono"
+                      aria-label="Only these tools"
+                      placeholder="all"
+                      defaultValue={m.include.join(" ")}
+                      onChange={(e) => set({ members: at(s.members, i, { include: list(e.target.value) }) })}
+                    />
+                  </td>
+                  <td>
+                    <input
+                      className="mono"
+                      aria-label="Never these tools"
+                      placeholder="none"
+                      defaultValue={m.exclude.join(" ")}
+                      onChange={(e) => set({ members: at(s.members, i, { exclude: list(e.target.value) }) })}
+                    />
+                  </td>
+                  <td className="n">
+                    <button type="button" className="quiet" onClick={() => set({ members: s.members.filter((_, j) => j !== i) })}>
+                      Remove
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {free.length > 0 && (
+          <div className="pad">
+            <select
+              aria-label="Add a service"
+              value=""
+              onChange={(e) => set({ members: [...s.members, { service_id: e.target.value, include: [], exclude: [] }] })}
+            >
+              <option value="">Add a service…</option>
+              {free.map((x) => (
+                <option key={x.id} value={x.id}>
+                  {x.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </Panel>
+
+      <Panel title="Who may use it" note="Without a rule, nobody can. A caller gets a tool when any one rule allows it.">
+        <div className="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Caller</th>
+                <th>Up to</th>
+                <th>Only these tools</th>
+                <th>Unattended</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {s.access.map((a, i) => (
+                <tr key={i}>
+                  <td>
+                    <div className="pair">
+                      <select
+                        aria-label="Caller"
+                        value={custom(a.subject) ? `${a.subject.split(":")[0]}:` : a.subject}
+                        onChange={(e) =>
+                          set({
+                            access: at(
+                              s.access,
+                              i,
+                              e.target.value === "public"
+                                ? { subject: "public", max_risk: "read", skip_confirmation: false }
+                                : { subject: e.target.value },
+                            ),
+                          })
+                        }
+                      >
+                        <optgroup label="Consumers with a key">
+                          {consumers.map((c) => (
+                            <option key={c.id} value={`consumer:${c.id}`}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup label="People and agents that sign in">
+                          <option value="group:">Group…</option>
+                          <option value="user:">User…</option>
+                          <option value="authenticated">Anyone signed in</option>
+                        </optgroup>
+                        <option value="public">Everyone, without sign-in</option>
+                      </select>
+                      {custom(a.subject) && (
+                        <input
+                          aria-label="Group or user"
+                          required
+                          value={a.subject.slice(a.subject.indexOf(":") + 1)}
+                          onChange={(e) => set({ access: at(s.access, i, { subject: `${a.subject.split(":")[0]}:${e.target.value}` }) })}
+                        />
+                      )}
+                    </div>
+                  </td>
+                  <td>
+                    <select
+                      className={`risk ${a.max_risk}`}
+                      aria-label="Highest risk allowed"
+                      value={a.max_risk}
+                      disabled={a.subject === "public"}
+                      onChange={(e) => set({ access: at(s.access, i, { max_risk: e.target.value as Risk }) })}
+                    >
+                      <option value="read">read</option>
+                      <option value="write">write</option>
+                      <option value="destructive">destructive</option>
+                    </select>
+                  </td>
+                  <td>
+                    <input
+                      className="mono"
+                      aria-label="Only these tools"
+                      placeholder="all"
+                      defaultValue={a.tools.join(" ")}
+                      onChange={(e) => set({ access: at(s.access, i, { tools: list(e.target.value) }) })}
+                    />
+                  </td>
+                  <td>
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={a.skip_confirmation}
+                        disabled={a.subject === "public"}
+                        onChange={(e) => set({ access: at(s.access, i, { skip_confirmation: e.target.checked }) })}
+                      />
+                      <span>skip confirmation</span>
+                    </label>
+                  </td>
+                  <td className="n">
+                    <button type="button" className="quiet" onClick={() => set({ access: s.access.filter((_, j) => j !== i) })}>
+                      Remove
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="pad">
+          <button
+            type="button"
+            onClick={() =>
+              set({
+                access: [
+                  ...s.access,
+                  { subject: consumers[0] ? `consumer:${consumers[0].id}` : "authenticated", max_risk: "read", tools: [], skip_confirmation: false },
+                ],
+              })
+            }
+          >
+            Add a rule
+          </button>
+        </div>
+      </Panel>
+
+      <Panel title="Policy">
+        <div className="pad">
+          <div className="row">
+            <Field label="Ask a person before" hint="The agent's client shows the request. Each approval covers one call.">
+              <select value={s.confirm_at ?? ""} onChange={(e) => set({ confirm_at: (e.target.value || null) as Risk | null })}>
+                <option value="destructive">Destructive calls</option>
+                <option value="write">Any call that changes data</option>
+                <option value="read">Every call</option>
+                <option value="">Never</option>
+              </select>
+            </Field>
+            <Field label="Present tools as" hint="Search keeps large catalogs out of the agent's context.">
+              <select value={s.mode} onChange={(e) => set({ mode: e.target.value as Server["mode"] })}>
+                <option value="direct">A full list</option>
+                <option value="search">Search and call, 2 tools</option>
+              </select>
+            </Field>
+            <Field label="Calls per minute, per caller" hint="0 means no limit.">
+              <input type="number" min={0} value={s.rate_per_minute} onChange={(e) => set({ rate_per_minute: Number(e.target.value) })} />
+            </Field>
+          </div>
+          <fieldset>
+            <legend>Mask in responses</legend>
+            {CLASSES.map(([k, l]) => (
+              <label className="check" key={k}>
+                <input
+                  type="checkbox"
+                  checked={s.redact.includes(k)}
+                  onChange={(e) => set({ redact: e.target.checked ? [...s.redact, k] : s.redact.filter((x) => x !== k) })}
+                />
+                <span>{l}</span>
+              </label>
+            ))}
+          </fieldset>
+          <Field label="Instructions for agents" hint="Sent when a client connects.">
+            <textarea rows={3} value={s.instructions} onChange={(e) => set({ instructions: e.target.value })} />
+          </Field>
+          <label className="check">
+            <input type="checkbox" checked={s.enabled} onChange={(e) => set({ enabled: e.target.checked })} />
+            <span>This server accepts connections</span>
+          </label>
+        </div>
+      </Panel>
+      <Problem text={act.error} />
+      <div className="decide">
+        <div>
+          <b>{dirty ? "Unsaved changes" : "Everything is saved"}</b>
+          <small>Changes reach every replica within about a second.</small>
+        </div>
+        <button type="submit" className="primary" disabled={act.busy || !dirty}>
+          Save changes
+        </button>
+      </div>
+    </form>
+  );
+}
+
+export function ServerPage({ slug }: { slug: string }) {
+  const [as, setAs] = useState("");
+  const { data: s, error, reload } = useApi<ServerView>(`/servers/${slug}?as=${encodeURIComponent(as)}`);
+  const [kept, setKept] = useState<ServerView | null>(null);
+  const { data: services } = useApi<Service[]>("/services");
+  const { data: consumers } = useApi<Consumer[]>("/consumers");
+  // Keep the last view while another caller's view loads.
+  if (s && s !== kept) setKept(s);
+  const v = s ?? kept;
+  if (!v || !services || !consumers) return <Page title="MCP server"><Problem text={error} /></Page>;
+  const config = { mcpServers: { [v.slug]: { type: "http", url: v.url, headers: { Authorization: "Bearer YOUR_KEY" } } } };
+  return (
+    <Page title={v.name} note={<><span className="mono">{v.url}</span> <Copy text={v.url} /></>}>
+      <Editor key={v.id} view={v} services={services} consumers={consumers} onSaved={reload} />
+      <Panel
+        title="What a caller sees"
+        note={as ? `${v.tools.filter((t) => t.allowed).length} of ${v.tools.length} tools` : "Pick a caller to check a policy before anyone relies on it."}
+        actions={
+          <select aria-label="View as" value={as} onChange={(e) => setAs(e.target.value)}>
+            <option value="">View as…</option>
+            {consumers.map((c) => (
+              <option key={c.id} value={`consumer:${c.id},authenticated,public`}>
+                {c.name}
+              </option>
+            ))}
+            {[...new Set(v.access.map((a) => a.subject).filter((x) => /^(user|group):/.test(x)))].map((x) => (
+              <option key={x} value={`${x},authenticated,public`}>
+                {x.replace(":", " ")}
+              </option>
+            ))}
+            <option value="public">Someone without a key</option>
+          </select>
+        }
+      >
+        {v.tools.length === 0 ? (
+          <p className="note pad">No tools yet. Add a service with an approved revision.</p>
+        ) : (
+          <div className="scroll">
+            <table>
+              <thead>
+                <tr>
+                  {as && <th>Access</th>}
+                  <th>Tool</th>
+                  <th>Risk</th>
+                  <th>Service</th>
+                </tr>
+              </thead>
+              <tbody>
+                {v.tools.slice(0, 200).map((t) => (
+                  <tr key={t.name} className={as && !t.allowed ? "off" : ""}>
+                    {as && <td>{t.allowed ? <Badge tone="good">allowed</Badge> : <Badge>hidden</Badge>}</td>}
+                    <td>
+                      <span className="mono">{t.name}</span>
+                      <small className="clip">{t.description}</small>
+                    </td>
+                    <td>
+                      <RiskBadge risk={t.risk} />
+                    </td>
+                    <td>{t.service}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+      <Panel title="Connect a client" note="Works with any client that speaks Streamable HTTP." actions={<Copy text={JSON.stringify(config, null, 2)} />}>
+        <pre className="pad">{JSON.stringify(config, null, 2)}</pre>
+      </Panel>
+      <Confirm
+        label="Delete server"
+        sure="Agents using this endpoint stop working at once."
+        onYes={async () => {
+          await api("DELETE", `/servers/${v.id}`);
+          go("/servers");
+        }}
+      />
+    </Page>
+  );
+}

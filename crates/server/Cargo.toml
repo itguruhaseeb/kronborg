@@ -1,0 +1,54 @@
+[package]
+name = "toolgantry"
+description = "Self-hosted MCP gateway: register an API, review the tools it becomes, publish them to agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "toolgantry"
+path = "src/main.rs"
+
+[dependencies]
+toolgantry-compiler = { path = "../compiler", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+anyhow = "1"
+arc-swap = "1.9"
+aes-gcm = "0.11"
+async-stream = "0.3"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.23"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+dashmap = "6"
+futures-util = "0.3"
+hmac = "0.13"
+ipnet = "2"
+jsonschema = { version = "0.67", default-features = false }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
+mime_guess = "2"
+prometheus = { version = "0.14", default-features = false }
+rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "gzip", "http2", "query", "form"] }
+rust-embed = "8"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "any", "sqlite", "postgres", "macros", "migrate"] }
+subtle = "2.6"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tower-http = { version = "0.7", features = ["trace", "limit", "set-header", "catch-panic"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v7"] }
+
+[dev-dependencies]
+tempfile = "3"
+aws-lc-rs = "1"

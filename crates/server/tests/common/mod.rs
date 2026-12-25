@@ -1,0 +1,199 @@
+//! Starts a real gateway and a real upstream on local ports.
+#![allow(dead_code)]
+
+use clap::Parser;
+use serde_json::{Value, json};
+use toolgantry::demo::{self, Demo};
+use toolgantry::state::App;
+use toolgantry::{app, config::Config};
+
+pub const ADMIN: &str = "tgo_test-administrator-token-0123456789abcdef";
+pub const MODERN: &str = "2026-07-28";
+
+#[derive(Parser)]
+struct Cli {
+    #[command(flatten)]
+    config: Config,
+}
+
+pub struct Gateway {
+    pub url: String,
+    pub api: String,
+    pub demo: Demo,
+    pub demo_url: String,
+    pub app: App,
+    pub http: reqwest::Client,
+    pub db: String,
+    _dir: tempfile::TempDir,
+}
+
+pub async fn serve(router: axum::Router) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// A database of its own for each test: SQLite, or PostgreSQL when TEST_POSTGRES_URL is set.
+pub async fn database(dir: &std::path::Path) -> String {
+    match std::env::var("TEST_POSTGRES_URL") {
+        Ok(base) => {
+            let name = format!("t{}", uuid::Uuid::new_v4().simple());
+            sqlx::any::install_default_drivers();
+            let pool = sqlx::AnyPool::connect(&format!("{base}/postgres")).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&pool).await.unwrap();
+            format!("{base}/{name}")
+        }
+        Err(_) => format!("sqlite://{}?mode=rwc", dir.join("test.db").display()),
+    }
+}
+
+pub async fn start() -> Gateway {
+    start_with(&[]).await
+}
+
+pub async fn start_with(extra: &[&str]) -> Gateway {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path()).await;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let app = replica(&url, &db, extra).await;
+    let router = app::router(app.clone());
+    tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+    let demo = Demo::default();
+    let demo_url = serve(demo::router(demo.clone())).await;
+    let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    Gateway { api: format!("{url}/api"), url, demo, demo_url, app, http, db, _dir: dir }
+}
+
+pub async fn replica(url: &str, db: &str, extra: &[&str]) -> App {
+    let key = "11".repeat(32);
+    let mut args =
+        vec!["test", "--public-url", url, "--database-url", db, "--master-key", &key, "--bootstrap-token", ADMIN, "--drift-interval", "0"];
+    if !extra.contains(&"--egress-allow") {
+        args.extend(["--egress-allow", "127.0.0.0/8"]);
+    }
+    args.extend(extra);
+    app::build(Cli::parse_from(args).config).await.unwrap().0
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub headers: reqwest::header::HeaderMap,
+    pub body: Value,
+}
+
+impl Reply {
+    pub fn ok(self) -> Value {
+        assert!((200..300).contains(&self.status), "HTTP {}: {}", self.status, self.body);
+        self.body
+    }
+}
+
+impl Gateway {
+    pub async fn api_as(&self, token: &str, method: &str, path: &str, body: Value) -> Reply {
+        let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let mut r = self.http.request(m, format!("{}{path}", self.api)).bearer_auth(token);
+        if !body.is_null() {
+            r = r.json(&body);
+        }
+        let r = r.send().await.unwrap();
+        Reply { status: r.status().as_u16(), headers: r.headers().clone(), body: r.json().await.unwrap_or_default() }
+    }
+
+    pub async fn api(&self, method: &str, path: &str, body: Value) -> Reply {
+        self.api_as(ADMIN, method, path, body).await
+    }
+
+    /// Registers the demo API and returns `(service id, revision id)`.
+    pub async fn register(&self) -> (String, String) {
+        let v = self
+            .api(
+                "POST",
+                "/services",
+                json!({ "slug": "shop", "name": "Shop", "source_url": format!("{}/openapi.json", self.demo_url),
+                "auth": { "type": "header", "name": "X-Api-Key" }, "secret": demo::API_KEY }),
+            )
+            .await
+            .ok();
+        (v["id"].as_str().unwrap().into(), v["revision"].as_str().unwrap().into())
+    }
+
+    pub async fn approve(&self, revision: &str) -> Reply {
+        let r = self.api("GET", &format!("/revisions/{revision}"), Value::Null).await.ok();
+        self.api("POST", &format!("/revisions/{revision}/approve"), json!({ "content_hash": r["content_hash"] })).await
+    }
+
+    /// A consumer with a key. Returns `(consumer id, key)`.
+    pub async fn consumer(&self, slug: &str) -> (String, String) {
+        let c = self.api("POST", "/consumers", json!({ "slug": slug, "name": slug })).await.ok();
+        let id = c["id"].as_str().unwrap().to_string();
+        let k = self.api("POST", &format!("/consumers/{id}/keys"), json!({ "name": "test" })).await.ok();
+        (id, k["token"].as_str().unwrap().into())
+    }
+
+    /// The whole path: demo API registered, approved, published at `/mcp/ops`. Returns `(service id, key)`.
+    pub async fn ready(&self, server: Value) -> (String, String) {
+        let (svc, rev) = self.register().await;
+        self.approve(&rev).await.ok();
+        let (con, key) = self.consumer("bot").await;
+        let mut s = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }],
+                            "access": [{ "subject": format!("consumer:{con}"), "max_risk": "destructive" }] });
+        for (k, v) in server.as_object().unwrap() {
+            s[k] = v.clone();
+        }
+        self.api("POST", "/servers", s).await.ok();
+        (svc, key)
+    }
+
+    pub async fn send(&self, slug: &str, token: &str, headers: &[(&str, &str)], body: String) -> Reply {
+        let mut r = self
+            .http
+            .post(format!("{}/mcp/{slug}", self.url))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(body);
+        if !token.is_empty() {
+            r = r.bearer_auth(token);
+        }
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        let r = r.send().await.unwrap();
+        Reply { status: r.status().as_u16(), headers: r.headers().clone(), body: r.json().await.unwrap_or_default() }
+    }
+
+    /// A stateless-protocol request with correct headers.
+    pub async fn rpc(&self, token: &str, method: &str, mut params: Value) -> Reply {
+        if params["_meta"]["io.modelcontextprotocol/clientCapabilities"].is_null() {
+            params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({});
+        }
+        params["_meta"]["io.modelcontextprotocol/protocolVersion"] = MODERN.into();
+        params["_meta"]["io.modelcontextprotocol/clientInfo"] = json!({ "name": "test", "version": "1" });
+        let name = params["name"].as_str().map(String::from);
+        let mut h = vec![("mcp-protocol-version", MODERN), ("mcp-method", method)];
+        if let Some(n) = &name {
+            h.push(("mcp-name", n));
+        }
+        self.send("ops", token, &h, json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string()).await
+    }
+
+    pub async fn call(&self, token: &str, tool: &str, args: Value) -> Value {
+        self.rpc(token, "tools/call", json!({ "name": tool, "arguments": args })).await.ok()["result"].clone()
+    }
+
+    pub async fn tools(&self, token: &str) -> Vec<String> {
+        let v = self.rpc(token, "tools/list", json!({})).await.ok();
+        v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().into()).collect()
+    }
+
+    /// Waits for the audit writer, then returns the newest records.
+    pub async fn audit(&self, query: &str) -> Vec<Value> {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        self.api("GET", &format!("/audit?{query}"), Value::Null).await.ok().as_array().unwrap().clone()
+    }
+}
+
+pub fn text(result: &Value) -> &str {
+    result["content"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()
+}

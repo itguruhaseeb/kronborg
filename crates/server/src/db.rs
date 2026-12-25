@@ -1,0 +1,402 @@
+//! Storage. One set of queries serves SQLite and PostgreSQL.
+
+use crate::domain::*;
+use anyhow::Context;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sqlx::any::{AnyPoolOptions, AnyRow};
+use sqlx::{AnyPool, AssertSqlSafe, Row};
+
+#[derive(Clone)]
+pub struct Db {
+    pub pool: AnyPool,
+}
+
+/// Document tables that share one shape.
+#[derive(Clone, Copy)]
+pub enum Table {
+    Services,
+    Servers,
+    Consumers,
+}
+
+impl Table {
+    fn name(self) -> &'static str {
+        match self {
+            Table::Services => "services",
+            Table::Servers => "servers",
+            Table::Consumers => "consumers",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditRow {
+    pub chain: String,
+    pub seq: i64,
+    pub at: String,
+    pub kind: String,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub outcome: String,
+    pub detail: serde_json::Value,
+    pub hash: String,
+}
+
+fn doc<T: DeserializeOwned>(r: &AnyRow) -> anyhow::Result<T> {
+    serde_json::from_str(r.try_get::<&str, _>("doc")?).context("a stored document cannot be read")
+}
+
+fn text(v: &impl Serialize) -> String {
+    serde_json::to_string(v).expect("documents always serialize")
+}
+
+pub fn is_unique_violation(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<sqlx::Error>().and_then(|e| e.as_database_error()).is_some_and(|d| d.is_unique_violation())
+}
+
+impl Db {
+    pub async fn connect(url: &str) -> anyhow::Result<Self> {
+        sqlx::any::install_default_drivers();
+        let sqlite = url.starts_with("sqlite");
+        let pool = AnyPoolOptions::new()
+            // SQLite allows one writer. A single connection queues instead of failing.
+            .max_connections(if sqlite { 1 } else { 20 })
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .after_connect(move |c, _| {
+                Box::pin(async move {
+                    if sqlite {
+                        for p in ["PRAGMA journal_mode = WAL", "PRAGMA synchronous = NORMAL", "PRAGMA foreign_keys = ON"] {
+                            sqlx::query(p).execute(&mut *c).await?;
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .connect(url)
+            .await
+            .context("cannot connect to the database")?;
+        sqlx::migrate!("./migrations").run(&pool).await.context("cannot migrate the database")?;
+        Ok(Self { pool })
+    }
+
+    pub async fn epoch(&self) -> anyhow::Result<i64> {
+        Ok(sqlx::query("SELECT value FROM meta WHERE name = 'epoch'").fetch_one(&self.pool).await?.try_get(0)?)
+    }
+
+    /// Tells every replica to reload.
+    pub async fn bump(&self) -> anyhow::Result<()> {
+        sqlx::query("UPDATE meta SET value = value + 1 WHERE name = 'epoch'").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// True for exactly one replica per interval.
+    pub async fn claim_drift_check(&self, now: i64, interval: i64) -> anyhow::Result<bool> {
+        let r = sqlx::query("UPDATE meta SET value = $1 WHERE name = 'drift_checked_at' AND value <= $2")
+            .bind(now)
+            .bind(now - interval)
+            .execute(&self.pool)
+            .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    pub async fn list<T: DeserializeOwned>(&self, t: Table) -> anyhow::Result<Vec<T>> {
+        let q = format!("SELECT doc FROM {} ORDER BY created_at, id", t.name());
+        sqlx::query(AssertSqlSafe(q)).fetch_all(&self.pool).await?.iter().map(doc).collect()
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, t: Table, id: &str) -> anyhow::Result<Option<T>> {
+        let q = format!("SELECT doc FROM {} WHERE id = $1", t.name());
+        sqlx::query(AssertSqlSafe(q)).bind(id).fetch_optional(&self.pool).await?.as_ref().map(doc).transpose()
+    }
+
+    pub async fn put(&self, t: Table, id: &str, slug: &str, v: &impl Serialize) -> anyhow::Result<()> {
+        let q = format!(
+            "INSERT INTO {} (id, slug, doc, created_at) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (id) DO UPDATE SET slug = excluded.slug, doc = excluded.doc",
+            t.name()
+        );
+        sqlx::query(AssertSqlSafe(q)).bind(id).bind(slug).bind(text(v)).bind(now()).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn delete(&self, t: Table, id: &str) -> anyhow::Result<bool> {
+        let q = format!("DELETE FROM {} WHERE id = $1", t.name());
+        Ok(sqlx::query(AssertSqlSafe(q)).bind(id).execute(&self.pool).await?.rows_affected() > 0)
+    }
+
+    pub async fn revisions(&self, service_id: &str) -> anyhow::Result<Vec<Revision>> {
+        sqlx::query("SELECT doc FROM revisions WHERE service_id = $1 ORDER BY number DESC LIMIT 100")
+            .bind(service_id)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(doc)
+            .collect()
+    }
+
+    pub async fn revisions_with(&self, status: Status) -> anyhow::Result<Vec<Revision>> {
+        sqlx::query("SELECT doc FROM revisions WHERE status = $1 ORDER BY created_at")
+            .bind(status.as_str())
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(doc)
+            .collect()
+    }
+
+    pub async fn revision(&self, id: &str) -> anyhow::Result<Option<Revision>> {
+        sqlx::query("SELECT doc FROM revisions WHERE id = $1").bind(id).fetch_optional(&self.pool).await?.as_ref().map(doc).transpose()
+    }
+
+    /// Adds a pending revision and supersedes any earlier one, so a service has at most one to review.
+    pub async fn insert_revision(&self, r: &Revision) -> anyhow::Result<()> {
+        for mut old in self.revisions_with(Status::Pending).await?.into_iter().filter(|o| o.service_id == r.service_id) {
+            old.status = Status::Superseded;
+            old.note = format!("Replaced by revision {} before review.", r.number);
+            self.update_pending(&old).await?;
+        }
+        sqlx::query("INSERT INTO revisions (id, service_id, number, status, doc, created_at) VALUES ($1,$2,$3,$4,$5,$6)")
+            .bind(&r.id)
+            .bind(&r.service_id)
+            .bind(r.number)
+            .bind(r.status.as_str())
+            .bind(text(r))
+            .bind(&r.created_at)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Updates a revision only if it is still pending, so two reviewers cannot both decide.
+    pub async fn update_pending(&self, r: &Revision) -> anyhow::Result<bool> {
+        let res = sqlx::query("UPDATE revisions SET status = $1, doc = $2 WHERE id = $3 AND status = 'pending'")
+            .bind(r.status.as_str())
+            .bind(text(r))
+            .bind(&r.id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Makes `r` live and supersedes the previous live revision, or changes nothing.
+    pub async fn approve(&self, svc: &Service, r: &Revision) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let res = sqlx::query("UPDATE revisions SET status = 'live', doc = $1 WHERE id = $2 AND status = 'pending'")
+            .bind(text(r))
+            .bind(&r.id)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() != 1 {
+            return Ok(false);
+        }
+        let previous = sqlx::query("SELECT doc FROM revisions WHERE service_id = $1 AND status = 'live' AND id <> $2")
+            .bind(&svc.id)
+            .bind(&r.id)
+            .fetch_all(&mut *tx)
+            .await?;
+        for row in &previous {
+            let mut p: Revision = doc(row)?;
+            p.status = Status::Superseded;
+            sqlx::query("UPDATE revisions SET status = 'superseded', doc = $1 WHERE id = $2")
+                .bind(text(&p))
+                .bind(&p.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("UPDATE services SET doc = $1 WHERE id = $2").bind(text(svc)).bind(&svc.id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE meta SET value = value + 1 WHERE name = 'epoch'").execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn credentials(&self) -> anyhow::Result<Vec<(String, Credential)>> {
+        sqlx::query("SELECT hash, doc FROM credentials ORDER BY created_at, id")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|r| Ok((r.try_get::<String, _>("hash")?, doc(r)?)))
+            .collect()
+    }
+
+    pub async fn insert_credential(&self, hash: &str, c: &Credential) -> anyhow::Result<()> {
+        sqlx::query("INSERT INTO credentials (id, hash, doc, created_at) VALUES ($1,$2,$3,$4)")
+            .bind(&c.id)
+            .bind(hash)
+            .bind(text(c))
+            .bind(&c.created_at)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_credential(&self, c: &Credential) -> anyhow::Result<()> {
+        sqlx::query("UPDATE credentials SET doc = $1 WHERE id = $2").bind(text(c)).bind(&c.id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn set_secret(&self, service_id: &str, origin: &str, sealed: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO secrets (service_id, origin, sealed, updated_at) VALUES ($1,$2,$3,$4) \
+             ON CONFLICT (service_id) DO UPDATE SET origin = excluded.origin, sealed = excluded.sealed, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(service_id)
+        .bind(origin)
+        .bind(sealed)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn clear_secret(&self, service_id: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM secrets WHERE service_id = $1").bind(service_id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// `(service_id, origin, sealed)`.
+    pub async fn secrets(&self) -> anyhow::Result<Vec<(String, String, String)>> {
+        let rows = sqlx::query("SELECT service_id, origin, sealed FROM secrets").fetch_all(&self.pool).await?;
+        rows.iter().map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?))).collect()
+    }
+
+    /// Adds one to a counter shared by all replicas and returns the new value.
+    pub async fn count(&self, name: &str, bucket: i64) -> anyhow::Result<i64> {
+        let row = sqlx::query(
+            "INSERT INTO counters (name, bucket, n) VALUES ($1, $2, 1) \
+             ON CONFLICT (name, bucket) DO UPDATE SET n = counters.n + 1 RETURNING n",
+        )
+        .bind(name)
+        .bind(bucket)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get(0)?)
+    }
+
+    /// Records a one-time token. False if it was already used.
+    pub async fn redeem(&self, nonce: &str, expires_at: i64) -> anyhow::Result<bool> {
+        let r = sqlx::query("INSERT INTO redeemed (nonce, expires_at) VALUES ($1, $2) ON CONFLICT (nonce) DO NOTHING")
+            .bind(nonce)
+            .bind(expires_at)
+            .execute(&self.pool)
+            .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    pub async fn sweep(&self, now: i64) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM redeemed WHERE expires_at < $1").bind(now).execute(&self.pool).await?;
+        // Minute buckets are named "m:..." and day buckets "d:...".
+        sqlx::query("DELETE FROM counters WHERE name LIKE 'm:%' AND bucket < $1").bind(now / 60 - 5).execute(&self.pool).await?;
+        sqlx::query("DELETE FROM counters WHERE name LIKE 'd:%' AND bucket < $1").bind(now / 86_400 - 40).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Safe to repeat: a chain has one writer, so a conflict means the record is already there.
+    pub async fn insert_audit(&self, rows: &[AuditRow]) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for r in rows {
+            sqlx::query(
+                "INSERT INTO audit (chain, seq, at, kind, actor, action, target, outcome, detail, hash) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) \
+                 ON CONFLICT (chain, seq) DO NOTHING",
+            )
+            .bind(&r.chain)
+            .bind(r.seq)
+            .bind(&r.at)
+            .bind(&r.kind)
+            .bind(&r.actor)
+            .bind(&r.action)
+            .bind(&r.target)
+            .bind(&r.outcome)
+            .bind(r.detail.to_string())
+            .bind(&r.hash)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Newest first. Empty filters match everything; `before` is exclusive.
+    pub async fn audit(&self, kind: &str, outcome: &str, search: &str, before: &str, limit: i64) -> anyhow::Result<Vec<AuditRow>> {
+        let like = format!("%{}%", search.replace(['%', '_'], ""));
+        let rows = sqlx::query(
+            "SELECT * FROM audit WHERE ($1 = '' OR kind = $1) AND ($2 = '' OR outcome = $2) \
+             AND (actor LIKE $3 OR target LIKE $3 OR action LIKE $3) AND ($4 = '' OR at < $4) \
+             ORDER BY at DESC, seq DESC LIMIT $5",
+        )
+        .bind(kind)
+        .bind(outcome)
+        .bind(like)
+        .bind(before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(audit_row).collect()
+    }
+
+    /// Tool calls since `from`, grouped by hour and outcome.
+    pub async fn calls_by_hour(&self, from: &str) -> anyhow::Result<Vec<(String, String, i64)>> {
+        let rows = sqlx::query(
+            "SELECT SUBSTR(at, 1, 13) AS hour, outcome, COUNT(*) AS n FROM audit WHERE kind = 'call' AND at >= $1 \
+             GROUP BY SUBSTR(at, 1, 13), outcome ORDER BY 1",
+        )
+        .bind(from)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?))).collect()
+    }
+
+    pub async fn busiest_tools(&self, from: &str) -> anyhow::Result<Vec<(String, i64)>> {
+        let rows = sqlx::query(
+            "SELECT action, COUNT(*) AS n FROM audit WHERE kind = 'call' AND at >= $1 AND action <> 'unknown' \
+             GROUP BY action ORDER BY n DESC, action LIMIT 8",
+        )
+        .bind(from)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).collect()
+    }
+
+    pub async fn audit_chains(&self) -> anyhow::Result<Vec<String>> {
+        let rows = sqlx::query("SELECT DISTINCT chain FROM audit ORDER BY chain").fetch_all(&self.pool).await?;
+        rows.iter().map(|r| Ok(r.try_get(0)?)).collect()
+    }
+
+    pub async fn audit_page(&self, chain: &str, after: i64) -> anyhow::Result<Vec<AuditRow>> {
+        let rows = sqlx::query("SELECT * FROM audit WHERE chain = $1 AND seq > $2 ORDER BY seq LIMIT 1000")
+            .bind(chain)
+            .bind(after)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(audit_row).collect()
+    }
+
+    /// The last record of every chain.
+    pub async fn audit_heads(&self) -> anyhow::Result<Vec<(String, i64, String)>> {
+        let rows = sqlx::query(
+            "SELECT a.chain, a.seq, a.hash FROM audit a JOIN (SELECT chain, MAX(seq) AS seq FROM audit GROUP BY chain) m \
+             ON a.chain = m.chain AND a.seq = m.seq ORDER BY a.chain DESC LIMIT 200",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?))).collect()
+    }
+}
+
+fn audit_row(r: &AnyRow) -> anyhow::Result<AuditRow> {
+    Ok(AuditRow {
+        chain: r.try_get("chain")?,
+        seq: r.try_get("seq")?,
+        at: r.try_get("at")?,
+        kind: r.try_get("kind")?,
+        actor: r.try_get("actor")?,
+        action: r.try_get("action")?,
+        target: r.try_get("target")?,
+        outcome: r.try_get("outcome")?,
+        detail: serde_json::from_str(r.try_get::<&str, _>("detail")?)?,
+        hash: r.try_get("hash")?,
+    })
+}

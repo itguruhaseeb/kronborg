@@ -1,0 +1,208 @@
+export type Risk = "read" | "write" | "destructive";
+export type DataClass = "credential" | "financial" | "personal";
+export type Role = "admin" | "publisher" | "reviewer" | "auditor";
+
+export type Auth =
+  | { type: "none" | "bearer" | "basic" }
+  | { type: "header" | "query"; name: string }
+  | { type: "client_credentials"; token_url: string; client_id: string; scope: string };
+
+export interface Me {
+  label: string;
+  roles: Role[];
+  version: string;
+  public_url: string;
+  two_person_review: boolean;
+  issuers: string[];
+}
+export interface Finding {
+  severity: "info" | "warning" | "high";
+  code: string;
+  message: string;
+}
+export interface Tool {
+  name: string;
+  title: string;
+  description: string;
+  input_schema: unknown;
+  output_schema?: unknown;
+  risk: Risk;
+  idempotent: boolean;
+  deprecated: boolean;
+  tags: string[];
+  binding: { type?: string; method?: string; path?: string; [k: string]: unknown };
+  sensitive: { path: string; class: DataClass; direction: string }[];
+  findings: Finding[];
+  quality: number;
+  est_tokens: number;
+  hash: string;
+}
+export interface Catalog {
+  title: string;
+  version: string;
+  tools: Tool[];
+  servers: string[];
+}
+export interface Diff {
+  added: string[];
+  removed: string[];
+  changed: { name: string; fields: string[]; breaking: string[]; security: string[] }[];
+  unchanged: number;
+}
+export interface Settings {
+  timeout_ms: number;
+  max_response_bytes: number;
+  retries: number;
+  quarantine_on_drift: boolean;
+}
+export interface Service {
+  id: string;
+  slug: string;
+  name: string;
+  kind: "http" | "mcp";
+  owner: string;
+  source_url: string;
+  auth: Auth;
+  settings: Settings;
+  last_check: { at: string; result: string; message: string } | null;
+  live: null | {
+    id: string;
+    number: number;
+    base_url: string;
+    tools: { total: number; enabled: number; read: number; write: number; destructive: number; tokens: number; quality: number };
+  };
+  pending: null | { id: string; number: number; origin: string };
+  credential_origin: string | null;
+  breaker: string;
+  revisions?: RevisionRow[];
+}
+export interface RevisionRow {
+  id: string;
+  number: number;
+  status: string;
+  origin: string;
+  created_by: string;
+  created_at: string;
+  decided_by: string | null;
+  decided_at: string | null;
+  note: string;
+  tools: number;
+}
+export interface Override {
+  enabled?: boolean;
+  risk?: Risk;
+  description?: string;
+}
+export interface Revision extends Omit<RevisionRow, "tools"> {
+  base_url: string;
+  catalog: Catalog;
+  overrides: Record<string, Override>;
+  diff: Diff | null;
+  edited_by: string[];
+  content_hash: string;
+  effective: { name: string; exposed_name: string; enabled: boolean; risk: Risk; description: string; est_tokens: number }[];
+  previous?: Record<string, Tool>;
+  previous_base_url?: string;
+  service: { id: string; slug: string; name: string; kind: string };
+}
+export interface Member {
+  service_id: string;
+  include: string[];
+  exclude: string[];
+}
+export interface AccessRule {
+  subject: string;
+  max_risk: Risk;
+  tools: string[];
+  skip_confirmation: boolean;
+}
+export interface Server {
+  id?: string;
+  slug: string;
+  name: string;
+  instructions: string;
+  mode: "direct" | "search";
+  enabled: boolean;
+  members: Member[];
+  access: AccessRule[];
+  confirm_at: Risk | null;
+  redact: DataClass[];
+  rate_per_minute: number;
+  created_at?: string;
+}
+export type ServerRow = Server & { url: string; tools: number; tokens: number };
+export type ServerView = Server & {
+  url: string;
+  tools: { name: string; title: string; risk: Risk; service: string; est_tokens: number; description: string; allowed: boolean }[];
+};
+export interface Key {
+  id: string;
+  name: string;
+  hint: string;
+  created_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  active: boolean;
+}
+export interface Consumer {
+  id: string;
+  slug: string;
+  name: string;
+  owner: string;
+  disabled: boolean;
+  daily_quota: number;
+  created_at: string;
+  keys: Key[];
+}
+export type OperatorRow = Key & { roles: Role[] };
+export interface AuditRow {
+  chain: string;
+  seq: number;
+  at: string;
+  kind: string;
+  actor: string;
+  action: string;
+  target: string;
+  outcome: string;
+  detail: Record<string, unknown>;
+  hash: string;
+}
+export interface Overview {
+  services: number;
+  live_services: number;
+  servers: number;
+  tools: number;
+  consumers: number;
+  pending: { id: string; number: number; origin: string; created_at: string; created_by: string; service: string; tools: number }[];
+  hours: { hour: string; outcome: string; calls: number }[];
+  top_tools: { tool: string; calls: number }[];
+}
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = { "X-Toolgantry-Console": "1" };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let r: Response;
+  try {
+    r = await fetch(`/api${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch {
+    throw new ApiError(0, "The gateway did not answer. Check that it is running.");
+  }
+  const text = await r.text();
+  let v: unknown = null;
+  try {
+    v = text ? JSON.parse(text) : null;
+  } catch {
+    v = { error: text };
+  }
+  if (!r.ok) throw new ApiError(r.status, (v as { error?: string } | null)?.error || `The gateway answered ${r.status}.`);
+  return v as T;
+}

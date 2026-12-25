@@ -1,0 +1,1055 @@
+//! The management API under `/api`. The console uses nothing else.
+
+use crate::audit::{self, Event};
+use crate::auth::{self, Operator};
+use crate::crypto::{new_token, token_hash};
+use crate::db::{Table, is_unique_violation};
+use crate::domain::*;
+use crate::egress::origin;
+use crate::registry;
+use crate::state::{App, Caller, exposed_name, secret_context};
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use toolgantry_compiler::{Catalog, Risk};
+
+pub struct ApiError(StatusCode, String);
+
+type Api<T = Json<Value>> = Result<T, ApiError>;
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        if is_unique_violation(&e) {
+            return Self(StatusCode::CONFLICT, "That identifier is already in use.".into());
+        }
+        tracing::error!(error = %format!("{e:#}"), "management request failed");
+        Self(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong. The gateway log has the details.".into())
+    }
+}
+
+impl From<audit::AuditUnavailable> for ApiError {
+    fn from(e: audit::AuditUnavailable) -> Self {
+        Self(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
+    }
+}
+
+fn bad(m: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, m.into())
+}
+fn missing(what: &str) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, format!("No such {what}."))
+}
+fn conflict(m: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::CONFLICT, m.into())
+}
+
+const COOKIE: &str = "toolgantry_session";
+const SESSION_SECONDS: i64 = 8 * 3600;
+
+fn cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+}
+
+impl FromRequestParts<App> for Operator {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, ApiError> {
+        let deny = |m: &str| ApiError(StatusCode::UNAUTHORIZED, m.into());
+        let snap = app.snap();
+        let token = match auth::bearer(&parts.headers) {
+            Some(t) => t.to_string(),
+            None => {
+                let sealed = cookie(&parts.headers).ok_or_else(|| deny("Sign in first."))?;
+                let raw = app.keys.open("session", sealed).map_err(|_| deny("The session is not valid. Sign in again."))?;
+                let v: Value = serde_json::from_slice(&raw).unwrap_or_default();
+                if v["expires"].as_i64().unwrap_or(0) < chrono::Utc::now().timestamp() {
+                    return Err(deny("The session has expired. Sign in again."));
+                }
+                // A cross-site form can send cookies but cannot set this header.
+                if parts.method != Method::GET && !parts.headers.contains_key("x-toolgantry-console") {
+                    return Err(ApiError(StatusCode::FORBIDDEN, "The X-Toolgantry-Console header is missing.".into()));
+                }
+                v["token"].as_str().unwrap_or_default().to_string()
+            }
+        };
+        auth::operator(&app.config, &app.oidc, &snap, &token).await.map_err(|e| {
+            app.metrics.auth_failures.with_label_values(&["admin"]).inc();
+            deny(&format!("Not signed in: {e}."))
+        })
+    }
+}
+
+fn need(op: &Operator, role: Role) -> Result<(), ApiError> {
+    if op.has(role) {
+        return Ok(());
+    }
+    let name = serde_json::to_value(role).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+    Err(ApiError(StatusCode::FORBIDDEN, format!("This needs the {name} role.")))
+}
+
+async fn log(app: &App, op: &Operator, action: &str, target: &str, detail: Value) -> Result<(), ApiError> {
+    let e = Event { kind: "admin", actor: op.label.clone(), action: action.into(), target: target.into(), outcome: "ok".into(), detail };
+    Ok(app.audit.record(e).await?)
+}
+
+pub fn router() -> Router<App> {
+    Router::new()
+        .route("/session", post(sign_in).delete(sign_out))
+        .route("/me", get(me))
+        .route("/overview", get(overview))
+        .route("/compile", post(preview_compile))
+        .route("/services", get(list_services).post(create_service))
+        .route("/services/{id}", get(get_service).patch(patch_service).delete(delete_service))
+        .route("/services/{id}/credential", put(set_credential))
+        .route("/services/{id}/revisions", post(create_revision))
+        .route("/services/{id}/edit", post(edit_live))
+        .route("/services/{id}/check", post(check_now))
+        .route("/revisions", get(list_revisions))
+        .route("/revisions/{id}", get(get_revision).patch(patch_revision))
+        .route("/revisions/{id}/approve", post(approve))
+        .route("/revisions/{id}/reject", post(reject))
+        .route("/servers", get(list_servers).post(create_server))
+        .route("/servers/{id}", get(get_server).put(put_server).delete(delete_server))
+        .route("/consumers", get(list_consumers).post(create_consumer))
+        .route("/consumers/{id}", put(put_consumer).delete(delete_consumer))
+        .route("/consumers/{id}/keys", post(create_key))
+        .route("/operators", get(list_operators).post(create_operator))
+        .route("/credentials/{id}", delete(revoke))
+        .route("/audit", get(read_audit))
+        .route("/audit/verify", get(verify_audit))
+        .fallback(|| async { missing("endpoint") })
+}
+
+// ---------- Session ----------
+
+#[derive(Deserialize)]
+struct SignIn {
+    token: String,
+}
+
+async fn sign_in(State(app): State<App>, headers: HeaderMap, Json(b): Json<SignIn>) -> Api<Response> {
+    if !crate::mcp::origin_allowed(&app, &headers) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "This origin is not allowed.".into()));
+    }
+    let op = auth::operator(&app.config, &app.oidc, &app.snap(), b.token.trim())
+        .await
+        .map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "That token is not valid.".into()))?;
+    let expires = chrono::Utc::now().timestamp() + SESSION_SECONDS;
+    let sealed = app.keys.seal("session", json!({ "token": b.token.trim(), "expires": expires }).to_string().as_bytes());
+    log(&app, &op, "session.create", &op.label, json!({})).await?;
+    let secure = if app.config.public_url().starts_with("https://") { "; Secure" } else { "" };
+    let c = format!("{COOKIE}={sealed}; Path=/api; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}{secure}");
+    let mut r = Json(json!({ "label": op.label, "roles": op.roles })).into_response();
+    r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&c).map_err(|e| ApiError::from(anyhow::Error::from(e)))?);
+    Ok(r)
+}
+
+async fn sign_out() -> Response {
+    let c = format!("{COOKIE}=; Path=/api; HttpOnly; SameSite=Strict; Max-Age=0");
+    ([(header::SET_COOKIE, c)], StatusCode::NO_CONTENT).into_response()
+}
+
+async fn me(State(app): State<App>, op: Operator) -> Json<Value> {
+    Json(json!({
+        "label": op.label, "roles": op.roles, "version": env!("CARGO_PKG_VERSION"),
+        "public_url": app.config.public_url(), "two_person_review": app.config.two_person_review,
+        "issuers": app.config.issuers().collect::<Vec<_>>(),
+    }))
+}
+
+async fn overview(State(app): State<App>, _op: Operator) -> Api {
+    let snap = app.snap();
+    let from = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let services: Vec<Service> = app.db.list(Table::Services).await?;
+    let pending = app.db.revisions_with(Status::Pending).await?;
+    let hours: Vec<Value> =
+        app.db.calls_by_hour(&from).await?.into_iter().map(|(h, o, n)| json!({ "hour": h, "outcome": o, "calls": n })).collect();
+    let top: Vec<Value> = app.db.busiest_tools(&from).await?.into_iter().map(|(t, n)| json!({ "tool": t, "calls": n })).collect();
+    Ok(Json(json!({
+        "services": services.len(),
+        "live_services": services.iter().filter(|s| s.live_revision.is_some()).count(),
+        "servers": snap.servers.len(),
+        "tools": snap.servers.values().flat_map(|s| s.tools.keys()).collect::<std::collections::HashSet<_>>().len(),
+        "consumers": snap.consumers.len(),
+        "pending": pending.iter().map(|r| json!({
+            "id": r.id, "number": r.number, "origin": r.origin, "created_at": r.created_at, "created_by": r.created_by,
+            "service": services.iter().find(|s| s.id == r.service_id).map(|s| &s.name), "tools": r.catalog.tools.len(),
+        })).collect::<Vec<_>>(),
+        "hours": hours, "top_tools": top,
+    })))
+}
+
+// ---------- Services ----------
+
+#[derive(Deserialize)]
+struct Definition {
+    spec: String,
+}
+
+async fn preview_compile(op: Operator, Json(b): Json<Definition>) -> Api {
+    need(&op, Role::Publisher)?;
+    let c = compile(b.spec).await?;
+    Ok(Json(json!({ "catalog": c, "base_url": c.servers.first() })))
+}
+
+/// Large documents take a moment, so they compile off the async threads.
+async fn compile(spec: String) -> Result<Catalog, ApiError> {
+    tokio::task::spawn_blocking(move || toolgantry_compiler::compile(&spec))
+        .await
+        .map_err(|e| ApiError::from(anyhow::Error::from(e)))?
+        .map_err(|e| bad(format!("The definition cannot be used: {e}.")))
+}
+
+fn summary(app: &App, s: &Service, revisions: &[Revision], bound: Option<&String>) -> Value {
+    let live = revisions.iter().find(|r| r.status == Status::Live);
+    let pending = revisions.iter().find(|r| r.status == Status::Pending);
+    let tools = |r: &Revision| {
+        let on: Vec<_> = r.catalog.tools.iter().filter(|t| r.enabled(t)).map(|t| r.effective(t)).collect();
+        let by = |k: Risk| on.iter().filter(|t| t.risk == k).count();
+        json!({ "total": r.catalog.tools.len(), "enabled": on.len(), "read": by(Risk::Read), "write": by(Risk::Write),
+                "destructive": by(Risk::Destructive), "tokens": on.iter().map(|t| u64::from(t.est_tokens)).sum::<u64>(),
+                "quality": on.iter().map(|t| u64::from(t.quality)).sum::<u64>() / on.len().max(1) as u64 })
+    };
+    let mut v = serde_json::to_value(s).unwrap_or_default();
+    v["live"] = live.map(|r| json!({ "id": r.id, "number": r.number, "base_url": r.base_url, "tools": tools(r) })).unwrap_or_default();
+    v["pending"] = pending.map(|r| json!({ "id": r.id, "number": r.number, "origin": r.origin })).unwrap_or_default();
+    v["credential_origin"] = json!(bound);
+    v["breaker"] = app.runtime(&s.id).breaker().into();
+    v
+}
+
+async fn bindings(app: &App) -> anyhow::Result<HashMap<String, String>> {
+    Ok(app.db.secrets().await?.into_iter().map(|(id, o, _)| (id, o)).collect())
+}
+
+async fn list_services(State(app): State<App>, _op: Operator) -> Api {
+    let services: Vec<Service> = app.db.list(Table::Services).await?;
+    let mut revisions = app.db.revisions_with(Status::Live).await?;
+    revisions.extend(app.db.revisions_with(Status::Pending).await?);
+    let bound = bindings(&app).await?;
+    let out: Vec<Value> = services
+        .iter()
+        .map(|s| {
+            let mine: Vec<Revision> = revisions.iter().filter(|r| r.service_id == s.id).cloned().collect();
+            summary(&app, s, &mine, bound.get(&s.id))
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+async fn find_service(app: &App, id: &str) -> Result<Service, ApiError> {
+    if let Some(s) = app.db.get::<Service>(Table::Services, id).await? {
+        return Ok(s);
+    }
+    // Slugs work too, which keeps scripts readable.
+    let all: Vec<Service> = app.db.list(Table::Services).await?;
+    all.into_iter().find(|s| s.slug == id).ok_or_else(|| missing("service"))
+}
+
+async fn get_service(State(app): State<App>, _op: Operator, Path(id): Path<String>) -> Api {
+    let s = find_service(&app, &id).await?;
+    let revisions = app.db.revisions(&s.id).await?;
+    let mut v = summary(&app, &s, &revisions, bindings(&app).await?.get(&s.id));
+    v["revisions"] = revisions
+        .iter()
+        .map(|r| {
+            json!({ "id": r.id, "number": r.number, "status": r.status, "origin": r.origin, "created_by": r.created_by,
+                    "created_at": r.created_at, "decided_by": r.decided_by, "decided_at": r.decided_at, "note": r.note,
+                    "tools": r.catalog.tools.len() })
+        })
+        .collect();
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewService {
+    slug: String,
+    name: String,
+    #[serde(default = "http")]
+    kind: ServiceKind,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    source_url: String,
+    #[serde(default)]
+    spec: String,
+    #[serde(default)]
+    auth: UpstreamAuth,
+    #[serde(default)]
+    secret: String,
+    #[serde(default)]
+    settings: ServiceSettings,
+}
+
+fn http() -> ServiceKind {
+    ServiceKind::Http
+}
+
+fn check_settings(s: &ServiceSettings) -> Result<(), ApiError> {
+    if !(100..=600_000).contains(&s.timeout_ms) {
+        return Err(bad("The timeout must be between 100 and 600000 ms."));
+    }
+    if !(1_024..=33_554_432).contains(&s.max_response_bytes) {
+        return Err(bad("The response limit must be between 1 KiB and 32 MiB."));
+    }
+    if s.retries > 5 {
+        return Err(bad("At most 5 retries are allowed."));
+    }
+    Ok(())
+}
+
+fn check_auth(app: &App, a: &UpstreamAuth) -> Result<(), ApiError> {
+    match a {
+        UpstreamAuth::Header { name } if axum::http::HeaderName::try_from(name).is_err() => Err(bad("That is not a valid header name.")),
+        UpstreamAuth::Query { name } if name.is_empty() => Err(bad("The query parameter needs a name.")),
+        UpstreamAuth::ClientCredentials { token_url, client_id, .. } => {
+            app.egress.check(token_url).map_err(|e| bad(format!("Token URL: {e}.")))?;
+            if client_id.is_empty() { Err(bad("The client ID is missing.")) } else { Ok(()) }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Checks a base URL and drops the parts that do not belong in one.
+fn check_base(app: &App, u: &str) -> Result<String, ApiError> {
+    let parsed = app.egress.check(u.trim()).map_err(|e| bad(format!("Base URL: {e}.")))?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(bad("The base URL must not contain a query or a fragment."));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+async fn create_service(State(app): State<App>, op: Operator, Json(b): Json<NewService>) -> Api<Response> {
+    need(&op, Role::Publisher)?;
+    if !valid_slug(&b.slug) {
+        return Err(bad("The identifier may use lowercase letters, digits and hyphens, up to 40 characters."));
+    }
+    if b.name.trim().is_empty() {
+        return Err(bad("The service needs a name."));
+    }
+    check_settings(&b.settings)?;
+    check_auth(&app, &b.auth)?;
+    if b.auth != UpstreamAuth::None && b.secret.is_empty() {
+        return Err(bad("The credential is missing."));
+    }
+    let existing: Vec<Service> = app.db.list(Table::Services).await?;
+    if existing.iter().any(|s| s.slug == b.slug) {
+        return Err(conflict("That identifier is already in use."));
+    }
+    let svc = Service {
+        id: new_id("svc"),
+        slug: b.slug,
+        name: b.name.trim().into(),
+        kind: b.kind,
+        owner: b.owner,
+        source_url: b.source_url.trim().into(),
+        auth: b.auth,
+        settings: b.settings,
+        live_revision: None,
+        last_check: None,
+        created_at: now(),
+    };
+    // Compile first, so a bad definition leaves nothing behind.
+    let (catalog, base) = match (svc.kind, b.spec.trim().is_empty()) {
+        (ServiceKind::Mcp, _) => {
+            let base = check_base(&app, &b.base_url)?;
+            let secret = (svc.auth != UpstreamAuth::None).then_some(b.secret.as_str());
+            let (info, tools) = crate::upstream::fetch_tools(&app, &base, &svc.auth, secret).await.map_err(|e| {
+                tracing::warn!(error = ?e, "cannot read an upstream MCP server");
+                bad(format!("The MCP server could not be read. {e}"))
+            })?;
+            let get = |k: &str| info[k].as_str().unwrap_or_default().to_string();
+            let c = toolgantry_compiler::mcp::catalog(&get("name"), &get("version"), &tools);
+            if c.tools.is_empty() {
+                return Err(bad("The MCP server lists no usable tools."));
+            }
+            (c, base)
+        }
+        (ServiceKind::Http, false) => {
+            let c = compile(b.spec).await?;
+            let base = if b.base_url.trim().is_empty() {
+                registry::base_url(&c, &svc.source_url).ok_or_else(|| bad("The definition names no server, so enter a base URL."))?
+            } else {
+                b.base_url
+            };
+            (c, check_base(&app, &base)?)
+        }
+        (ServiceKind::Http, true) => {
+            let from = if svc.source_url.is_empty() { b.base_url.trim() } else { &svc.source_url };
+            if from.is_empty() {
+                return Err(bad("Upload a definition, or enter a URL to read it from."));
+            }
+            let bound = origin(if b.base_url.trim().is_empty() { from } else { b.base_url.trim() }).unwrap_or_default();
+            let creds = (svc.auth != UpstreamAuth::None).then_some((&svc.auth, b.secret.as_str(), bound.as_str()));
+            let (found, text) = crate::upstream::fetch_definition(&app, from, creds)
+                .await
+                .map_err(|e| bad(format!("Could not read a definition: {e}.")))?;
+            let c = compile(text).await?;
+            let base = if b.base_url.trim().is_empty() { registry::base_url(&c, &found).unwrap_or_default() } else { b.base_url.clone() };
+            let base = check_base(&app, &base)?;
+            let mut svc = svc.clone();
+            svc.source_url = found;
+            return finish_create(&app, &op, svc, c, base, b.secret).await;
+        }
+    };
+    finish_create(&app, &op, svc, catalog, base, b.secret).await
+}
+
+async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog, base: String, secret: String) -> Api<Response> {
+    app.db.put(Table::Services, &svc.id, &svc.slug, &svc).await?;
+    if svc.auth != UpstreamAuth::None {
+        store_secret(app, &svc.id, &base, &secret).await?;
+    }
+    let r = registry::submit(app, &svc, catalog, base, "upload", &op.label, "").await?;
+    log(app, op, "service.create", &svc.slug, json!({ "tools": r.catalog.tools.len(), "base_url": r.base_url, "catalog": r.catalog_hash }))
+        .await?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": svc.id, "slug": svc.slug, "revision": r.id }))).into_response())
+}
+
+async fn store_secret(app: &App, service_id: &str, base: &str, secret: &str) -> Result<(), ApiError> {
+    let bound = origin(base).ok_or_else(|| bad("The base URL is not valid."))?;
+    let sealed = app.keys.seal(&secret_context(service_id, &bound), secret.as_bytes());
+    Ok(app.db.set_secret(service_id, &bound, &sealed).await?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchService {
+    name: Option<String>,
+    owner: Option<String>,
+    source_url: Option<String>,
+    settings: Option<ServiceSettings>,
+}
+
+async fn patch_service(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<PatchService>) -> Api {
+    need(&op, Role::Publisher)?;
+    let mut s = find_service(&app, &id).await?;
+    if let Some(n) = b.name.filter(|n| !n.trim().is_empty()) {
+        s.name = n;
+    }
+    if let Some(o) = b.owner {
+        s.owner = o;
+    }
+    if let Some(u) = b.source_url {
+        if !u.is_empty() {
+            app.egress.check(&u).map_err(|e| bad(format!("Source URL: {e}.")))?;
+        }
+        s.source_url = u;
+    }
+    if let Some(x) = b.settings {
+        check_settings(&x)?;
+        s.settings = x;
+    }
+    app.db.put(Table::Services, &s.id, &s.slug, &s).await?;
+    app.commit().await?;
+    log(&app, &op, "service.update", &s.slug, json!({ "source_url": s.source_url, "settings": s.settings })).await?;
+    Ok(Json(json!(s)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetCredential {
+    auth: UpstreamAuth,
+    #[serde(default)]
+    secret: String,
+    /// Bind to this revision's host instead of the live one.
+    revision: Option<String>,
+}
+
+async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<SetCredential>) -> Api {
+    need(&op, Role::Publisher)?;
+    let mut s = find_service(&app, &id).await?;
+    check_auth(&app, &b.auth)?;
+    let revisions = app.db.revisions(&s.id).await?;
+    let target = match &b.revision {
+        Some(r) => revisions.iter().find(|x| x.id == *r).ok_or_else(|| missing("revision"))?,
+        None => revisions.iter().find(|r| r.status == Status::Live).or(revisions.first()).ok_or_else(|| missing("revision"))?,
+    };
+    if b.auth == UpstreamAuth::None {
+        app.db.clear_secret(&s.id).await?;
+    } else if b.secret.is_empty() {
+        return Err(bad("The credential is missing."));
+    } else {
+        store_secret(&app, &s.id, &target.base_url, &b.secret).await?;
+    }
+    s.auth = b.auth;
+    app.db.put(Table::Services, &s.id, &s.slug, &s).await?;
+    app.commit().await?;
+    // The secret itself is never logged.
+    log(&app, &op, "service.credential", &s.slug, json!({ "auth": s.auth, "origin": origin(&target.base_url) })).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_service(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api<StatusCode> {
+    need(&op, Role::Admin)?;
+    let s = find_service(&app, &id).await?;
+    let servers: Vec<Server> = app.db.list(Table::Servers).await?;
+    let users: Vec<&str> = servers.iter().filter(|x| x.members.iter().any(|m| m.service_id == s.id)).map(|x| x.slug.as_str()).collect();
+    if !users.is_empty() {
+        return Err(conflict(format!("Still used by: {}. Remove it from those servers first.", users.join(", "))));
+    }
+    app.db.delete(Table::Services, &s.id).await?;
+    app.commit().await?;
+    log(&app, &op, "service.delete", &s.slug, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewRevision {
+    #[serde(default)]
+    spec: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    note: String,
+}
+
+async fn create_revision(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<NewRevision>) -> Api<Response> {
+    need(&op, Role::Publisher)?;
+    let s = find_service(&app, &id).await?;
+    let revisions = app.db.revisions(&s.id).await?;
+    let current = revisions.iter().find(|r| r.status == Status::Live).or(revisions.first());
+    let base = match (b.base_url.trim(), current) {
+        ("", Some(c)) => c.base_url.clone(),
+        ("", None) => return Err(bad("Enter a base URL.")),
+        (u, _) => check_base(&app, u)?,
+    };
+    let catalog = if b.spec.trim().is_empty() {
+        registry::fetch(&app, &s, &base).await.map_err(|e| bad(format!("Could not read the definition: {e}.")))?.0
+    } else if s.kind == ServiceKind::Mcp {
+        return Err(bad("An MCP server's tools are read from the server, not uploaded."));
+    } else {
+        compile(b.spec).await?
+    };
+    let hash = catalog.hash();
+    if current.is_some_and(|c| c.catalog_hash == hash && c.base_url == base && matches!(c.status, Status::Live | Status::Pending)) {
+        return Ok(Json(json!({ "unchanged": true, "revision": current.map(|c| &c.id) })).into_response());
+    }
+    let r = registry::submit(&app, &s, catalog, base, "upload", &op.label, &b.note).await?;
+    log(&app, &op, "revision.create", &s.slug, json!({ "revision": r.number, "catalog": r.catalog_hash, "base_url": r.base_url })).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "unchanged": false, "revision": r.id, "diff": r.diff }))).into_response())
+}
+
+/// Copies the live revision into a new pending one, so its overrides can be changed under review.
+async fn edit_live(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api<Response> {
+    if !op.has(Role::Publisher) && !op.has(Role::Reviewer) {
+        need(&op, Role::Publisher)?;
+    }
+    let s = find_service(&app, &id).await?;
+    let revisions = app.db.revisions(&s.id).await?;
+    if let Some(p) = revisions.iter().find(|r| r.status == Status::Pending) {
+        return Ok(Json(json!({ "revision": p.id })).into_response());
+    }
+    let live = revisions.iter().find(|r| r.status == Status::Live).ok_or_else(|| conflict("Nothing is live yet."))?;
+    let r = registry::submit(&app, &s, live.catalog.clone(), live.base_url.clone(), "edit", &op.label, "").await?;
+    log(&app, &op, "revision.create", &s.slug, json!({ "revision": r.number, "origin": "edit" })).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "revision": r.id }))).into_response())
+}
+
+async fn check_now(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api {
+    need(&op, Role::Publisher)?;
+    let s = find_service(&app, &id).await?;
+    Ok(Json(json!(registry::check_drift(&app, &s).await.map_err(|e| bad(e.to_string()))?)))
+}
+
+// ---------- Revisions ----------
+
+async fn list_revisions(State(app): State<App>, _op: Operator) -> Api {
+    let services: Vec<Service> = app.db.list(Table::Services).await?;
+    let out: Vec<Value> = app
+        .db
+        .revisions_with(Status::Pending)
+        .await?
+        .iter()
+        .map(|r| {
+            let s = services.iter().find(|s| s.id == r.service_id);
+            json!({ "id": r.id, "number": r.number, "origin": r.origin, "created_by": r.created_by, "created_at": r.created_at,
+                    "tools": r.catalog.tools.len(), "diff": r.diff, "service_id": r.service_id,
+                    "service": s.map(|s| &s.name), "slug": s.map(|s| &s.slug) })
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+async fn find_revision(app: &App, id: &str) -> Result<Revision, ApiError> {
+    app.db.revision(id).await?.ok_or_else(|| missing("revision"))
+}
+
+fn revision_view(r: &Revision, slug: &str) -> Value {
+    let mut v = json!(r);
+    v["content_hash"] = r.content_hash().into();
+    v["effective"] = r
+        .catalog
+        .tools
+        .iter()
+        .map(|t| {
+            let e = r.effective(t);
+            json!({ "name": t.name, "exposed_name": exposed_name(slug, &t.name), "enabled": r.enabled(t), "risk": e.risk,
+                    "description": e.description, "est_tokens": e.est_tokens })
+        })
+        .collect();
+    v
+}
+
+async fn get_revision(State(app): State<App>, _op: Operator, Path(id): Path<String>) -> Api {
+    let r = find_revision(&app, &id).await?;
+    let s = find_service(&app, &r.service_id).await?;
+    let mut v = revision_view(&r, &s.slug);
+    v["service"] = json!({ "id": s.id, "slug": s.slug, "name": s.name, "kind": s.kind });
+    if let Some(live) = s.live_revision.as_ref().filter(|l| **l != r.id) {
+        // The reviewer sees the old text next to the new.
+        if let Some(l) = app.db.revision(live).await? {
+            let touched: Vec<&str> = r.diff.iter().flat_map(|d| d.changed.iter().map(|c| c.name.as_str())).collect();
+            v["previous"] = l
+                .catalog
+                .tools
+                .iter()
+                .filter(|t| touched.contains(&t.name.as_str()))
+                .map(|t| (t.name.clone(), json!(t)))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+            v["previous_base_url"] = l.base_url.into();
+        }
+    }
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchRevision {
+    overrides: BTreeMap<String, Override>,
+}
+
+async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<PatchRevision>) -> Api {
+    if !op.has(Role::Publisher) && !op.has(Role::Reviewer) {
+        need(&op, Role::Reviewer)?;
+    }
+    let mut r = find_revision(&app, &id).await?;
+    if r.status != Status::Pending {
+        return Err(conflict("Only a pending revision can be changed."));
+    }
+    for (name, o) in b.overrides {
+        if !r.catalog.tools.iter().any(|t| t.name == name) {
+            return Err(bad(format!("There is no tool named {name}.")));
+        }
+        if let Some(d) = &o.description
+            && (d.chars().count() > 4_000 || d.chars().any(toolgantry_compiler::analyze::is_invisible))
+        {
+            return Err(bad("A description can have up to 4000 visible characters."));
+        }
+        if o == Override::default() {
+            r.overrides.remove(&name);
+        } else {
+            r.overrides.insert(name, o);
+        }
+    }
+    if !r.edited_by.contains(&op.label) {
+        r.edited_by.push(op.label.clone());
+    }
+    if !app.db.update_pending(&r).await? {
+        return Err(conflict("Someone decided on this revision a moment ago."));
+    }
+    let s = find_service(&app, &r.service_id).await?;
+    log(&app, &op, "revision.edit", &s.slug, json!({ "revision": r.number, "overrides": r.overrides })).await?;
+    Ok(Json(revision_view(&r, &s.slug)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    #[serde(default)]
+    note: String,
+    /// The `content_hash` of what was reviewed.
+    #[serde(default)]
+    content_hash: String,
+}
+
+async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<Decision>) -> Api {
+    need(&op, Role::Reviewer)?;
+    let mut r = find_revision(&app, &id).await?;
+    let mut s = find_service(&app, &r.service_id).await?;
+    if r.status != Status::Pending {
+        return Err(conflict(format!("This revision is already {}.", r.status.as_str())));
+    }
+    if b.content_hash != r.content_hash() {
+        return Err(conflict("The revision changed after you opened it. Reload it and review it again."));
+    }
+    if app.config.two_person_review && (r.created_by == op.label || r.edited_by.contains(&op.label)) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Two-person review is on, so someone who did not work on this revision has to approve it.".into(),
+        ));
+    }
+    (r.status, r.decided_by, r.decided_at) = (Status::Live, Some(op.label.clone()), Some(now()));
+    if !b.note.is_empty() {
+        r.note = b.note;
+    }
+    s.live_revision = Some(r.id.clone());
+    if !app.db.approve(&s, &r).await? {
+        return Err(conflict("Someone decided on this revision a moment ago."));
+    }
+    app.refresh().await?;
+    log(
+        &app,
+        &op,
+        "revision.approve",
+        &s.slug,
+        json!({ "revision": r.number, "catalog": r.catalog_hash, "content": r.content_hash(), "note": r.note }),
+    )
+    .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn reject(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<Decision>) -> Api {
+    need(&op, Role::Reviewer)?;
+    let mut r = find_revision(&app, &id).await?;
+    let s = find_service(&app, &r.service_id).await?;
+    (r.status, r.decided_by, r.decided_at, r.note) = (Status::Rejected, Some(op.label.clone()), Some(now()), b.note);
+    if !app.db.update_pending(&r).await? {
+        return Err(conflict("This revision was already decided."));
+    }
+    app.commit().await?;
+    log(&app, &op, "revision.reject", &s.slug, json!({ "revision": r.number, "note": r.note })).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------- MCP servers ----------
+
+async fn list_servers(State(app): State<App>, _op: Operator) -> Api {
+    let snap = app.snap();
+    let out: Vec<Value> = app
+        .db
+        .list::<Server>(Table::Servers)
+        .await?
+        .iter()
+        .map(|s| {
+            let live = snap.servers.get(&s.slug);
+            let mut v = json!(s);
+            v["url"] = format!("{}/mcp/{}", app.config.public_url(), s.slug).into();
+            v["tools"] = live.map_or(0, |l| l.tools.len()).into();
+            v["tokens"] = live.map_or(0, |l| l.tools.values().map(|t| u64::from(t.tool.est_tokens)).sum::<u64>()).into();
+            v
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+async fn check_server(app: &App, s: &Server) -> Result<(), ApiError> {
+    if !valid_slug(&s.slug) {
+        return Err(bad("The identifier may use lowercase letters, digits and hyphens, up to 40 characters."));
+    }
+    if s.name.trim().is_empty() {
+        return Err(bad("The server needs a name."));
+    }
+    for m in &s.members {
+        if app.db.get::<Service>(Table::Services, &m.service_id).await?.is_none() {
+            return Err(bad(format!("There is no service with the id {}.", m.service_id)));
+        }
+    }
+    for r in &s.access {
+        let named = ["consumer:", "user:", "group:"].iter().any(|p| r.subject.strip_prefix(p).is_some_and(|x| !x.is_empty()));
+        if !named && r.subject != "authenticated" && r.subject != "public" {
+            return Err(bad(format!("\"{}\" is not a valid subject.", r.subject)));
+        }
+        if r.subject == "public" && (r.max_risk > Risk::Read || r.skip_confirmation) {
+            return Err(bad("Public access is limited to read-only tools."));
+        }
+    }
+    Ok(())
+}
+
+async fn create_server(State(app): State<App>, op: Operator, Json(mut s): Json<Server>) -> Api<Response> {
+    need(&op, Role::Admin)?;
+    check_server(&app, &s).await?;
+    (s.id, s.created_at) = (new_id("srv"), now());
+    app.db.put(Table::Servers, &s.id, &s.slug, &s).await?;
+    app.commit().await?;
+    log(&app, &op, "server.create", &s.slug, json!(s)).await?;
+    Ok((StatusCode::CREATED, Json(json!(s))).into_response())
+}
+
+async fn find_server(app: &App, id: &str) -> Result<Server, ApiError> {
+    let all: Vec<Server> = app.db.list(Table::Servers).await?;
+    all.into_iter().find(|s| s.id == id || s.slug == id).ok_or_else(|| missing("server"))
+}
+
+#[derive(Deserialize)]
+struct ViewAs {
+    /// Comma-separated subjects, to see what a caller would see.
+    #[serde(default, rename = "as")]
+    subjects: String,
+}
+
+async fn get_server(State(app): State<App>, _op: Operator, Path(id): Path<String>, Query(q): Query<ViewAs>) -> Api {
+    let s = find_server(&app, &id).await?;
+    let mut v = json!(s);
+    v["url"] = format!("{}/mcp/{}", app.config.public_url(), s.slug).into();
+    let caller = Caller { subjects: q.subjects.split(',').map(|x| x.trim().to_string()).collect(), ..Default::default() };
+    let snap = app.snap();
+    v["tools"] = snap
+        .servers
+        .get(&s.slug)
+        .map(|l| {
+            l.tools
+                .values()
+                .map(|t| {
+                    json!({ "name": t.name, "title": t.tool.title, "risk": t.tool.risk, "service": t.service.service.name,
+                            "est_tokens": t.tool.est_tokens, "description": t.tool.description,
+                            "allowed": l.grant(&caller, &t.name, t.tool.risk).is_some() })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into();
+    Ok(Json(v))
+}
+
+async fn put_server(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(mut s): Json<Server>) -> Api {
+    need(&op, Role::Admin)?;
+    let old = find_server(&app, &id).await?;
+    (s.id, s.created_at) = (old.id.clone(), old.created_at.clone());
+    check_server(&app, &s).await?;
+    app.db.put(Table::Servers, &s.id, &s.slug, &s).await?;
+    app.commit().await?;
+    log(&app, &op, "server.update", &s.slug, json!({ "before": old, "after": s })).await?;
+    Ok(Json(json!(s)))
+}
+
+async fn delete_server(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api<StatusCode> {
+    need(&op, Role::Admin)?;
+    let s = find_server(&app, &id).await?;
+    app.db.delete(Table::Servers, &s.id).await?;
+    app.commit().await?;
+    log(&app, &op, "server.delete", &s.slug, json!(s)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------- Consumers and credentials ----------
+
+async fn list_consumers(State(app): State<App>, _op: Operator) -> Api {
+    let creds = app.db.credentials().await?;
+    let out: Vec<Value> = app
+        .db
+        .list::<Consumer>(Table::Consumers)
+        .await?
+        .iter()
+        .map(|c| {
+            let mut v = json!(c);
+            v["keys"] = creds
+                .iter()
+                .filter(|(_, k)| matches!(&k.holder, Holder::Consumer { consumer_id } if *consumer_id == c.id))
+                .map(|(_, k)| {
+                    json!({ "id": k.id, "name": k.name, "hint": k.hint, "created_at": k.created_at,
+                                       "expires_at": k.expires_at, "revoked_at": k.revoked_at, "active": k.active() })
+                })
+                .collect();
+            v
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+fn check_consumer(c: &Consumer) -> Result<(), ApiError> {
+    if !valid_slug(&c.slug) || c.name.trim().is_empty() {
+        return Err(bad("A consumer needs a name and an identifier of lowercase letters, digits and hyphens."));
+    }
+    Ok(())
+}
+
+async fn create_consumer(State(app): State<App>, op: Operator, Json(mut c): Json<Consumer>) -> Api<Response> {
+    need(&op, Role::Admin)?;
+    check_consumer(&c)?;
+    (c.id, c.created_at) = (new_id("con"), now());
+    app.db.put(Table::Consumers, &c.id, &c.slug, &c).await?;
+    app.commit().await?;
+    log(&app, &op, "consumer.create", &c.slug, json!(c)).await?;
+    Ok((StatusCode::CREATED, Json(json!(c))).into_response())
+}
+
+async fn find_consumer(app: &App, id: &str) -> Result<Consumer, ApiError> {
+    let all: Vec<Consumer> = app.db.list(Table::Consumers).await?;
+    all.into_iter().find(|c| c.id == id || c.slug == id).ok_or_else(|| missing("consumer"))
+}
+
+async fn put_consumer(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(mut c): Json<Consumer>) -> Api {
+    need(&op, Role::Admin)?;
+    let old = find_consumer(&app, &id).await?;
+    (c.id, c.created_at) = (old.id, old.created_at);
+    check_consumer(&c)?;
+    app.db.put(Table::Consumers, &c.id, &c.slug, &c).await?;
+    app.commit().await?;
+    log(&app, &op, "consumer.update", &c.slug, json!(c)).await?;
+    Ok(Json(json!(c)))
+}
+
+async fn delete_consumer(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api<StatusCode> {
+    need(&op, Role::Admin)?;
+    let c = find_consumer(&app, &id).await?;
+    for (_, mut k) in app.db.credentials().await? {
+        if k.revoked_at.is_none() && matches!(&k.holder, Holder::Consumer { consumer_id } if *consumer_id == c.id) {
+            k.revoked_at = Some(now());
+            app.db.update_credential(&k).await?;
+        }
+    }
+    app.db.delete(Table::Consumers, &c.id).await?;
+    app.commit().await?;
+    log(&app, &op, "consumer.delete", &c.slug, json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn expiry(days: Option<i64>) -> Result<Option<String>, ApiError> {
+    match days {
+        None => Ok(None),
+        Some(d) if (1..=3650).contains(&d) => {
+            Ok(Some((chrono::Utc::now() + chrono::Duration::days(d)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)))
+        }
+        Some(_) => Err(bad("The lifetime must be between 1 and 3650 days.")),
+    }
+}
+
+/// Creates a credential and returns its token, which is shown only this once.
+pub async fn issue(
+    app_db: &crate::db::Db,
+    name: &str,
+    holder: Holder,
+    expires_at: Option<String>,
+    token: Option<String>,
+) -> anyhow::Result<(Credential, String)> {
+    let prefix = if matches!(holder, Holder::Operator { .. }) { "tgo" } else { "tgk" };
+    let token = token.unwrap_or_else(|| new_token(prefix));
+    let c = Credential {
+        id: new_id("key"),
+        name: name.into(),
+        hint: format!("{}…", token.chars().take(8).collect::<String>()),
+        holder,
+        expires_at,
+        revoked_at: None,
+        created_at: now(),
+    };
+    app_db.insert_credential(&token_hash(&token), &c).await?;
+    Ok((c, token))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewKey {
+    name: String,
+    expires_days: Option<i64>,
+}
+
+async fn create_key(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<NewKey>) -> Api<Response> {
+    need(&op, Role::Admin)?;
+    let c = find_consumer(&app, &id).await?;
+    let (k, token) = issue(&app.db, b.name.trim(), Holder::Consumer { consumer_id: c.id }, expiry(b.expires_days)?, None).await?;
+    app.commit().await?;
+    log(&app, &op, "key.create", &c.slug, json!({ "key": k.id, "expires_at": k.expires_at })).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "key": k, "token": token }))).into_response())
+}
+
+async fn list_operators(State(app): State<App>, op: Operator) -> Api {
+    need(&op, Role::Admin)?;
+    let out: Vec<Value> = app
+        .db
+        .credentials()
+        .await?
+        .iter()
+        .filter_map(|(_, c)| match &c.holder {
+            Holder::Operator { roles } => Some(json!({ "id": c.id, "name": c.name, "hint": c.hint, "roles": roles, "active": c.active(),
+                "created_at": c.created_at, "expires_at": c.expires_at, "revoked_at": c.revoked_at })),
+            Holder::Consumer { .. } => None,
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewOperator {
+    name: String,
+    roles: Vec<Role>,
+    expires_days: Option<i64>,
+}
+
+async fn create_operator(State(app): State<App>, op: Operator, Json(b): Json<NewOperator>) -> Api<Response> {
+    need(&op, Role::Admin)?;
+    let name = b.name.trim();
+    if name.is_empty() || b.roles.is_empty() {
+        return Err(bad("An operator needs a name and at least one role."));
+    }
+    // Two-person review compares names, so they have to be unique for good.
+    let taken = app.db.credentials().await?.iter().any(|(_, c)| matches!(c.holder, Holder::Operator { .. }) && c.name == name);
+    if taken {
+        return Err(conflict("An operator with that name exists or existed. Choose another name."));
+    }
+    let (c, token) = issue(&app.db, name, Holder::Operator { roles: b.roles }, expiry(b.expires_days)?, None).await?;
+    app.commit().await?;
+    log(&app, &op, "operator.create", name, json!({ "holder": c.holder, "expires_at": c.expires_at })).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "operator": c, "token": token }))).into_response())
+}
+
+async fn revoke(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api<StatusCode> {
+    need(&op, Role::Admin)?;
+    let all = app.db.credentials().await?;
+    let mut c = all.iter().find(|(_, c)| c.id == id).map(|(_, c)| c.clone()).ok_or_else(|| missing("credential"))?;
+    let is_admin = |c: &Credential| c.active() && matches!(&c.holder, Holder::Operator { roles } if roles.contains(&Role::Admin));
+    if is_admin(&c) && all.iter().filter(|(_, x)| is_admin(x)).count() == 1 {
+        return Err(conflict("This is the last administrator token. Create another one first."));
+    }
+    if c.revoked_at.is_none() {
+        c.revoked_at = Some(now());
+        app.db.update_credential(&c).await?;
+        app.commit().await?;
+        log(&app, &op, "credential.revoke", &c.name, json!({ "credential": c.id })).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------- Audit ----------
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct AuditQuery {
+    kind: String,
+    outcome: String,
+    q: String,
+    before: String,
+    limit: i64,
+}
+
+impl Default for AuditQuery {
+    fn default() -> Self {
+        Self { kind: String::new(), outcome: String::new(), q: String::new(), before: String::new(), limit: 100 }
+    }
+}
+
+async fn read_audit(State(app): State<App>, op: Operator, Query(q): Query<AuditQuery>) -> Api {
+    need(&op, Role::Auditor)?;
+    Ok(Json(json!(app.db.audit(&q.kind, &q.outcome, &q.q, &q.before, q.limit.clamp(1, 1000)).await?)))
+}
+
+async fn verify_audit(State(app): State<App>, op: Operator) -> Api {
+    need(&op, Role::Auditor)?;
+    let chains = audit::verify(&app.db, &app.keys).await?;
+    Ok(Json(json!({ "ok": chains.iter().all(|c| c.ok), "records": chains.iter().map(|c| c.records).sum::<i64>(), "chains": chains })))
+}

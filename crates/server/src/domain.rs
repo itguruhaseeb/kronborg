@@ -1,0 +1,362 @@
+//! What the gateway stores. Every type here is a JSON document in the database.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use toolgantry_compiler::{Catalog, CatalogDiff, DataClass, Risk, Severity, Tool};
+
+pub fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn new_id(prefix: &str) -> String {
+    format!("{prefix}_{}", uuid::Uuid::now_v7().simple())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceKind {
+    Http,
+    Mcp,
+}
+
+/// How the gateway authenticates to an upstream. The secret itself is stored sealed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UpstreamAuth {
+    #[default]
+    None,
+    Bearer,
+    /// The secret is `user:password`.
+    Basic,
+    Header {
+        name: String,
+    },
+    Query {
+        name: String,
+    },
+    /// OAuth 2.0 client credentials. The secret is the client secret.
+    ClientCredentials {
+        token_url: String,
+        client_id: String,
+        #[serde(default)]
+        scope: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServiceSettings {
+    pub timeout_ms: u64,
+    pub max_response_bytes: usize,
+    /// Extra attempts for idempotent tools.
+    pub retries: u32,
+    /// Withhold tools that changed upstream until the change is reviewed.
+    pub quarantine_on_drift: bool,
+}
+
+impl Default for ServiceSettings {
+    fn default() -> Self {
+        Self { timeout_ms: 30_000, max_response_bytes: 1_048_576, retries: 2, quarantine_on_drift: false }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Service {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub kind: ServiceKind,
+    #[serde(default)]
+    pub owner: String,
+    /// Where the definition can be fetched again. Empty for uploads.
+    #[serde(default)]
+    pub source_url: String,
+    #[serde(default)]
+    pub auth: UpstreamAuth,
+    #[serde(default)]
+    pub settings: ServiceSettings,
+    #[serde(default)]
+    pub live_revision: Option<String>,
+    #[serde(default)]
+    pub last_check: Option<DriftCheck>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriftCheck {
+    pub at: String,
+    /// `unchanged`, `changed` or `error`.
+    pub result: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Pending,
+    Live,
+    Rejected,
+    Superseded,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Pending => "pending",
+            Status::Live => "live",
+            Status::Rejected => "rejected",
+            Status::Superseded => "superseded",
+        }
+    }
+}
+
+/// A reviewer's decision about one tool, layered over the compiled definition.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Override {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<Risk>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// An immutable candidate for what agents see. Going live takes an explicit approval.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Revision {
+    pub id: String,
+    pub service_id: String,
+    pub number: i64,
+    pub status: Status,
+    /// Part of the reviewed content, so nobody can point approved tools somewhere else.
+    pub base_url: String,
+    pub catalog: Catalog,
+    pub catalog_hash: String,
+    #[serde(default)]
+    pub overrides: BTreeMap<String, Override>,
+    #[serde(default)]
+    pub diff: Option<CatalogDiff>,
+    /// `upload`, `edit` or `drift`.
+    pub origin: String,
+    pub created_by: String,
+    /// Operators who changed the overrides. They count as authors for two-person review.
+    #[serde(default)]
+    pub edited_by: Vec<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    #[serde(default)]
+    pub decided_at: Option<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl Revision {
+    /// Covers everything a reviewer approves. Approving needs the hash that was reviewed.
+    pub fn content_hash(&self) -> String {
+        let v = serde_json::json!([self.base_url, self.catalog_hash, self.overrides]);
+        crate::crypto::token_hash(&toolgantry_compiler::canonical(&v))
+    }
+
+    /// Tools with a high-severity finding stay off until a reviewer turns them on.
+    pub fn enabled(&self, t: &Tool) -> bool {
+        self.overrides.get(&t.name).and_then(|o| o.enabled).unwrap_or_else(|| !t.findings.iter().any(|f| f.severity == Severity::High))
+    }
+
+    /// The tool as agents see it, with overrides applied.
+    pub fn effective(&self, t: &Tool) -> Tool {
+        let mut t = t.clone();
+        if let Some(o) = self.overrides.get(&t.name) {
+            if let Some(r) = o.risk {
+                t.risk = r;
+            }
+            if let Some(d) = &o.description {
+                t.description = d.clone();
+            }
+            t.seal();
+        }
+        t
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Every tool appears in `tools/list`.
+    #[default]
+    Direct,
+    /// Two tools appear, `search_tools` and `call_tool`, whatever the catalog size.
+    Search,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Member {
+    pub service_id: String,
+    /// Tool name globs. Empty means all.
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessRule {
+    /// `consumer:<id>`, `user:<subject>`, `group:<name>`, `authenticated` or `public`.
+    pub subject: String,
+    #[serde(default = "read")]
+    pub max_risk: Risk,
+    /// Globs over the names agents see. Empty means all.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Lets unattended automation run tools that would otherwise ask a person.
+    #[serde(default)]
+    pub skip_confirmation: bool,
+}
+
+fn read() -> Risk {
+    Risk::Read
+}
+fn yes() -> bool {
+    true
+}
+fn default_confirm() -> Option<Risk> {
+    Some(Risk::Destructive)
+}
+fn default_redact() -> Vec<DataClass> {
+    vec![DataClass::Credential, DataClass::Financial]
+}
+
+/// A published MCP endpoint at `/mcp/<slug>`. With no access rules, nobody can use it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Server {
+    #[serde(default)]
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub members: Vec<Member>,
+    #[serde(default)]
+    pub access: Vec<AccessRule>,
+    /// Ask a person before running tools at or above this risk. Null never asks.
+    #[serde(default = "default_confirm")]
+    pub confirm_at: Option<Risk>,
+    /// Data classes masked in responses.
+    #[serde(default = "default_redact")]
+    pub redact: Vec<DataClass>,
+    /// Per caller, per minute. 0 is unlimited.
+    #[serde(default)]
+    pub rate_per_minute: u32,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Consumer {
+    #[serde(default)]
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub disabled: bool,
+    /// Calls per UTC day across all servers. 0 is unlimited.
+    #[serde(default)]
+    pub daily_quota: u64,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Everything.
+    Admin,
+    /// Registers services and submits revisions.
+    Publisher,
+    /// Approves and rejects revisions.
+    Reviewer,
+    /// Reads the audit log.
+    Auditor,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Holder {
+    Consumer { consumer_id: String },
+    Operator { roles: Vec<Role> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Credential {
+    pub id: String,
+    pub name: String,
+    /// First characters of the token, to recognize it by.
+    pub hint: String,
+    pub holder: Holder,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub revoked_at: Option<String>,
+    pub created_at: String,
+}
+
+impl Credential {
+    pub fn active(&self) -> bool {
+        self.revoked_at.is_none()
+            && self.expires_at.as_ref().is_none_or(|e| chrono::DateTime::parse_from_rfc3339(e).is_ok_and(|t| t > chrono::Utc::now()))
+    }
+}
+
+pub fn valid_slug(s: &str) -> bool {
+    (1..=40).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+}
+
+/// `*` matches any run of characters. Nothing else is special.
+pub fn glob(pattern: &str, s: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = s.strip_prefix(first) else { return false };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else { return rest.is_empty() };
+    for p in middle {
+        match rest.find(p) {
+            Some(i) => rest = &rest[i + p.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+pub fn matches_any(patterns: &[String], s: &str) -> bool {
+    patterns.is_empty() || patterns.iter().any(|p| glob(p, s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs() {
+        assert!(glob("*", "x") && glob("a*c", "abc") && glob("a*b*c", "aXbYc") && glob("abc", "abc"));
+        assert!(!glob("abc", "abcd") && !glob("a*c", "ab") && !glob("ab*ba", "aba"));
+    }
+
+    #[test]
+    fn slugs() {
+        assert!(valid_slug("crm-2") && !valid_slug("CRM") && !valid_slug("-a") && !valid_slug("a/b") && !valid_slug(""));
+    }
+}

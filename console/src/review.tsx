@@ -1,0 +1,354 @@
+import { Fragment, useMemo, useState } from "react";
+import { type Me, type Override, type Revision, type Risk, type Tool, api } from "./api";
+import { Badge, Empty, Page, Panel, Problem, RiskBadge, StatusBadge, go, num, useAction, useApi, when } from "./ui";
+
+interface Row {
+  id: string;
+  number: number;
+  origin: string;
+  created_by: string;
+  created_at: string;
+  tools: number;
+  service: string;
+  diff: Revision["diff"];
+}
+
+const summary = (r: Row) => {
+  if (!r.diff) return `First version, ${r.tools} tools`;
+  const p = [
+    [r.diff.added.length, "added"],
+    [r.diff.changed.length, "changed"],
+    [r.diff.removed.length, "removed"],
+  ].filter(([n]) => n);
+  return p.length ? p.map(([n, w]) => `${n} ${w}`).join(", ") : "Review settings only";
+};
+
+export function Reviews() {
+  const { data, error } = useApi<Row[]>("/revisions");
+  return (
+    <Page title="Reviews" note="Definitions waiting for a decision. Agents keep the approved version until then.">
+      <Problem text={error} />
+      {data?.length === 0 && <Empty><p>Nothing is waiting.</p></Empty>}
+      {!!data?.length && (
+        <Panel>
+          <table>
+            <thead>
+              <tr>
+                <th>Service</th>
+                <th>Change</th>
+                <th>Submitted</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.map((r) => (
+                <tr key={r.id}>
+                  <td>
+                    <a href={`#/revisions/${r.id}`}>
+                      {r.service}, revision {r.number}
+                    </a>
+                  </td>
+                  <td>
+                    {summary(r)}{" "}
+                    {r.diff?.changed.some((c) => c.security.length > 0) && <Badge tone="bad">needs a close look</Badge>}
+                  </td>
+                  <td>
+                    {r.origin === "drift" ? "Found by the gateway" : r.created_by}
+                    <small>{when(r.created_at)}</small>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Panel>
+      )}
+    </Page>
+  );
+}
+
+const tone = { info: "plain", warning: "warn", high: "bad" } as const;
+
+function Detail({
+  tool,
+  before,
+  description,
+  editable,
+  onDescription,
+}: {
+  tool: Tool;
+  before?: Tool;
+  description: string;
+  editable: boolean;
+  onDescription: (d: string | undefined) => void;
+}) {
+  const [text, setText] = useState(description);
+  const b = tool.binding;
+  return (
+    <div className="detail">
+      {tool.findings.length > 0 && (
+        <ul className="findings">
+          {tool.findings.map((f, i) => (
+            <li key={i}>
+              <Badge tone={tone[f.severity]}>{f.severity}</Badge> {f.message}
+            </li>
+          ))}
+        </ul>
+      )}
+      {before && before.description !== tool.description && (
+        <div className="compare">
+          <div>
+            <h4>Approved description</h4>
+            <p>{before.description}</p>
+          </div>
+          <div className="new">
+            <h4>New description</h4>
+            <p>{tool.description}</p>
+          </div>
+        </div>
+      )}
+      <label className="field">
+        <span>What agents read</span>
+        <textarea rows={3} value={text} disabled={!editable} onChange={(e) => setText(e.target.value)} />
+      </label>
+      {editable && text !== description && (
+        <p className="actions">
+          <button type="button" onClick={() => onDescription(text === tool.description ? undefined : text)}>
+            Use this text
+          </button>
+          <button type="button" className="quiet" onClick={() => setText(tool.description)}>
+            Back to the original
+          </button>
+        </p>
+      )}
+      <dl>
+        <dt>Calls</dt>
+        <dd className="mono">{b.method ? `${b.method} ${b.path}` : `MCP tool ${String(b.tool ?? b.name ?? tool.name)}`}</dd>
+        {tool.sensitive.length > 0 && (
+          <>
+            <dt>Sensitive fields</dt>
+            <dd>
+              {tool.sensitive.map((s) => (
+                <span key={`${s.direction}${s.path}`} className="tag mono">
+                  {s.path} ({s.class}, {s.direction})
+                </span>
+              ))}
+            </dd>
+          </>
+        )}
+        <dt>Pinned as</dt>
+        <dd className="mono">{tool.hash.slice(0, 24)}…</dd>
+      </dl>
+      <details>
+        <summary>Input schema</summary>
+        <pre>{JSON.stringify(tool.input_schema, null, 2)}</pre>
+      </details>
+    </div>
+  );
+}
+
+export function RevisionPage({ id, me }: { id: string; me: Me }) {
+  const { data: r, error, reload } = useApi<Revision>(`/revisions/${id}`);
+  const [filter, setFilter] = useState<"all" | "attention" | "changed">("all");
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState<string | null>(null);
+  const [note, setNote] = useState("");
+  const act = useAction();
+  const effective = useMemo(() => new Map(r?.effective.map((e) => [e.name, e])), [r]);
+  if (!r) return <Page title="Revision"><Problem text={error} /></Page>;
+
+  const can = (...roles: string[]) => me.roles.some((x) => x === "admin" || roles.includes(x));
+  const pending = r.status === "pending";
+  const editable = pending && can("publisher", "reviewer");
+  const mine = me.two_person_review && (r.created_by === me.label || r.edited_by.includes(me.label));
+  const changes = new Map(r.diff?.changed.map((c) => [c.name, c]));
+  const added = new Set(r.diff?.added);
+  const attention = (t: Tool) => t.findings.some((f) => f.severity !== "info") || !!changes.get(t.name)?.security.length;
+  const tools = r.catalog.tools.filter(
+    (t) =>
+      (filter === "all" || (filter === "attention" ? attention(t) : changes.has(t.name) || added.has(t.name))) &&
+      `${t.name} ${t.title} ${t.description}`.toLowerCase().includes(query.toLowerCase()),
+  );
+  const patch = (name: string, change: Override) =>
+    act.run(async () => {
+      await api("PATCH", `/revisions/${id}`, { overrides: { [name]: { ...r.overrides[name], ...change } } });
+      await reload();
+    });
+  const decide = (what: "approve" | "reject") =>
+    act.run(async () => {
+      await api("POST", `/revisions/${id}/${what}`, { note, content_hash: r.content_hash });
+      go(`/services/${r.service.id}`);
+    });
+  const on = r.effective.filter((e) => e.enabled);
+
+  return (
+    <Page
+      title={
+        <>
+          {r.service.name}, revision {r.number} <StatusBadge status={r.status} />
+        </>
+      }
+      note={
+        <>
+          {r.origin === "drift" ? "Found by the gateway" : `Submitted by ${r.created_by}`} on {when(r.created_at)}. Calls go to{" "}
+          <span className="mono">{r.base_url}</span>.
+        </>
+      }
+    >
+      <Problem text={act.error} />
+      {r.previous_base_url && r.previous_base_url !== r.base_url && (
+        <p className="notice bad">
+          The host changes from <span className="mono">{r.previous_base_url}</span>. The stored credential stays behind until someone enters it again.
+        </p>
+      )}
+      {r.diff && (
+        <Panel title="Compared with what is live">
+          <ul className="changes">
+            {r.diff.changed.map((c) => (
+              <li key={c.name}>
+                <button type="button" className="link mono" onClick={() => setOpen(c.name)}>
+                  {c.name}
+                </button>{" "}
+                changed: {c.fields.join(", ")}
+                {c.security.map((x) => (
+                  <Badge key={x} tone="bad">
+                    {x}
+                  </Badge>
+                ))}
+                {c.breaking.map((x) => (
+                  <Badge key={x} tone="warn">
+                    {x}
+                  </Badge>
+                ))}
+              </li>
+            ))}
+            {r.diff.added.length > 0 && (
+              <li>
+                Added: <span className="mono">{r.diff.added.join(", ")}</span>
+              </li>
+            )}
+            {r.diff.removed.length > 0 && (
+              <li>
+                Removed: <span className="mono">{r.diff.removed.join(", ")}</span>
+              </li>
+            )}
+            <li className="note">{num(r.diff.unchanged)} unchanged</li>
+          </ul>
+        </Panel>
+      )}
+      <Panel
+        title={`${on.length} of ${r.catalog.tools.length} tools on`}
+        note={`About ${num(on.reduce((a, e) => a + e.est_tokens, 0))} tokens of context when all are listed.`}
+        actions={
+          <>
+            <input type="search" placeholder="Find a tool" aria-label="Find a tool" value={query} onChange={(e) => setQuery(e.target.value)} />
+            <select value={filter} aria-label="Show" onChange={(e) => setFilter(e.target.value as typeof filter)}>
+              <option value="all">All tools</option>
+              <option value="attention">Needs attention</option>
+              {r.diff && <option value="changed">Added or changed</option>}
+            </select>
+          </>
+        }
+      >
+        <div className="scroll">
+          <table className="tools">
+            <thead>
+              <tr>
+                <th>On</th>
+                <th>Tool</th>
+                <th>Risk</th>
+                <th>Findings</th>
+                <th className="n">Quality</th>
+              </tr>
+            </thead>
+            <tbody>
+              {tools.slice(0, 300).map((t) => {
+                const e = effective.get(t.name);
+                if (!e) return null;
+                const worst = (["high", "warning"] as const).find((s) => t.findings.some((f) => f.severity === s));
+                return (
+                  <Fragment key={t.name}>
+                    <tr className={e.enabled ? "" : "off"}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          aria-label={`${t.name} is on`}
+                          checked={e.enabled}
+                          disabled={!editable || act.busy}
+                          onChange={(x) => patch(t.name, { enabled: x.target.checked })}
+                        />
+                      </td>
+                      <td>
+                        <button type="button" className="link" aria-expanded={open === t.name} onClick={() => setOpen(open === t.name ? null : t.name)}>
+                          <span className="mono">{e.exposed_name}</span>
+                        </button>
+                        {added.has(t.name) && <Badge tone="good">new</Badge>}
+                        {changes.has(t.name) && <Badge tone="warn">changed</Badge>}
+                        <small className="clip">{e.description}</small>
+                      </td>
+                      <td>
+                        {editable ? (
+                          <select
+                            className={`risk ${e.risk}`}
+                            aria-label={`Risk of ${t.name}`}
+                            value={e.risk}
+                            disabled={act.busy}
+                            onChange={(x) => patch(t.name, { risk: x.target.value === t.risk ? undefined : (x.target.value as Risk) })}
+                          >
+                            <option value="read">read</option>
+                            <option value="write">write</option>
+                            <option value="destructive">destructive</option>
+                          </select>
+                        ) : (
+                          <RiskBadge risk={e.risk} />
+                        )}
+                      </td>
+                      <td>{worst ? <Badge tone={tone[worst]}>{t.findings.filter((f) => f.severity !== "info").length} to check</Badge> : "–"}</td>
+                      <td className="n">{t.quality}</td>
+                    </tr>
+                    {open === t.name && (
+                      <tr className="open">
+                        <td colSpan={5}>
+                          <Detail
+                            key={r.content_hash}
+                            tool={t}
+                            before={r.previous?.[t.name]}
+                            description={e.description}
+                            editable={editable}
+                            onDescription={(d) => patch(t.name, { description: d })}
+                          />
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+          {tools.length > 300 && <p className="note pad">Showing 300 of {num(tools.length)}. Search to narrow the list.</p>}
+          {tools.length === 0 && <p className="note pad">No tools match.</p>}
+        </div>
+      </Panel>
+      {pending && (
+        <div className="decide">
+          <div>
+            <b>Approve exactly what is on this page</b>
+            <small className="mono">{r.content_hash.slice(0, 24)}…</small>
+          </div>
+          <input placeholder="Note for the record" aria-label="Note" value={note} onChange={(e) => setNote(e.target.value)} />
+          <button type="button" disabled={act.busy || !can("reviewer")} onClick={() => decide("reject")}>
+            Reject
+          </button>
+          <button
+            type="button"
+            className="primary"
+            disabled={act.busy || !can("reviewer") || mine}
+            title={mine ? "Two-person review is on, so someone else has to approve this." : ""}
+            onClick={() => decide("approve")}
+          >
+            Approve and publish
+          </button>
+        </div>
+      )}
+      {pending && mine && <p className="notice">Two-person review is on. You worked on this revision, so someone else has to approve it.</p>}
+    </Page>
+  );
+}

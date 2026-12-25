@@ -1,0 +1,133 @@
+//! Builds the application and its router.
+
+use crate::audit::Audit;
+use crate::config::Config;
+use crate::crypto::{Keys, new_token, random_bytes};
+use crate::db::Db;
+use crate::domain::{Holder, Role};
+use crate::egress::Egress;
+use crate::state::App;
+use crate::{admin, console, mcp, registry};
+use anyhow::{Context, bail};
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use std::path::Path;
+use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::set_header::SetResponseHeaderLayer;
+
+/// Writes a file only its owner can read.
+fn write_private(path: &Path, body: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path).and_then(|mut f| f.write_all(body.as_bytes())).with_context(|| format!("cannot write {}", path.display()))
+}
+
+fn master_key(cfg: &Config) -> anyhow::Result<[u8; 32]> {
+    if let Some(k) = cfg.master_key.as_deref().filter(|k| !k.is_empty()) {
+        return Keys::parse_master(k);
+    }
+    if cfg.is_postgres() {
+        bail!("set TOOLGANTRY_MASTER_KEY when using PostgreSQL, because all replicas must share it (openssl rand -base64 32)");
+    }
+    let path = cfg.data_dir.join("master.key");
+    if path.exists() {
+        return Keys::parse_master(&std::fs::read_to_string(&path)?);
+    }
+    let key: [u8; 32] = random_bytes();
+    write_private(&path, &STANDARD.encode(key))?;
+    tracing::warn!(path = %path.display(), "generated a master key; back it up, since stored credentials cannot be read without it");
+    Ok(key)
+}
+
+pub async fn build(cfg: Config) -> anyhow::Result<(App, tokio::task::JoinHandle<()>)> {
+    let url = match cfg.database_url.as_deref().filter(|u| !u.is_empty()) {
+        Some(u) => u.to_string(),
+        None => {
+            std::fs::create_dir_all(&cfg.data_dir).with_context(|| format!("cannot create {}", cfg.data_dir.display()))?;
+            format!("sqlite://{}?mode=rwc", cfg.data_dir.join("toolgantry.db").display())
+        }
+    };
+    let public = url::Url::parse(cfg.public_url()).context("TOOLGANTRY_PUBLIC_URL is not a valid URL")?;
+    let local = matches!(public.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if public.scheme() != "https" && !local {
+        tracing::warn!("the public URL is not https; tokens would cross the network unencrypted");
+    }
+    let keys = Keys::new(&master_key(&cfg)?);
+    let db = Db::connect(&url).await?;
+    if db.credentials().await?.is_empty() {
+        let given = cfg.bootstrap_token.clone().filter(|t| !t.is_empty());
+        if let Some(t) = &given
+            && (!t.starts_with("tgo_") || t.len() < 36)
+        {
+            bail!("TOOLGANTRY_BOOTSTRAP_TOKEN must start with tgo_ and have at least 32 more characters");
+        }
+        let generated = given.is_none();
+        let token = given.unwrap_or_else(|| new_token("tgo"));
+        match admin::issue(&db, "bootstrap", Holder::Operator { roles: vec![Role::Admin] }, None, Some(token.clone())).await {
+            Ok(_) if generated => {
+                eprintln!("\n  First administrator token, shown only once:\n\n      {token}\n\n  Sign in at {}\n", cfg.public_url());
+            }
+            Ok(_) => {}
+            // Another replica starting at the same time stored the same token.
+            Err(e) if crate::db::is_unique_violation(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let (audit, writer) = Audit::start(db.clone(), keys.clone()).await?;
+    let egress = Egress::with_proxy(cfg.egress_allow.clone(), cfg.egress_proxy.as_deref().filter(|p| !p.is_empty()))?;
+    let app = App::new(cfg, db, keys, audit, egress).await?;
+    tokio::spawn(registry::background(app.clone()));
+    Ok((app, writer))
+}
+
+pub fn router(app: App) -> Router {
+    let fixed = |name: header::HeaderName, v: &'static str| SetResponseHeaderLayer::if_not_present(name, HeaderValue::from_static(v));
+    let limit = app.config.max_request_bytes;
+    Router::new()
+        .route("/mcp/{slug}", axum::routing::post(mcp::handle).fallback(mcp::method_not_allowed).layer(DefaultBodyLimit::max(limit)))
+        .route("/.well-known/oauth-protected-resource/mcp/{slug}", get(mcp::protected_resource))
+        .nest("/api", admin::router().layer(DefaultBodyLimit::max(32 << 20)))
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(ready))
+        .route("/metrics", get(metrics))
+        .fallback(console::serve)
+        .layer(CatchPanicLayer::new())
+        .layer(fixed(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        .layer(fixed(header::REFERRER_POLICY, "no-referrer"))
+        .layer(fixed(header::X_FRAME_OPTIONS, "DENY"))
+        .layer(fixed(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; \
+             base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ))
+        .with_state(app)
+}
+
+/// Ready as long as a configuration is loaded. A database outage does not take the data plane down.
+async fn ready(State(app): State<App>) -> Response {
+    let db = app.db.epoch().await.is_ok();
+    let body = serde_json::json!({ "ready": !app.shutdown.is_cancelled(), "database": db, "epoch": app.snap().epoch });
+    let status = if app.shutdown.is_cancelled() { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+    (status, axum::Json(body)).into_response()
+}
+
+async fn metrics(State(app): State<App>, req: axum::extract::Request) -> Response {
+    if !app.config.public_metrics {
+        let ok = match crate::auth::bearer(req.headers()) {
+            Some(t) => crate::auth::operator(&app.config, &app.oidc, &app.snap(), t).await.is_ok(),
+            None => false,
+        };
+        if !ok {
+            return (StatusCode::UNAUTHORIZED, "An operator token is required.").into_response();
+        }
+    }
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], app.metrics.render()).into_response()
+}

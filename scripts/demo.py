@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Fills a gateway with sample data: two services, a published server, two consumers and some traffic.
+
+    toolgantry demo-api &
+    TOOLGANTRY_EGRESS_ALLOW=127.0.0.0/8 toolgantry serve &
+    scripts/demo.py --token tgo_... [--url http://127.0.0.1:8080] [--api http://127.0.0.1:9100]
+
+Uses only the standard library. Prints the agent key it creates.
+"""
+
+import argparse
+import json
+import random
+import urllib.error
+import urllib.request
+
+p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+p.add_argument("--token", required=True, help="operator token with the admin role")
+p.add_argument("--url", default="http://127.0.0.1:8080", help="gateway")
+p.add_argument("--api", default="http://127.0.0.1:9100", help="sample API as the gateway reaches it")
+p.add_argument("--calls", type=int, default=120, help="tool calls to make")
+args = p.parse_args()
+
+
+def request(url, body=None, token=args.token, method=None, headers=()):
+    data = None if body is None else json.dumps(body).encode()
+    r = urllib.request.Request(url, data, {"Content-Type": "application/json", "Authorization": f"Bearer {token}", **dict(headers)}, method=method)
+    try:
+        with urllib.request.urlopen(r) as f:
+            text = f.read()
+            return json.loads(text) if text else None
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f"{method or 'POST'} {url}: {e.code} {e.read().decode()}") from None
+
+
+def api(method, path, body=None):
+    return request(f"{args.url}/api{path}", body, method=method)
+
+
+def approve(revision, note=""):
+    r = api("GET", f"/revisions/{revision}")
+    api("POST", f"/revisions/{revision}/approve", {"content_hash": r["content_hash"], "note": note})
+
+
+STATUS = {
+    "openapi": "3.0.3",
+    "info": {"title": "Status page", "version": "1.2.0"},
+    "servers": [{"url": args.api}],
+    "paths": {
+        "/slow": {"get": {"operationId": "checkRegion", "summary": "Check a region", "description": "Runs a live health check and returns how long it took.",
+                          "parameters": [{"name": "ms", "in": "query", "description": "How long the check may take, in milliseconds.", "schema": {"type": "integer", "minimum": 1, "maximum": 200}}]}},
+        "/status/{code}": {"get": {"operationId": "getIncident", "summary": "Get an incident", "description": "Returns the current state of one incident by its code.",
+                                   "parameters": [{"name": "code", "in": "path", "required": True, "description": "Incident code.", "schema": {"type": "integer"}}]}},
+    },
+}
+
+shop = api("POST", "/services", {"slug": "orders", "name": "Northwind Orders", "owner": "Commerce team", "source_url": f"{args.api}/openapi.json",
+                                 "auth": {"type": "header", "name": "X-Api-Key"}, "secret": "demo-key"})
+approve(shop["revision"], "Checked with the commerce team.")
+status = api("POST", "/services", {"slug": "status", "name": "Status Page", "owner": "Platform team", "spec": json.dumps(STATUS),
+                                   "auth": {"type": "header", "name": "X-Api-Key"}, "secret": "demo-key"})
+approve(status["revision"])
+
+keys = {}
+for slug, name, quota in (("support-copilot", "Support copilot", 5000), ("nightly-reports", "Nightly reports", 0)):
+    c = api("POST", "/consumers", {"slug": slug, "name": name, "owner": "Customer operations", "daily_quota": quota})
+    keys[slug] = (c["id"], api("POST", f"/consumers/{c['id']}/keys", {"name": "production", "expires_days": 90})["token"])
+
+api("POST", "/servers", {
+    "slug": "support", "name": "Support desk", "instructions": "Look up the order before changing it.",
+    "members": [{"service_id": shop["id"]}, {"service_id": status["id"]}],
+    "access": [{"subject": f"consumer:{keys['support-copilot'][0]}", "max_risk": "destructive"},
+               {"subject": f"consumer:{keys['nightly-reports'][0]}", "max_risk": "read", "tools": ["orders_*"]},
+               {"subject": "group:support", "max_risk": "write"}],
+    "redact": ["credential", "financial", "personal"], "rate_per_minute": 600})
+api("POST", "/servers", {"slug": "everything", "name": "Everything", "mode": "search", "members": [{"service_id": shop["id"]}, {"service_id": status["id"]}],
+                         "access": [{"subject": "authenticated", "max_risk": "read"}]})
+
+
+def call(who, name, arguments):
+    version = "2026-07-28"
+    meta = {"io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}}}
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments, "_meta": meta}}
+    headers = {"MCP-Protocol-Version": version, "Mcp-Method": "tools/call", "Mcp-Name": name, "Accept": "application/json, text/event-stream"}
+    r = urllib.request.Request(f"{args.url}/mcp/support", json.dumps(body).encode(), {"Content-Type": "application/json", "Authorization": f"Bearer {keys[who][1]}", **headers})
+    try:
+        with urllib.request.urlopen(r) as f:
+            return json.load(f)
+    except urllib.error.HTTPError as e:
+        return json.load(e)
+
+
+random.seed(7)
+menu = [
+    (30, "support-copilot", "orders_getOrder", lambda: {"id": random.randint(1001, 1004)}),
+    (22, "support-copilot", "orders_listOrders", lambda: {"status": random.choice(["pending", "shipped"])}),
+    (14, "nightly-reports", "orders_listOrders", lambda: {"limit": 100}),
+    (10, "support-copilot", "orders_getCustomer", lambda: {"id": random.randint(1, 3)}),
+    (8, "support-copilot", "status_checkRegion", lambda: {"ms": random.randint(5, 60)}),
+    (4, "support-copilot", "orders_refundOrder", lambda: {"id": 1002, "body": {"reason": "Damaged on arrival"}}),
+    (4, "nightly-reports", "orders_deleteOrder", lambda: {"id": 1001}),
+    (4, "support-copilot", "orders_listOrders", lambda: {"status": "lost"}),
+    (3, "support-copilot", "status_getIncident", lambda: {"code": 404}),
+]
+for _ in range(args.calls):
+    _, who, tool, make = random.choices(menu, [m[0] for m in menu])[0]
+    call(who, tool, make())
+
+# The sample API changes, and its new definition hides instructions for the model.
+request(f"{args.api}/demo/spec-version/2", {})
+api("POST", f"/services/{shop['id']}/check", {})
+print(keys["support-copilot"][1])
