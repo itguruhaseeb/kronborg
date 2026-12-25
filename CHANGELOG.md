@@ -4,6 +4,7 @@ This project follows [semantic versioning](https://semver.org). Before 1.0, a mi
 
 ## Unreleased
 
+- Operation Effects now compares itself with two earlier extensions, SAP's `x-sap-operation-intent` and `x-intentops-semantics`, and cites the OpenAPI discussion by its real title. The registry entry names the page that checks a description in a browser
 - A page that checks an API definition in a browser (`site/`). It runs the compiler as WebAssembly, so the definition is not uploaded, and shows which operations change something without saying whether that can be undone, in a declaration or in words. `make site` builds and checks it, and a workflow publishes it to <https://itguruhaseeb.github.io/kronborg/>
 
 ## 0.1.0, 2026-12-25
