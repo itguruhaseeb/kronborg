@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Overview } from "./api";
 import { num } from "./ui";
 
@@ -24,6 +24,10 @@ export function CallsChart({ hours }: { hours: Overview["hours"] }) {
   // Drawn at the real width, so text keeps its size on a phone.
   const plot = useRef<HTMLDivElement>(null);
   const [W, setW] = useState(720);
+  // Measured before the first paint, so a narrow screen never shows the chart at the default width.
+  useLayoutEffect(() => {
+    if (plot.current) setW(Math.max(plot.current.clientWidth, 260));
+  }, [table]);
   useEffect(() => {
     if (!plot.current) return;
     const o = new ResizeObserver(([e]) => e && setW(Math.max(e.contentRect.width, 260)));
