@@ -51,24 +51,7 @@ jobs:
       - name: The quick start's commands run
         run: python3 scripts/quickstart_check.py
 
-  # What a person on a Mac has: bash 3.2, the grep and sed of BSD, and the Python of the developer tools.
-  # The runners have no Docker, so this runs the quick start's own commands and the path without Docker.
-  macos:
-    runs-on: macos-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --locked
-      - name: The tools this job tests with
-        run: PATH=/usr/bin:/bin:/usr/sbin:/sbin bash -c 'sw_vers -productVersion; bash --version | head -n 1; python3 --version; command -v grep sed curl openssl'
-      - name: The quick start's commands run with the tools of macOS
-        run: PATH=/usr/bin:/bin:/usr/sbin:/sbin python3 scripts/quickstart_check.py
-      - name: End to end, with the sample API, with the tools of macOS
-        run: PATH=/usr/bin:/bin:/usr/sbin:/sbin scripts/local.sh e2e
-        env: { BIN: target/debug/kronborg }
+  # The same checks with the tools of macOS are in macos.yml, which says why they are not here.
 
   image:
     runs-on: ubuntu-latest

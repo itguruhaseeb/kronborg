@@ -1,0 +1,38 @@
+name: macOS
+# What a person on a Mac has: bash 3.2, the grep and sed of BSD, and the Python of the developer tools.
+# The runners have no Docker, so this runs the quick start's own commands and the path without Docker.
+#
+# This is its own workflow, and it does not run on a push to main. GitHub has few Macs, and it cancels a job
+# that gets none within 15 minutes ("The job was not acquired by Runner of type hosted"). That says nothing
+# about the code, so it must not turn main red. A change is tested here in its pull request. The weekly run
+# finds what a new image of GitHub's breaks, and what reached main without a pull request.
+# A run that was cancelled before it started has no steps. Run it again: "Re-run failed jobs".
+on:
+  pull_request:
+  schedule:
+    - cron: "17 9 * * 0" # Sunday morning in UTC, a quiet hour, for a better chance of a free Mac
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: quick start and end to end
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked
+      - name: The tools this job tests with
+        run: PATH=/usr/bin:/bin:/usr/sbin:/sbin bash -c 'sw_vers -productVersion; bash --version | head -n 1; python3 --version; command -v grep sed curl openssl'
+      - name: The quick start's commands run with the tools of macOS
+        run: PATH=/usr/bin:/bin:/usr/sbin:/sbin python3 scripts/quickstart_check.py
+      - name: End to end, with the sample API, with the tools of macOS
+        run: PATH=/usr/bin:/bin:/usr/sbin:/sbin scripts/local.sh e2e
+        env: { BIN: target/debug/kronborg }
