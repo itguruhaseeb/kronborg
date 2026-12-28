@@ -46,7 +46,7 @@ tests/conformance/run.sh        # if you touched the MCP endpoint
 ## How review works
 
 - You get a first answer within two working days in most cases. If a week passes without one, say so in the pull request.
-- CI must pass. It runs everything listed above, on SQLite and PostgreSQL, and builds the container image.
+- CI must pass. It runs everything listed above, on SQLite and PostgreSQL, and builds the container image. On macOS it runs the quick start's commands and the end-to-end test, so a command in the README or in a script has to work with the tools a Mac has. `scripts/quickstart_check.py` checks that on your machine.
 - The first review is often written with an AI assistant on the maintainer's behalf, and says so. The maintainer decides what is merged.
 - Code that decides what a caller may do gets a slower and closer review: `crates/server/src/call.rs`, the checks on outgoing addresses, and anything that touches keys or the audit log.
 - Pull requests are squashed into one commit. Write the title as the commit message you would want to read in a year.

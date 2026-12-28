@@ -31,7 +31,7 @@ Most MCP gateways route to servers that already exist and trust what those serve
 
 ## Quick start
 
-You need Docker and `git`.
+You need Docker, `git` and Python 3. The commands work on Linux and on macOS.
 
 ```bash
 git clone https://github.com/itguruhaseeb/kronborg && cd kronborg
@@ -48,8 +48,11 @@ This pulls the released image, about 21 MB for amd64 or arm64, and starts two ga
 Fill it with sample data, then sign in at <http://localhost:8080> with the bootstrap token from `.env`:
 
 ```bash
-scripts/demo.py --token "$(grep -oP 'BOOTSTRAP_TOKEN=\K.*' .env)" --url http://localhost:8080 --api http://172.31.250.10:9100
+scripts/demo.py --token "$(sed -n 's/^KRONBORG_BOOTSTRAP_TOKEN=//p' .env)" \
+    --api http://172.31.250.10:9100 --api-direct http://localhost:9100
 ```
+
+The sample API has two addresses here. The gateway reaches it inside Docker's network at the first one, and the script reaches it from your machine at the second.
 
 The script prints an agent key. Point any MCP client at the published server:
 

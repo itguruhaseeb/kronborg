@@ -4,6 +4,7 @@ This project follows [semantic versioning](https://semver.org). Before 1.0, a mi
 
 ## Unreleased
 
+- Fixed: the quick start failed on macOS in two places. Reading the token from `.env` used an option that the grep of macOS does not have. And `scripts/demo.py` called the sample API at its address inside Docker's network, which a Mac cannot reach. The script has a new `--api-direct` option for the published port, as the end-to-end test already had, and it now says what to do when it cannot reach an address. CI runs the quick start's commands and the end-to-end test on macOS.
 - The quick start and the deployment guide use the released image at `ghcr.io/itguruhaseeb/kronborg` (amd64 and arm64) and no longer build it first. `--build` still builds from the source.
 - Citing: release 0.1.0 is archived at Zenodo. The DOI of that version is 10.5281/zenodo.25641310, and 10.5281/zenodo.25641309 always leads to the latest version. Both are in `CITATION.cff`, the README and the "How to cite" sections of the specifications and the study.
 - Standards: the registry entry for `x-effect` was submitted to the OpenAPI Initiative as [OAI/spec.openapis.org#175](https://github.com/OAI/spec.openapis.org/pull/175) and is under review. The specification, the standards overview and the README say so.

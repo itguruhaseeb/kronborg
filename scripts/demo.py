@@ -5,6 +5,9 @@
     KRONBORG_EGRESS_ALLOW=127.0.0.0/8 kronborg serve &
     scripts/demo.py --token kbo_... [--url http://127.0.0.1:8080] [--api http://127.0.0.1:9100]
 
+When the gateway runs in Docker, it reaches the sample API at an address inside Docker's network, which this
+script cannot reach on macOS or Windows. Give that address as --api and the published port as --api-direct.
+
 Uses only the standard library. Prints the agent key it creates.
 """
 
@@ -18,6 +21,7 @@ p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDes
 p.add_argument("--token", required=True, help="operator token with the admin role")
 p.add_argument("--url", default="http://127.0.0.1:8080", help="gateway")
 p.add_argument("--api", default="http://127.0.0.1:9100", help="sample API as the gateway reaches it")
+p.add_argument("--api-direct", help="sample API as this script reaches it (default: the same)")
 p.add_argument("--calls", type=int, default=120, help="tool calls to make")
 args = p.parse_args()
 
@@ -26,11 +30,14 @@ def request(url, body=None, token=args.token, method=None, headers=()):
     data = None if body is None else json.dumps(body).encode()
     r = urllib.request.Request(url, data, {"Content-Type": "application/json", "Authorization": f"Bearer {token}", **dict(headers)}, method=method)
     try:
-        with urllib.request.urlopen(r) as f:
+        with urllib.request.urlopen(r, timeout=30) as f:
             text = f.read()
             return json.loads(text) if text else None
     except urllib.error.HTTPError as e:
         raise SystemExit(f"{method or 'POST'} {url}: {e.code} {e.read().decode()}") from None
+    except OSError as e:
+        reason = getattr(e, "reason", e)
+        raise SystemExit(f"{url} cannot be reached from this machine: {reason}. If the gateway runs in Docker, see --api-direct.") from None
 
 
 def api(method, path, body=None):
@@ -107,6 +114,6 @@ for _ in range(args.calls):
     call(who, tool, make())
 
 # The sample API changes, and its new definition hides instructions for the model.
-request(f"{args.api}/demo/spec-version/2", {})
+request(f"{(args.api_direct or args.api).rstrip('/')}/demo/spec-version/2", {})
 api("POST", f"/services/{shop['id']}/check", {})
 print(keys["support-copilot"][1])
