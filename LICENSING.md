@@ -17,6 +17,10 @@ Calling a Kronborg gateway through MCP or HTTP from your agents, or registering 
 
 Some organizations cannot use AGPL software, or want to change Kronborg, offer it as a service or build it into a product without publishing their changes. They can ask for a commercial license, by opening an issue titled "Commercial license" with no confidential details in it. No commercial terms or prices have been set yet.
 
+## Sponsoring is separate
+
+You can [sponsor the maintainer](https://github.com/sponsors/itguruhaseeb) to support the work. A sponsorship is voluntary and does not include a commercial license, support or a warranty. It changes nothing about your rights and duties under the AGPL. Kronborg is not a registered charity, so do not treat a sponsorship as a charitable donation.
+
 ## Why contributors sign an agreement
 
 Offering a second license is only possible if the project has the right to license all of its code that way. The [contributor agreement](CLA.md) gives it that right. Contributors keep the copyright to their work, and everything in this repository stays available under the AGPL.

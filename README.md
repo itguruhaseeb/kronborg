@@ -172,6 +172,10 @@ Kronborg is new and there is room to shape it. Good places to start:
 
 [CONTRIBUTING.md](CONTRIBUTING.md) has the setup and how review works. [GOVERNANCE.md](GOVERNANCE.md) says how decisions are made.
 
+## Supporting the project
+
+Kronborg is free to use, and one person maintains it. If it is useful to you, you can [sponsor its maintainer on GitHub](https://github.com/sponsors/itguruhaseeb), once or monthly. A sponsorship supports the work and is not a purchase: the software is the same for everyone, and sponsors do not decide what is merged. It is also not a commercial license. If your organization needs one, see [LICENSING.md](LICENSING.md).
+
 ## Citing
 
 Use GitHub's "Cite this repository" button or [CITATION.cff](CITATION.cff). Every release is archived at Zenodo: [10.5281/zenodo.25641310](https://doi.org/10.5281/zenodo.25641310) is version 0.1.0, and [10.5281/zenodo.25641309](https://doi.org/10.5281/zenodo.25641309) always leads to the latest version. Each [specification](standards/README.md) has its own citation at its end.
