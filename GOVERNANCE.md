@@ -17,6 +17,7 @@ This says how decisions are made in Kronborg today. It is short because the proj
 - **New features and changes in behaviour** start as an issue. The maintainer decides and writes the reason in the issue.
 - **Anything that makes the gateway less careful** is never changed quietly. This covers what is refused, what needs a person's confirmation and what reaches a model. Such a change needs an issue, a test for the case that must still be refused, and a line in the changelog.
 - **The specifications** change as [`standards/PROCESS.md`](standards/PROCESS.md) says. Test vectors decide what a rule means.
+- **Money** does not decide. A sponsor's issue or pull request is reviewed like anyone else's, and a sponsorship buys no feature, date or change to a specification.
 - **Disagreement** is argued in the issue. The maintainer decides and writes down why. A decision can be reopened with new evidence.
 
 ## Licence and ownership
