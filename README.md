@@ -3,6 +3,8 @@
 # Kronborg
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25641309.svg)](https://doi.org/10.5281/zenodo.25641309)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-itguruhaseeb-kronborg-af07c727/badge.svg)](https://www.tensorblock.co/mcp/servers/github-itguruhaseeb-kronborg-af07c727)
+
 
 **Turn your organization's APIs into governed MCP servers.**
 
