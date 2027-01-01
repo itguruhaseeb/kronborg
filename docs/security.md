@@ -58,7 +58,7 @@ What a security release fixed is written up here once the fixed version is publi
 
 ### 0.1.1, 1 January 2027
 
-Fixes four ways in which version 0.1.0 let a person's decision be avoided or misled, and two smaller gaps. A review that the project runs on its own work found them, not a report from outside. Nothing suggests that any was used against an installation. If you run 0.1.0, upgrade: there is nothing to run, and [the changelog](../CHANGELOG.md) says what the first start does with a 0.1.0 database.
+Fixes four ways in which version 0.1.0 let a person's decision be avoided or misled, and two smaller gaps. A review that the project runs on its own work found them, not a report from outside. We know of no case where any was used. If you run 0.1.0, upgrade: there is nothing to run, and [the changelog](../CHANGELOG.md) says what the first start does with a 0.1.0 database.
 
 | In 0.1.0 | Since 0.1.1 |
 |---|---|
@@ -69,4 +69,10 @@ Fixes four ways in which version 0.1.0 let a person's decision be avoided or mis
 | A live MCP server was not checked for changes while a revision with another address waited for review. | The check always compares the source with the live revision at its address. |
 | Some kinds of invisible text in descriptions were not reported. | Variation selectors, filler and blank characters and further format marks are found. |
 
-If you relied on two-person review under 0.1.0, look in the audit log for a `service.update` record that changed a source address and a later `revision.approve` record for that service by the same person. That pair is what the rule should have refused.
+If you relied on two-person review under 0.1.0, look in the audit log for the three ways in which one person could choose an address and later approve what a check found there:
+
+- a `service.create` record that registered a service with a source address,
+- a `service.update` record that changed a source address,
+- a `revision.create` record that submitted a revision with the address of an MCP server,
+
+each followed by a `revision.approve` record by the same person, for a revision of that service that a check raised (its origin is `drift`). Such a pair is what the rule should have refused.
