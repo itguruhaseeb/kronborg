@@ -140,7 +140,7 @@ impl ProviderInput {
     /// Checks everything and gives the provider as it will be stored, without identifier and credential.
     fn checked(self, app: &App) -> Result<(Provider, Option<String>), Fail> {
         if !valid_slug(&self.slug) || self.name.trim().is_empty() {
-            return Err(bad("A provider needs a name and an identifier of lowercase letters, digits and hyphens."));
+            return Err(bad("A provider needs a name, and an identifier of lowercase letters, digits and hyphens, up to 40 characters."));
         }
         let url = app.egress.check(self.base_url.trim()).map_err(|e| bad(format!("Base URL: {e}.")))?;
         if url.query().is_some() || url.fragment().is_some() {
@@ -330,7 +330,7 @@ struct RouteInput {
 impl RouteInput {
     fn checked(self, providers: &[Provider]) -> Result<Route, Fail> {
         if !valid_slug(&self.slug) || self.name.trim().is_empty() {
-            return Err(bad("A route needs a name and an identifier of lowercase letters, digits and hyphens."));
+            return Err(bad("A route needs a name, and an identifier of lowercase letters, digits and hyphens, up to 40 characters."));
         }
         let mut ids: Vec<String> = vec![];
         for given in &self.providers {

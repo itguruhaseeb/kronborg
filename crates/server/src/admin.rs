@@ -1377,7 +1377,7 @@ async fn get_consumer(State(app): State<App>, _op: Operator, Path(id): Path<Stri
 
 fn check_consumer(c: &Consumer) -> Result<(), ApiError> {
     if !valid_slug(&c.slug) || c.name.trim().is_empty() {
-        return Err(bad("An agent needs a name and an identifier of lowercase letters, digits and hyphens."));
+        return Err(bad("An agent needs a name, and an identifier of lowercase letters, digits and hyphens, up to 40 characters."));
     }
     Ok(())
 }
