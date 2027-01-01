@@ -200,12 +200,14 @@ export function SignInSettings({ me }: { me: Me }) {
               <tbody>
                 {people.map((p) => {
                   const of = (sessions.data ?? []).filter((x) => x.person === p);
+                  // Sessions come newest first. One of them may have no name: show the newest name the person has.
+                  const named = of.find((x) => x.name)?.name;
                   return (
                     <tr key={p}>
                       <td>
-                        {of[0].name ? (
+                        {named ? (
                           <>
-                            <b><bdi>{of[0].name}</bdi></b> <small className="mono">{p}</small>
+                            <b><bdi>{named}</bdi></b> <small className="mono">{p}</small>
                           </>
                         ) : (
                           <b>{p}</b>
