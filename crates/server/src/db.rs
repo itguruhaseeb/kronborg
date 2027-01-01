@@ -287,6 +287,16 @@ impl Db {
         ])
         .await
         .context("cannot prepare the database")?;
+        // What the provider calls the person, for display only. The column came after the table. PostgreSQL adds
+        // it only where it is missing, as part of the prepared work. SQLite cannot say that, so there the refusal
+        // of a second time is expected.
+        if db.sqlite {
+            let _ = sqlx::query("ALTER TABLE sessions ADD COLUMN name TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
+        } else {
+            db.prepare(&["ALTER TABLE sessions ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''"])
+                .await
+                .context("cannot prepare the database")?;
+        }
         Ok(db)
     }
 
@@ -1311,6 +1321,8 @@ pub struct SessionRow {
     pub refresh: String,
     /// 0 while the session is open.
     pub ended_at: i64,
+    /// What the provider calls the person. For display only: nothing is decided or recorded by it.
+    pub name: String,
 }
 
 fn session_row(r: &sqlx::any::AnyRow) -> anyhow::Result<SessionRow> {
@@ -1327,16 +1339,24 @@ fn session_row(r: &sqlx::any::AnyRow) -> anyhow::Result<SessionRow> {
         renewing_until: r.try_get("renewing_until")?,
         refresh: r.try_get("refresh")?,
         ended_at: r.try_get("ended_at")?,
+        name: r.try_get("name")?,
     })
 }
 
 impl Db {
     /// A new session. It is stored only with the record of the sign-in, in one transaction (`Together::Session`).
     async fn session_insert(tx: &mut sqlx::Transaction<'_, sqlx::Any>, r: &SessionRow) -> anyhow::Result<()> {
-        let q = "INSERT INTO sessions (id, label, issuer, subject, roles, csrf, created_at, renew_at, hard_end, renewing_until, refresh, ended_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
+        let q = "INSERT INTO sessions (id, label, issuer, subject, roles, csrf, created_at, renew_at, hard_end, renewing_until, refresh, ended_at, name) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
         let q = sqlx::query(q).bind(&r.id).bind(&r.label).bind(&r.issuer).bind(&r.subject).bind(&r.roles).bind(&r.csrf).bind(r.created_at);
-        q.bind(r.renew_at).bind(r.hard_end).bind(r.renewing_until).bind(&r.refresh).bind(r.ended_at).execute(&mut **tx).await?;
+        q.bind(r.renew_at)
+            .bind(r.hard_end)
+            .bind(r.renewing_until)
+            .bind(&r.refresh)
+            .bind(r.ended_at)
+            .bind(&r.name)
+            .execute(&mut **tx)
+            .await?;
         Ok(())
     }
 

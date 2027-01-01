@@ -10,12 +10,12 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/me` | any | Who the token belongs to, and which issuers are trusted (`issuers`, `operator_issuer`). `through_provider` says whether the request came with a console session from [your provider](sign-in.md) |
+| `GET /api/me` | any | Who the token belongs to, and which issuers are trusted (`issuers`, `operator_issuer`). `through_provider` says whether the request came with a console session from [your provider](sign-in.md), and `name` is then what the provider calls the person, for display |
 | `GET /api/session/options` | none | What the console's sign-in page offers: `provider`, `issuer`, and `tokens`, which is false while operator tokens are switched off |
 | `GET /api/session/start?return_to=` | none | Sends the browser to the provider. `return_to` is a console address such as `/#/approvals`; anything else leads to the first page |
 | `GET /api/session/callback` | none | Where the provider sends the browser back. Gives the session cookie, or leads to the sign-in page with the reason |
 | `DELETE /api/session` | none | Signs the browser out. Answers `provider` with the provider's own sign-out address, where it publishes one |
-| `GET /api/sessions` | admin | The open console sessions from the provider: `person`, `issuer`, `subject`, `roles`, `since`, `until` |
+| `GET /api/sessions` | admin | The open console sessions from the provider: `person`, `name`, `issuer`, `subject`, `roles`, `since`, `until` |
 | `POST /api/sessions/end` | admin | Ends every session of `person`, such as `user:alice`. Answers `ended` with their number |
 | `GET /api/settings/operator-tokens` | admin | Whether operator tokens are taken (`allowed`), the `emergency` token that works now (name, first characters, when it was made; never the token), and `kept_on_at_start` |
 | `PUT /api/settings/operator-tokens` | admin | `{"allowed": false}` [switches operator tokens off](sign-in.md#switching-operator-tokens-off), except the emergency token. 403 unless the request comes with a console session from the provider. 409 while there is no emergency token that works, or while the gateway runs with `KRONBORG_OPERATOR_TOKENS_ON`. `{"allowed": true}` takes them again |

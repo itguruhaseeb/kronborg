@@ -99,7 +99,7 @@ jobs:
             --from-literal=database-url=postgres://kronborg:only-for-this-test@postgres/kronborg \
             --from-literal=master-key="$(openssl rand -base64 32)" --from-literal=bootstrap-token="$token"
           helm install kronborg deploy/helm/kronborg -f deploy/helm/ci/values.yaml --wait --timeout 180s
-          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/readyz
+          curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080/readyz
       - name: The end-to-end test passes against the cluster, through both replicas
         run: examples/orders/e2e.py --url http://127.0.0.1:8080 --token "$TOKEN" --api http://demo-api:9100 --api-direct http://127.0.0.1:9100
       - name: What the cluster says, when that failed
