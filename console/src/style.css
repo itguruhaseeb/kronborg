@@ -109,6 +109,8 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .danger.solid { background: light-dark(#b62324, #c93c3d); border-color: transparent; color: #fff; }
 .confirm { display: inline-flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 input:not([type="checkbox"]), select, textarea { min-width: 0; max-width: 100%; }
+/* A browser's own grey for the example in an empty field is too faint on a dark field (3.8 to 1). This is the grey of a note, 6 to 1 in light and 7 to 1 in dark. */
+::placeholder { color: var(--soft); opacity: 1; }
 /* In a table a field takes the room its column has. Left at the twenty characters a browser gives
    it, it made the table of rules wider than its panel, also on a wide screen. */
 td input:not([type="checkbox"]) { width: 100%; min-width: 5rem; }

@@ -24,10 +24,7 @@ const TABLES: &[&str] = &[
 
 /// Creates the tables. Not a migration: earlier versions never touch them, and still start on this database.
 pub async fn prepare(db: &Db) -> anyhow::Result<()> {
-    for q in TABLES {
-        sqlx::query(*q).execute(&db.pool).await.context("cannot prepare the database for the model gateway")?;
-    }
-    Ok(())
+    db.prepare(TABLES).await.context("cannot prepare the database for the model gateway")
 }
 
 /// The two tables of documents with an identifier.
