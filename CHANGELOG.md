@@ -61,6 +61,7 @@ Agents with an owner, and the controls that stop them.
   - The run page links a call that is held to its request under Approvals, and the agent page says what waits for approval.
   - The sample data has a mock model provider, the route `assistants` with a budget, and six named runs, four of which end in a call that waits for an approver.
   - With 100,000 audit records of one day the Overview answers in about a third of a second on SQLite and faster on PostgreSQL.
+- **A reviewer's decision and the next live revision.** A decision against a change at the source (a rejected revision from a check, or `keep-live`) ended whenever another revision went live, so the same content was put up for review again even when the new revision changed nothing. It now holds on when the new live revision has the same address, tools and reviewer's settings, the credential is sent in the same way, and the one who decided did not write the new revision. It is shown as that person's earlier decision (`kept_over.carried_to`, and `decision_taken_over` in the `revision.approve` record). In every other case it ends as before. A rejection of a revision that a check raised is now shown under `kept_over` too, with `how: "rejected"`. Decisions stored by 0.1, or rewritten by a 0.1 replica, are not taken over.
 
 ## 0.1.2, 2027-01-01
 
