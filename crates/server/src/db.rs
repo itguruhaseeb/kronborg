@@ -249,16 +249,12 @@ impl Db {
             .await
             .context("cannot connect to the database")?;
         sqlx::migrate!("./migrations").run(&pool).await.context("cannot migrate the database")?;
-        // Not a migration, so that 0.1.0 still starts on this database: its replicas keep running
-        // during an upgrade, and may have to restart. It never reads or writes this table.
-        sqlx::query(
+        let db = Self { pool, sqlite };
+        db.prepare(&[
+            // Not a migration, so that 0.1.0 still starts on this database: its replicas keep running
+            // during an upgrade, and may have to restart. It never reads or writes this table.
             "CREATE TABLE IF NOT EXISTS watches (service_id TEXT PRIMARY KEY REFERENCES services (id) ON DELETE CASCADE, doc TEXT NOT NULL)",
-        )
-        .execute(&pool)
-        .await
-        .context("cannot prepare the database")?;
-        // The same holds for these: earlier versions never touch them.
-        let later = [
+            // The same holds for these: earlier versions never touch them.
             "CREATE TABLE IF NOT EXISTS pauses (subject TEXT PRIMARY KEY, doc TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS replicas (id TEXT PRIMARY KEY, at BIGINT NOT NULL, doc TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS credential_changes (service_id TEXT PRIMARY KEY REFERENCES services (id) ON DELETE CASCADE, n BIGINT NOT NULL)",
@@ -286,13 +282,32 @@ impl Db {
              roles TEXT NOT NULL, csrf TEXT NOT NULL, created_at BIGINT NOT NULL, renew_at BIGINT NOT NULL, hard_end BIGINT NOT NULL, \
              renewing_until BIGINT NOT NULL, refresh TEXT NOT NULL, ended_at BIGINT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS sessions_label ON sessions (label)",
-            // 1 while operator tokens are refused, except the first administrator's.
+            // 1 while operator tokens are refused, except an emergency token.
             "INSERT INTO meta (name, value) VALUES ('tokens_off', 0) ON CONFLICT (name) DO NOTHING",
-        ];
-        for q in later {
-            sqlx::query(q).execute(&pool).await.context("cannot prepare the database")?;
+        ])
+        .await
+        .context("cannot prepare the database")?;
+        Ok(db)
+    }
+
+    /// Runs the statements that create what is not a migration, as one piece of work.
+    ///
+    /// Replicas start together: a chart is installed, a node comes back. On PostgreSQL two of them
+    /// can both find a table missing and both create it, and the second one fails, although the
+    /// statement says IF NOT EXISTS. So one replica at a time prepares. The lock belongs to the
+    /// transaction and ends with it, also when the replica dies in the middle. An earlier version
+    /// beside this one takes no lock, and needs none: on a database that it can start on, these
+    /// tables are either its own and there, or not its own.
+    pub async fn prepare(&self, statements: &[&'static str]) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        if !self.sqlite {
+            sqlx::query("SELECT pg_advisory_xact_lock(4120340027001)::text").execute(&mut *tx).await?;
         }
-        Ok(Self { pool, sqlite })
+        for q in statements {
+            sqlx::query(*q).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn epoch(&self) -> anyhow::Result<i64> {

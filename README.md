@@ -58,7 +58,7 @@ EOF
 docker compose --profile demo up -d
 ```
 
-This pulls the released image, about 21 MB for amd64 or arm64, and starts two gateway replicas behind nginx, PostgreSQL and a sample order API. To run the code you cloned instead of the latest release, add `--build`. The first build takes a few minutes.
+This pulls the released image, about 23 MB for amd64 or arm64, and starts two gateway replicas behind nginx, PostgreSQL and a sample order API. To run the code you cloned instead of the latest release, add `--build`. The first build takes a few minutes.
 
 Fill it with sample data, then sign in at <http://localhost:8080> with the bootstrap token from `.env`:
 
