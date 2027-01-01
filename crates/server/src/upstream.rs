@@ -6,12 +6,13 @@ use crate::state::{App, LiveService, Person};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use kronborg_compiler::{Binding, Location, ParamBinding, Tool};
+use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, RequestBuilder};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -407,22 +408,22 @@ async fn exchange(
     if status.is_server_error() || status.as_u16() == 429 {
         return Err(down(format!("HTTP {}", status.as_u16())));
     }
-    let said = v["error"].as_str().unwrap_or_default();
-    // What the provider says is quoted in part. It can name a policy, and the call's error is masked like a result.
-    let why: String = v["error_description"].as_str().unwrap_or_default().chars().take(200).collect();
+    // What the provider says about a refusal is text from outside: cut, cleaned and quoted before anybody reads it.
+    let basic = STANDARD.encode(format!("{}:{}", encode(client_id), encode(secret)));
+    let (said, why) = provider_words(&v, &[person.token(), secret, &basic]);
     if said == "invalid_client" || said == "unauthorized_client" {
         // The provider refused the gateway itself, not the caller: that is for an operator. Keycloak answers this
         // for a wrong secret and also for an audience it does not know, so its own words are passed on.
-        let said = if why.is_empty() { said.to_string() } else { format!("{said}: {why}") };
+        let said = if why.is_empty() { said } else { format!("{said}: \"{why}\"") };
         return Err(UpstreamError::Config(format!(
             "the identity provider refused the gateway as a client ({said}). Check the client ID, the client secret and the audience of this service."
         )));
     }
     let Some(token) = v["access_token"].as_str().filter(|t| status.is_success() && !t.is_empty()) else {
-        let why = match (said, why.as_str()) {
+        let why = match (said.as_str(), why.as_str()) {
             ("", _) => format!("the identity provider answered HTTP {}.", status.as_u16()),
             (e, "") => format!("the identity provider said {e}."),
-            (e, d) => format!("the identity provider said {e}: {d}"),
+            (e, d) => format!("the identity provider said {e}: \"{d}\""),
         };
         return Err(UpstreamError::Identity(why));
     };
@@ -442,6 +443,45 @@ async fn exchange(
     // Kept until 30 seconds before it runs out, for 5 seconds at least, and never longer than it is good for.
     kept.insert(key, (got.clone(), Instant::now() + Duration::from_secs(ttl.saturating_sub(30).max(5).min(ttl))));
     Ok(got)
+}
+
+/// The most characters of an identity provider's own words that are passed on.
+const PROVIDER_WORDS_MOST: usize = 300;
+
+/// A run of characters that is long enough to be a token or a key, whatever it is.
+static TOKEN_SHAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_+=~-]{32,}").expect("static pattern"));
+
+/// The error code and the description in an identity provider's refusal, made safe to show.
+///
+/// They are text from outside. A provider may repeat in them what it was sent, so everything in
+/// `never` (the caller's token, the client secret) is taken out first, then whatever has the shape
+/// of a credential, then any long run without a space. Control characters and quotation marks
+/// go, and what is left is cut. The code is one of a few plain words (RFC 6749, 5.2).
+fn provider_words(v: &Value, never: &[&str]) -> (String, String) {
+    let code: String = v["error"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(60)
+        .collect();
+    let code = TOKEN_SHAPED.replace_all(&code, "[redacted]").into_owned();
+    let mut words = v["error_description"].as_str().unwrap_or_default().to_string();
+    for secret in never.iter().filter(|s| !s.is_empty()) {
+        words = words.replace(secret, "[redacted]");
+    }
+    let words = crate::redact::Redactor::new(&[kronborg_compiler::DataClass::Credential]).text(&words);
+    let words = TOKEN_SHAPED.replace_all(&words, "[redacted]");
+    let words: String = words
+        .chars()
+        .map(|c| match c {
+            c if c.is_control() => ' ',
+            '"' => '\'',
+            c => c,
+        })
+        .take(PROVIDER_WORDS_MOST)
+        .collect();
+    (code, words.trim().to_string())
 }
 
 /// The `sub` that a token names, where the token is a JWT. Nothing is verified: the API verifies

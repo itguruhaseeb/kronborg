@@ -309,6 +309,54 @@ async fn a_token_of_another_issuer_goes_nowhere() {
     assert_eq!(refused[0]["detail"]["identity"], json!({ "mode": "token_exchange" }));
 }
 
+/// What an identity provider says about a refusal is text from outside. It is shown cut and quoted,
+/// and without anything that is a token or a secret or has the shape of one, also where the provider
+/// repeats what it was sent.
+#[tokio::test]
+async fn the_identity_providers_words_carry_no_token() {
+    let idp = issuer().await;
+    let g = start_with(&["--oidc-issuers", &idp.url]).await;
+    let (seen, base) = stand_ins().await;
+    ready(&g, &base, json!({})).await;
+    let alice = person(&idp, &g, "alice", json!({}));
+    let another = for_the_api("somebody", 99).replace("made-by-the-stand-in", "c2lnbmF0dXJlLW9mLWFub3RoZXItdG9rZW4");
+    let opaque = "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a3928";
+    // A key of a kind the gateway knows by its shape, too short to be caught as a long run. It is the example key of AWS's own documents.
+    let short = "AKIAIOSFODNN7EXAMPLE";
+    let sent = STANDARD.encode(format!("{CLIENT}:{SECRET}"));
+    let long = format!(
+        "The token {alice} is not allowed here.\nClient secret {SECRET} or header {sent} or token {another} or key {opaque} or {short} \"quoted\" {}",
+        "and more words ".repeat(200)
+    );
+    let code = format!("invalid_grant {alice} {}", "x".repeat(500));
+    for (error, outcome) in [(code.as_str(), "identity_refused"), ("invalid_client", "misconfigured")] {
+        *seen.answer.lock().unwrap() = Some((400, json!({ "error": error, "error_description": long })));
+        let r = tool(&g, &alice, "who_whoami", json!({})).await;
+        assert_eq!(r["isError"], true, "{r}");
+        flush(&g.app).await;
+        let records = g.audit(&format!("outcome={outcome}")).await;
+        assert_eq!(records.len(), 1, "{outcome}: {records:?}");
+        for shown in [r.to_string(), Value::from(records).to_string()] {
+            for secret in [alice.as_str(), SECRET, sent.as_str(), another.as_str(), opaque, short] {
+                assert!(!shown.contains(secret), "{outcome}: {secret} is shown:\n{shown}");
+            }
+            // Not in pieces either: no part of the caller's token, and no long run of anything.
+            for part in alice.split('.') {
+                assert!(!shown.contains(part), "{outcome}: a part of the caller's token is shown:\n{shown}");
+            }
+            assert!(!shown.contains(&"x".repeat(61)), "{outcome}: the error code is not cut:\n{shown}");
+        }
+        // The words are there, as a quoted value of 300 characters at most, on one line.
+        let said = text(&r);
+        assert!(said.contains("The token [redacted] is not allowed here. Client secret [redacted]"), "{said}");
+        assert!(said.contains("'quoted'"), "{said}");
+        let quoted = said.split('"').nth(1).expect("the provider's words are quoted");
+        assert!(quoted.chars().count() <= 300 && quoted.chars().count() > 200, "{} characters: {said}", quoted.chars().count());
+        assert!(!quoted.contains('\n'), "{said}");
+    }
+    assert_eq!(seen.api.lock().unwrap().len(), 0);
+}
+
 /// A call that waits for an approver runs later, in a request of its caller. It runs as that caller, with
 /// the token the caller holds then, and an approval given to one person runs nothing for another.
 #[tokio::test]
@@ -422,7 +470,7 @@ async fn what_the_identity_provider_refuses_is_not_sent() {
             400,
             json!({ "error": "invalid_client", "error_description": "Audience not found" }),
             "misconfigured",
-            "invalid_client: Audience not found",
+            "invalid_client: \"Audience not found\"",
         ),
         (503, json!({}), "identity_unavailable", "Try again shortly"),
         (429, json!({}), "identity_unavailable", "Try again shortly"),
