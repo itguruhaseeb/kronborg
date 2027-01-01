@@ -10,7 +10,7 @@
 //! never written to the log, the audit log or a notice.
 
 use crate::admin::{Api, ApiError, bad, conflict, missing, need};
-use crate::audit::Event;
+use crate::audit::{Event, Stored, Together};
 use crate::auth::{self, Operator};
 use crate::db::{ApprovalRow, Requested};
 use crate::domain::*;
@@ -86,9 +86,17 @@ pub struct Request {
     pub decided_at: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
-    /// The approver had issued an active key of the calling agent. Possible only without two-person review.
+    /// The approver had issued a key of the calling agent: the one that asked, or one that was
+    /// active when they decided. Possible only without two-person review.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_key_issuer: bool,
+    /// The agent's key that the asking call came with, and the operator who issued that key. The
+    /// request keeps both, whatever happens to the key afterwards: whoever held the key that asked
+    /// does not become somebody else by revoking it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_issuer: Option<String>,
 }
 
 fn read(row: &ApprovalRow) -> anyhow::Result<Request> {
@@ -112,6 +120,17 @@ fn who(caller: &Caller) -> &str {
 /// same to the gateway, so an approval given to one would be an approval given to all of them.
 pub fn can_ask(caller: &Caller) -> bool {
     caller.label != "anonymous"
+}
+
+/// The operator who issued a key, as the key says or, for a key from before 0.2, as the audit log
+/// does. `None` where nobody is on record, as for the key that a gateway is set up with.
+async fn issuer_of(app: &App, key: &str) -> anyhow::Result<Option<String>> {
+    let snap = app.snap();
+    if let Some(by) = snap.credentials.values().find(|c| c.id == key).and_then(|c| c.issued_by.clone()) {
+        return Ok(Some(by));
+    }
+    let records = app.db.audit_of("key.create").await?;
+    Ok(records.iter().find(|r| r.detail["key"].as_str() == Some(key)).map(|r| r.actor.clone()))
 }
 
 /// What a request is bound to. A change to any of it makes an approval worthless.
@@ -178,6 +197,12 @@ pub enum Look {
         id: String,
         note: String,
     },
+    /// The call is approved, by the operator who issued the key it now comes with. With
+    /// two-person review that is one person asking and approving, so it does not run through
+    /// this key. The approval stays for a call through a key of somebody else.
+    OwnKey {
+        id: String,
+    },
     /// The caller has as many open requests as it may have.
     Full,
     /// The arguments are larger than a person is asked to read. The number is their size.
@@ -209,6 +234,16 @@ pub async fn look(app: &App, server: &LiveServer, caller: &Caller, tool: &Expose
             }
             let id = new_id("apr");
             let (effect, effect_text) = effect_text(tool);
+            let key_issuer = match &caller.key {
+                Some(key) => match issuer_of(app, key).await {
+                    Ok(by) => by,
+                    Err(e) => {
+                        tracing::error!(error = %format!("{e:#}"), "cannot read who issued the key of a call that needs an approval");
+                        return Look::Unavailable;
+                    }
+                },
+                None => None,
+            };
             let doc = Request {
                 caller: caller.label.clone(),
                 agent_id: who(caller).strip_prefix("agent:").map(String::from),
@@ -232,6 +267,8 @@ pub async fn look(app: &App, server: &LiveServer, caller: &Caller, tool: &Expose
                 decided_at: None,
                 note: String::new(),
                 by_key_issuer: false,
+                key: caller.key.clone(),
+                key_issuer,
             };
             let row = ApprovalRow {
                 // Kept in the order the call gave them, which is the order an approver reads them in.
@@ -271,13 +308,31 @@ pub async fn look(app: &App, server: &LiveServer, caller: &Caller, tool: &Expose
         if row.status == "waiting" {
             return Look::Waiting { id: row.id, expires_at: row.expires_at, created };
         }
-        // Approved. Of all the calls that come for it, on all replicas, one gets it.
+        // Approved. Whoever approved it may since have issued this agent a key, which they hold or
+        // may hold. A call through that key is theirs as far as the gateway can tell.
+        let doc = read(&row).ok();
+        let by = doc.as_ref().and_then(|d| d.decided_by.clone()).unwrap_or_default();
+        let mut by_key_issuer = doc.is_some_and(|d| d.by_key_issuer);
+        if let Some(key) = &caller.key {
+            let issuer = match issuer_of(app, key).await {
+                Ok(issuer) => issuer,
+                Err(e) => {
+                    tracing::error!(error = %format!("{e:#}"), "cannot read who issued the key that an approval is used with");
+                    return Look::Unavailable;
+                }
+            };
+            if issuer.is_some_and(|i| auth::same_person(&i, &by)) {
+                if app.config.two_person_review {
+                    return Look::OwnKey { id: row.id };
+                }
+                by_key_issuer = true;
+            }
+        }
+        // Of all the calls that come for it, on all replicas, one gets it.
         match app.db.use_approval(&row.id, now).await {
             Ok(true) => {
                 app.metrics.approvals.with_label_values(&["used"]).inc();
-                let doc = read(&row).ok();
-                let by = doc.as_ref().and_then(|d| d.decided_by.clone()).unwrap_or_default();
-                return Look::Run(Granted { id: row.id, by, by_key_issuer: doc.is_some_and(|d| d.by_key_issuer) });
+                return Look::Run(Granted { id: row.id, by, by_key_issuer });
             }
             Ok(false) => continue,
             Err(e) => {
@@ -295,10 +350,13 @@ pub enum Waited {
     /// Nobody decided in time, or this replica holds enough calls of this caller open already.
     NotYet,
     Stopped(Stopped),
+    /// The key that the call came with was revoked meanwhile, or its agent was removed or turned off.
+    Gone,
 }
 
-/// Holds a call open until its request is decided, `until` has come, or an operator stops the
-/// caller. It uses no database connection: it waits on what this replica hears of decisions.
+/// Holds a call open until its request is decided, `until` has come, an operator stops the
+/// caller, or the caller's key is no longer good. It uses no database connection: it waits on
+/// what this replica hears of decisions.
 ///
 /// `heard` must have been subscribed before the request was read, so that a decision between the
 /// reading and this wait is not missed.
@@ -318,6 +376,7 @@ pub async fn wait(
             changed = heard.changed() => if changed.is_err() { return Waited::NotYet },
             _ = tokio::time::sleep_until(until) => return Waited::NotYet,
             stop = app.until_stopped(caller) => return Waited::Stopped(stop),
+            _ = app.until_gone(caller) => return Waited::Gone,
             _ = app.shutdown.cancelled() => return Waited::NotYet,
         }
     }
@@ -352,14 +411,11 @@ fn belongs(detail: &mut Value, doc: &Request) {
     }
 }
 
-/// Ends a request whose time is over, and records that, once.
+/// Ends a request whose time is over, and records that, once: the end and its record are one
+/// write, made by whichever replica gets to the request first.
 async fn expire(app: &App, row: &ApprovalRow, now: i64) {
-    // The place in the log comes first: without one the request stays as it is until there is one.
+    // Without a place in the log the request stays as it is until there is one.
     let Ok(slot) = app.audit.reserve().await else { return };
-    if !matches!(app.db.expire_approval(&row.id, now).await, Ok(true)) {
-        return;
-    }
-    app.metrics.approvals.with_label_values(&["expired"]).inc();
     let doc = read(row).ok();
     let target = doc.as_ref().map(|d| format!("{}/{}", d.server, d.tool)).unwrap_or_default();
     let mut detail = json!({ "approval": { "id": row.id }, "caller": doc.as_ref().map(|d| d.caller.as_str()), "was": row.status,
@@ -367,7 +423,12 @@ async fn expire(app: &App, row: &ApprovalRow, now: i64) {
     if let Some(doc) = &doc {
         belongs(&mut detail, doc);
     }
-    slot.fill(Event { kind: "system", actor: "gateway".into(), action: "approval.expire".into(), target, outcome: "ok".into(), detail });
+    let record = Event { kind: "system", actor: "gateway".into(), action: "approval.expire".into(), target, outcome: "ok".into(), detail };
+    // A call may be what found the request overdue, and it does not wait long for the database.
+    let ended = tokio::time::timeout(Duration::from_secs(2), slot.fill_with(record, Together::Expiry { id: row.id.clone(), now })).await;
+    if let Ok(Ok(Stored::Yes)) = ended {
+        app.metrics.approvals.with_label_values(&["expired"]).inc();
+    }
 }
 
 /// Ends the requests whose time is over and forgets the ones that ended long ago. Every replica
@@ -465,8 +526,10 @@ pub fn router() -> Router<App> {
 /// Why this operator may not approve a request, if that is so, and whether they issued a key of the agent.
 ///
 /// Nobody approves their own call: a person who is the caller never does. An operator who issued
-/// an active key of the calling agent holds that key, or may, so with two-person review they do
-/// not approve its calls either. Without it there may be nobody else, so they do, and it is marked.
+/// the key that the call came with, or a key of the calling agent that is active now, holds that
+/// key, or may, so with two-person review they do not approve its calls either. Revoking the key
+/// afterwards changes nothing about who asked. Without two-person review there may be nobody
+/// else, so they do approve, and it is marked.
 async fn standing(app: &App, op: &Operator, doc: &Request, thorough: bool) -> Result<(Option<String>, bool), ApiError> {
     if auth::same_person(&doc.caller, &op.label) {
         return Ok((Some("This is your own call. Nobody approves their own call, so another approver has to decide.".into()), false));
@@ -478,7 +541,8 @@ async fn standing(app: &App, op: &Operator, doc: &Request, thorough: bool) -> Re
         .values()
         .filter(|k| k.active() && matches!(&k.holder, Holder::Consumer { consumer_id } if consumer_id == agent))
         .collect();
-    let mut issued = keys.iter().filter_map(|k| k.issued_by.as_deref()).any(|by| auth::same_person(by, &op.label));
+    let asked = doc.key_issuer.as_deref().is_some_and(|by| auth::same_person(by, &op.label));
+    let mut issued = asked || keys.iter().filter_map(|k| k.issued_by.as_deref()).any(|by| auth::same_person(by, &op.label));
     if !issued && thorough && keys.iter().any(|k| k.issued_by.is_none()) {
         // A key from before 0.2 does not say who issued it. The audit log does.
         let unnamed: HashSet<&str> = keys.iter().filter(|k| k.issued_by.is_none()).map(|k| k.id.as_str()).collect();
@@ -487,10 +551,24 @@ async fn standing(app: &App, op: &Operator, doc: &Request, thorough: bool) -> Re
             records.iter().any(|r| r.detail["key"].as_str().is_some_and(|k| unnamed.contains(k)) && auth::same_person(&r.actor, &op.label));
     }
     if issued && app.config.two_person_review {
-        let why = "You issued a key of this agent, and two-person review is on, so another approver has to decide.";
+        let why = if asked {
+            "You issued the key that this call came with, and two-person review is on, so another approver has to decide."
+        } else {
+            "You issued a key of this agent, and two-person review is on, so another approver has to decide."
+        };
         return Ok((Some(why.into()), true));
     }
     Ok((None, issued))
+}
+
+/// What an approver is told about a request whose agent is gone.
+const AGENT_GONE: &str = "The agent that made this call was removed or turned off, so an approval could not run it. \
+                          Refuse the request, or let it expire.";
+
+/// Whether the agent that asked is no longer there, or is turned off. None of its keys is good then.
+fn agent_gone(app: &App, doc: &Request) -> bool {
+    let snap = app.snap();
+    doc.agent_id.as_ref().is_some_and(|id| snap.consumers.get(id).is_none_or(|a| a.disabled))
 }
 
 /// A request as the API shows it. The values of the arguments are for approvers only.
@@ -520,10 +598,12 @@ async fn view(app: &App, op: &Operator, row: &ApprovalRow, whole: bool) -> Resul
     });
     if status == "waiting" {
         // The page of one request asks as thoroughly as the decision will. The list does not read the log for each line.
-        let (why_not, issued) = if op.has(Role::Approver) {
-            standing(app, op, &doc, whole).await?
-        } else {
+        let (why_not, issued) = if !op.has(Role::Approver) {
             (Some("Deciding needs the approver role.".to_string()), false)
+        } else if agent_gone(app, &doc) {
+            (Some(AGENT_GONE.to_string()), false)
+        } else {
+            standing(app, op, &doc, whole).await?
         };
         (v["may_approve"], v["why_not"], v["issued_key"]) = (why_not.is_none().into(), json!(why_not), issued.into());
         v["may_refuse"] = op.has(Role::Approver).into();
@@ -595,6 +675,9 @@ async fn decide(app: &App, op: &Operator, id: &str, approve: bool, b: Decision) 
         return Err(bad("The note can have up to 500 characters."));
     }
     if approve {
+        if agent_gone(app, &doc) {
+            return Err(conflict(AGENT_GONE));
+        }
         let (why_not, issued) = standing(app, op, &doc, true).await?;
         if let Some(why) = why_not {
             return Err(ApiError(StatusCode::FORBIDDEN, why));
@@ -613,23 +696,42 @@ async fn decide(app: &App, op: &Operator, id: &str, approve: bool, b: Decision) 
         doc.by_key_issuer = issued;
     }
     (doc.decided_by, doc.decided_at, doc.note) = (Some(op.label.clone()), Some(at(now)), note.to_string());
-    // The place in the log comes first: nobody's call is approved without a record of who did it.
     let slot = app.audit.reserve().await?;
-    let stored = serde_json::to_string(&doc).expect("a plain struct");
-    if !app.db.decide_approval(&row.id, approve, &stored, now, now + DECISION_SECONDS).await? {
-        return Err(decided_already(&find(app, id).await?, now));
-    }
     let mut detail = json!({ "approval": { "id": row.id }, "caller": doc.caller, "arguments_digest": doc.arguments_digest,
                              "note": doc.note, "digest": doc.digest, "by_key_issuer": doc.by_key_issuer });
     belongs(&mut detail, &doc);
-    slot.fill(Event {
+    let record = Event {
         kind: "admin",
         actor: op.label.clone(),
         action: if approve { "approval.approve" } else { "approval.refuse" }.into(),
         target: format!("{}/{}", doc.server, doc.tool),
         outcome: "ok".into(),
         detail,
-    });
+    };
+    // The decision and its record are stored together or not at all. A call on another replica
+    // can use an approval the moment it is stored, and then its record is there too: nobody's
+    // call runs on an approval that the log does not know of.
+    let decision = Together::Decision {
+        id: row.id.clone(),
+        approve,
+        doc: serde_json::to_string(&doc).expect("a plain struct"),
+        now,
+        until: now + DECISION_SECONDS,
+    };
+    // The writer finds out what became of a write that the database did not confirm, however
+    // long that takes. The approver is not kept waiting for it.
+    match tokio::time::timeout(Duration::from_secs(10), slot.fill_with(record, decision)).await {
+        Ok(Ok(Stored::Yes)) => {}
+        Ok(Ok(Stored::NoLonger)) => return Err(decided_already(&find(app, id).await?, now)),
+        Ok(Ok(Stored::Failed) | Err(_)) => {
+            let why = "The decision could not be written together with its audit record, so it was not stored. Try again shortly.";
+            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, why.into()));
+        }
+        Err(_) => {
+            let why = "The database did not confirm the decision within 10 seconds. Reload this request to see whether it was stored.";
+            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, why.into()));
+        }
+    }
     app.metrics.approvals.with_label_values(&[if approve { "approved" } else { "refused" }]).inc();
     // A call held open on this replica goes on now. The others hear of it from the database.
     app.note_decided(&row.id);

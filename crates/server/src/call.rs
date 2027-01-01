@@ -41,6 +41,9 @@ pub enum Outcome {
     Unavailable(&'static str),
 }
 
+/// What a held call is told when its key stopped being good while it waited.
+const KEY_GONE: &str = "The key that this call came with was revoked while the call waited for its approval, or its agent was removed \
+                        or turned off. The call was not run.";
 const CONFIRM_KEY: &str = "confirm";
 const CONFIRM_SECONDS: i64 = 300;
 
@@ -325,6 +328,14 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
                         rec.detail["approval"] = json!({ "id": id });
                         return rec.done("approval_refused", approvals::refused(&id, &note)).await;
                     }
+                    Look::OwnKey { id } => {
+                        rec.detail["approval"] = json!({ "id": id });
+                        stop!(
+                            "approval_by_key_issuer",
+                            "This call is approved, but by the person who issued the key it came with, and two-person review is on. \
+                             Nobody approves their own call, so it was not run through this key."
+                        )
+                    }
                     Look::Full => stop!(
                         "approval_inbox_full",
                         format!(
@@ -350,17 +361,20 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
                         // A decision and a stop can arrive together, and then the stop holds: the
                         // approval is not used up. A replica that no longer knows whether it is
                         // current does not go on either, as it would take no new call.
+                        // The same holds for the key that the call came with: revoked while the
+                        // call waited, it runs nothing, whatever an approver says afterwards.
                         let waited = match waited {
                             Waited::Decided => match app.stopped(rq.caller) {
                                 Some(stop) => Waited::Stopped(stop),
                                 None if app.stale() => Waited::NotYet,
+                                None if !app.admits_still(rq.caller) => Waited::Gone,
                                 None => Waited::Decided,
                             },
                             other => other,
                         };
                         match waited {
                             Waited::NotYet => return Outcome::Result(approvals::waiting(&id, expires_at)),
-                            Waited::Decided | Waited::Stopped(_) if !rec.go_on().await => {
+                            Waited::Decided | Waited::Stopped(_) | Waited::Gone if !rec.go_on().await => {
                                 return Outcome::Unavailable("The audit log is unavailable, so calls are paused.");
                             }
                             Waited::Decided => {}
@@ -368,14 +382,19 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
                                 rec.detail["stopped"] = stop.scope().into();
                                 stop!("paused", stop.message())
                             }
+                            Waited::Gone => stop!("key_revoked", KEY_GONE),
                         }
                     }
                 }
             };
             rec.detail["confirmed"] = true.into();
             rec.detail["approval"] = json!({ "id": granted.id, "by": granted.by, "by_key_issuer": granted.by_key_issuer });
-            // The call may have waited. What it was approved for has to be what is served now: the
-            // same definition, on a server that still lets this caller use it.
+            // The call may have waited. Its key has to be good still, and what it was approved for
+            // has to be what is served now: the same definition, on a server that still lets this
+            // caller use it.
+            if !app.admits_still(rq.caller) {
+                stop!("key_revoked", KEY_GONE)
+            }
             let snap = app.snap();
             let now_served = snap.servers.get(&rq.server.server.slug);
             let same = now_served

@@ -183,7 +183,7 @@ async fn serve(app: &App, slug: &str, headers: &HeaderMap, body: &[u8]) -> Respo
     let server = snap.servers.get(slug).cloned();
     let token = auth::bearer(headers);
     let caller = match (&server, token) {
-        (Some(s), None) if s.is_public() => Caller { label: "anonymous".into(), subjects: vec!["public".into()], daily_quota: 0 },
+        (Some(s), None) if s.is_public() => Caller { label: "anonymous".into(), subjects: vec!["public".into()], ..Default::default() },
         _ => match auth::caller(&app.config, &app.oidc, &snap, slug, token).await {
             Ok(c) => c,
             Err(e) => {
@@ -510,7 +510,7 @@ fn listen(app: App, slug: String, token: Option<String>, ctx: Ctx<'_>, id: Value
             let snap = app.snap();
             let Some(server) = snap.servers.get(&slug) else { break };
             let caller = match &token {
-                None => Caller { label: "anonymous".into(), subjects: vec!["public".into()], daily_quota: 0 },
+                None => Caller { label: "anonymous".into(), subjects: vec!["public".into()], ..Default::default() },
                 Some(t) => match auth::caller(&app.config, &app.oidc, &snap, &slug, Some(t)).await {
                     Ok(c) => c,
                     Err(_) => break,

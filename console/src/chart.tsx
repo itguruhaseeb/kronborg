@@ -9,7 +9,7 @@ const SERIES = [
 ] as const;
 type Key = (typeof SERIES)[number]["key"];
 
-const STOPPED = ["denied", "unknown_tool", "invalid_arguments", "rate_limited", "quota_exceeded", "quota_unavailable", "declined", "paused"];
+const STOPPED = ["denied", "unknown_tool", "invalid_arguments", "rate_limited", "quota_exceeded", "quota_unavailable", "declined", "paused", "key_revoked"];
 /** A call that waits for a person, or that a person refused, never reached the API: the gateway stopped it. */
 const asked = (outcome: string) => outcome.startsWith("confirmation_") || outcome.startsWith("approval_") || outcome === "waiting_for_approval";
 const group = (outcome: string): Key => (outcome === "ok" ? "ok" : STOPPED.includes(outcome) || asked(outcome) ? "stopped" : "failed");

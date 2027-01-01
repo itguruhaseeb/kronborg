@@ -289,7 +289,7 @@ pub async fn caller_at(
     let Some(token) = token else { return Err(AuthError::Missing) };
     if token.starts_with("kbk_") {
         let c = snap.credentials.get(&token_hash(token)).filter(|c| c.active());
-        let Some(Credential { holder: Holder::Consumer { consumer_id }, .. }) = c else {
+        let Some(Credential { id: key, holder: Holder::Consumer { consumer_id }, .. }) = c else {
             return Err(AuthError::Invalid("the API key is unknown, expired or revoked".into()));
         };
         let consumer =
@@ -298,6 +298,7 @@ pub async fn caller_at(
             label: format!("consumer:{}", consumer.slug),
             subjects: vec![format!("agent:{}", consumer.id), format!("consumer:{}", consumer.id), "authenticated".into(), "public".into()],
             daily_quota: consumer.daily_quota,
+            key: Some(key.clone()),
         });
     }
     let base = cfg.public_url();
@@ -314,7 +315,7 @@ pub async fn caller_at(
     let label = subjects[0].clone();
     subjects.extend(["authenticated".into(), "public".into()]);
     subjects.extend(groups(&claims[&cfg.oidc_groups_claim]).iter().flat_map(|g| names(cfg, "group", issuer, g)));
-    Ok(Caller { label, subjects, daily_quota: 0 })
+    Ok(Caller { label, subjects, daily_quota: 0, key: None })
 }
 
 /// Group names may contain spaces, so a lone string is one group.
