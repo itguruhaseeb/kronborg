@@ -27,4 +27,5 @@ pub mod runs;
 pub mod search;
 pub mod show;
 pub mod state;
+pub mod undo;
 pub mod upstream;

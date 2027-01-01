@@ -2,8 +2,9 @@
 """End-to-end test: a running gateway, the sample order API, and an agent's view of both.
 
 It does what a team does in its first week: register an API, review it, publish it, connect
-clients, make calls that should work and calls that should not, change the API behind the
-gateway's back, and read the audit log. After each step it looks at the sample API directly,
+clients, make calls that should work and calls that should not, run one agent's job with a
+model, an approval, a budget and a stop, change the API behind the gateway's back, and read
+the audit log. After each step it looks at the sample API directly,
 so a pass means the thing happened (or did not happen) upstream, not that the gateway said so.
 
     make e2e                             # starts everything, runs this, stops everything
@@ -24,6 +25,7 @@ import json
 import pathlib
 import secrets
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -168,7 +170,7 @@ def order(order_id):
 run = secrets.token_hex(3)
 slug = f"orders-{run}"
 T = lambda name: f"orders_{run}_{name}"  # noqa: E731  the name agents see
-made = {"servers": [], "consumers": [], "services": [], "operators": []}
+made = {"servers": [], "consumers": [], "services": [], "operators": [], "routes": [], "providers": []}
 
 
 def server(name, **body):
@@ -412,6 +414,137 @@ def main():
           bool(asked_here) and "declined" in text(result) and order(second) is not None, f"{asked_here} {error or result}"[:300])
     as_approver("POST", f"/approvals/{asked_here}/refuse", {"note": "The end-to-end test tidies up"})
 
+    section("One job from beginning to end: a model, tools, an approval, the budget and a stop")
+    # What the release has to show in five minutes: an agent asks a model, reads an order, asks for something
+    # that cannot be undone, waits while another person approves it, runs into its budget, and is stopped.
+    # Every request carries one run name, and the run's page has all of it in order.
+    story_id, story = consumer("story")
+    caller = f"consumer:story-{run}"
+    provider = api("POST", "/model-providers", {"slug": f"mock-{run}", "name": "E2E mock provider", "format": "openai", "base_url": f"{args.api.rstrip('/')}/mock/openai/v1",
+                                                 "models": ["mock-small"], "secret": "mock-provider-key", "prices": {"mock-small": {"input": 0.15, "output": 0.6}}})
+    made["providers"].append(provider["id"])
+    route = api("POST", "/model-routes", {"slug": f"llm-{run}", "name": "E2E models", "providers": [provider["id"]],
+                                          "access": [{"subject": f"agent:{story_id}", "models": ["mock-small"]}]})
+    made["routes"].append(route["id"])
+    desk = server("desk", confirm_by="inbox", approval_wait_seconds=20, members=[{"service_id": svc["id"]}], access=[{"subject": f"agent:{story_id}", "max_risk": "destructive"}])
+    settle()
+    job = {"X-Kronborg-Run": f"job-{run}"}
+
+    def ask(question):
+        """One request to the model through the gateway. Returns (status, answer)."""
+        status, _, v = http("POST", f"{URL}/models/llm-{run}/v1/chat/completions", {"model": "mock-small", "messages": [{"role": "user", "content": question}]}, job, story)
+        return status, v
+
+    def use(name, arguments):
+        """One tool call of the job. Returns (result, error, seconds it took)."""
+        meta = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": {"name": "e2e", "version": "1"}}
+        began = time.monotonic()
+        _, _, v = http("POST", f"{URL}/mcp/{desk}", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments, "_meta": meta}},
+                       {"MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/call", "Mcp-Name": name, **job}, story)
+        return v.get("result"), v.get("error"), time.monotonic() - began
+
+    def held(name, arguments):
+        """Sends a call that the gateway holds, and waits until its request is in the inbox. Returns (thread, answer, request id)."""
+        answer = []
+        thread = threading.Thread(target=lambda: answer.append(use(name, arguments)))
+        thread.start()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            found = [r["id"] for r in as_approver("GET", "/approvals")[1].get("waiting", []) if r["caller"] == caller and r["tool"] == name]
+            if found:
+                return thread, answer, found[0]
+            time.sleep(0.2)
+        thread.join()
+        return thread, answer, None
+
+    mock = lambda: len(demo("GET", "/mock/state")["requests"])  # noqa: E731
+    reached = mock()
+    status, v = ask("A customer writes that an order arrived broken. What do I look up?")
+    seen = demo("GET", "/mock/state")["requests"]
+    check("the agent's question reaches the model provider with the provider's key, not the agent's",
+          status == 200 and v["choices"][0]["message"]["content"] and len(seen) == reached + 1 and seen[-1]["credential"] == "the mock's", f"{status} {v}"[:300])
+    result, _ = agent.call(T("createOrder"), {"body": {"customer_id": 3, "items": [{"sku": "PEN-01", "quantity": 1}]}})
+    broken = result["structuredContent"]["id"]
+    result, error, _ = use(T("getOrder"), {"id": broken})
+    check("it reads the order", not error and result["isError"] is False and result["structuredContent"]["id"] == broken, str(error or result)[:300])
+
+    before = demo()["requests"]
+    thread, answer, request = held(T("deleteOrder"), {"id": broken})
+    check("what cannot be undone is held: the call stays open, its request is in the inbox, and nothing reaches the API",
+          bool(request) and thread.is_alive() and order(broken) is not None and demo()["requests"] == before, f"{request} {answer}"[:300])
+    status, decided = as_approver("POST", f"/approvals/{request}/approve", {"note": "Checked the photo"})
+    thread.join()
+    result, error, took = answer[0]
+    check("once another operator approves, the held call itself returns the result",
+          status == 200 and decided.get("by_key_issuer") is False and not error and result["isError"] is False and order(broken) is None and took < 15, f"{status} {error or result} {took:.1f}s"[:300])
+
+    used = api("GET", f"/agents/{story_id}/budget")["used"]
+    api("PUT", f"/agents/{story_id}/budget", {"daily_tokens": used["tokens"] + 10})
+    time.sleep(1)
+    reached = mock()
+    status, v = ask("Write one sentence for the customer.")
+    check("over its daily budget the agent's next question is refused, and the provider is not asked",
+          status == 429 and v["error"]["code"] == "insufficient_quota" and "budget" in v["error"]["message"] and mock() == reached, f"{status} {v}"[:300])
+    result, error, _ = use(T("getOrder"), {"id": 1001})
+    check("the budget is for models: its tools still answer", not error and result["isError"] is False, str(error or result)[:300])
+    api("PUT", f"/agents/{story_id}/budget", {"daily_tokens": 0})
+    time.sleep(1)
+    status, v = ask("Write one sentence for the customer.")
+    check("with the budget lifted the model answers again", status == 200 and mock() == reached + 1, f"{status} {v}"[:300])
+
+    result, _ = agent.call(T("createOrder"), {"body": {"customer_id": 3, "items": [{"sku": "PEN-01", "quantity": 2}]}})
+    kept = result["structuredContent"]["id"]
+    before = demo()["requests"]
+    thread, answer, request = held(T("deleteOrder"), {"id": kept})
+    paused_at = time.monotonic()
+    api("POST", f"/agents/{story_id}/pause", {"reason": "It deletes too much"})
+    thread.join()
+    result, error, _ = answer[0]
+    ended = time.monotonic() - paused_at
+    stopped = lambda result, error: "paused this agent" in (text(result) if result else (error or {}).get("message", ""))  # noqa: E731
+    check("a pause ends the held call within three seconds, and nothing runs",
+          bool(request) and stopped(result, error) and ended < 3 and order(kept) is not None and demo()["requests"] == before, f"{ended:.1f}s {error or result}"[:300])
+    time.sleep(2)
+    reached = mock()
+    result, error, _ = use(T("getOrder"), {"id": 1001})
+    status, v = ask("Anything else?")
+    check("paused, its next tool call and its next question are both refused, and neither the API nor the provider is reached",
+          stopped(result, error) and status == 403 and v["error"]["code"] == "agent_paused" and demo()["requests"] == before and mock() == reached, f"{error or result} {status} {v}"[:400])
+    status, _ = as_approver("POST", f"/approvals/{request}/approve", {})
+    result, error, _ = use(T("deleteOrder"), {"id": kept})
+    check("an approval given during the pause runs nothing while the pause holds", stopped(result, error) and order(kept) is not None, f"{status} {error or result}"[:300])
+    api("POST", f"/agents/{story_id}/resume", {"reason": "Looked into it"})
+    time.sleep(2)
+    result, error, _ = use(T("deleteOrder"), {"id": kept})
+    check("after the resume the approved call runs", status == 200 and not error and result["isError"] is False and order(kept) is None, f"{status} {error or result}"[:300])
+
+    time.sleep(1)
+    status, page = as_approver("GET", f"/runs/one?caller={caller}&run=job-{run}")
+    steps = page.get("steps", []) if status == 200 else []
+    kinds = [(s["type"], s.get("outcome") or s.get("action")) for s in steps]
+    models, tools = [s for s in steps if s["type"] == "model"], [s for s in steps if s["type"] == "tool"]
+    check("the run's page has the whole job: every question, every tool call, both decisions, the pause and the resume",
+          status == 200 and len(models) == 4 and len(tools) == 9 and sum(s["type"] == "approval" for s in steps) == 2 and sum(s["type"] == "stop" for s in steps) == 2
+          and page["totals"]["waiting_for_approval"] == 0, f"{status} {kinds}"[:600])
+    check("in the order it happened, with what was refused and why",
+          [s["outcome"] for s in models] == ["ok", "budget_exceeded", "ok", "paused"]
+          and [s["outcome"] for s in tools] == ["ok", "approval_requested", "ok", "ok", "approval_requested", "paused", "paused", "paused", "ok"]
+          and [s["at"] for s in steps] == sorted(s["at"] for s in steps), str(kinds)[:600])
+    check("the page names who approved, and keeps argument names and no values",
+          any(f"e2e-approver-{run}" in json.dumps(s) for s in steps if s["type"] == "approval") and all(s.get("arguments") in (["id"], None) for s in tools)
+          and "Checked the photo" not in json.dumps(tools), json.dumps(steps)[:600])
+
+    def values(v):
+        """Every value in an answer, whatever it is nested in."""
+        if isinstance(v, dict):
+            return [x for item in v.values() for x in values(item)]
+        return [x for item in v for x in values(item)] if isinstance(v, list) else [v]
+
+    said = json.dumps(page)
+    check("nothing on the page is a value the agent sent: not the order's number, not a word of its questions",
+          broken not in values(page) and str(broken) not in values(page)
+          and not any(text in said for text in ("arrived broken", "one sentence for the customer", "Anything else")), said[:600])
+
     section("Stopping an agent")
     why = "Its owner asked for it while a fault is looked into"
     api("POST", f"/agents/{reader_id}/pause", {"reason": why})
@@ -514,6 +647,10 @@ finally:
             api("DELETE", f"/servers/{s}", expect=None)
         for c in made["consumers"]:
             api("DELETE", f"/consumers/{c}", expect=None)
+        for r in made["routes"]:
+            api("DELETE", f"/model-routes/{r}", expect=None)
+        for r in made["providers"]:
+            api("DELETE", f"/model-providers/{r}", expect=None)
         for s in made["services"]:
             api("DELETE", f"/services/{s}", expect=None)
         for o in made["operators"]:

@@ -431,6 +431,9 @@ fn default_confirm() -> Option<Risk> {
 fn default_redact() -> Vec<DataClass> {
     vec![DataClass::Credential, DataClass::Financial]
 }
+fn default_undo_keep() -> u32 {
+    256
+}
 fn default_wait() -> u32 {
     20
 }
@@ -479,6 +482,14 @@ pub struct Server {
     /// again, in seconds. 0 answers at once.
     #[serde(default = "default_wait")]
     pub approval_wait_seconds: u32,
+    /// Keeps the arguments of a call that can be undone, sealed, until the time to undo it is
+    /// over, so that an approver can take the call back. Off keeps no argument value anywhere.
+    #[serde(default)]
+    pub keep_for_undo: bool,
+    /// The most that is kept for undo on this server, in MiB of sealed arguments. At the limit
+    /// calls run as before and keep nothing.
+    #[serde(default = "default_undo_keep")]
+    pub undo_keep_mib: u32,
     /// Data classes masked in responses.
     #[serde(default = "default_redact")]
     pub redact: Vec<DataClass>,

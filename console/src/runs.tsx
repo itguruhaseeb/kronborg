@@ -36,6 +36,8 @@ interface Step {
   preview?: boolean;
   stopped?: unknown;
   approval?: { id?: string; by?: string };
+  /** The call's arguments were kept for an undo: where that stands, and whether this reader may run it. */
+  undo?: { id: string; state?: string; until?: string; may?: boolean; last?: { by: string; at: string; outcome?: string } };
   model?: string;
   route?: string;
   provider?: string;
@@ -259,6 +261,7 @@ function what(s: Step): { kind: string; name: ReactNode; about: ReactNode } {
           </>
         )}
         {s.preview ? ", preview only" : ""}
+        <Undo u={s.undo} />
       </>
     ),
   };
@@ -392,6 +395,28 @@ function Outside({ caller }: { caller: string }) {
 }
 
 /// `path` is what follows `#/`: `runs`, `runs/<caller>` or `runs/<caller>/<run|trace>/<id>`.
+/** What became of the undo of a call whose arguments were kept, and the way to it for an approver. */
+function Undo({ u }: { u: Step["undo"] }) {
+  if (!u?.state) return null;
+  const by = u.last ? u.last.by.replace(/^operator:/, "") : "";
+  if (u.state === "done") return <>, undone by {by}</>;
+  if (u.state === "running") return <>, an undo by {by} is at the API</>;
+  if (u.state === "open" || u.state === "unknown") {
+    const said = u.state === "unknown" ? `an undo by ${by} was sent and its end is not known` : u.may ? "" : "an approver can undo it";
+    return (
+      <>
+        {said && `, ${said}`}
+        {u.may && (
+          <>
+            , <a href={`#/undo/${u.id}`}>{u.state === "unknown" ? "look at it" : "undo it"}</a>
+          </>
+        )}
+      </>
+    );
+  }
+  return null;
+}
+
 export function Runs({ path }: { path: string }) {
   const [, caller, by, id] = path.split("/");
   if (caller && by && id) return <One caller={decodeURIComponent(caller)} by={by} id={decodeURIComponent(id)} />;

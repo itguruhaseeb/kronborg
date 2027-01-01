@@ -486,6 +486,13 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     if !flagged.is_empty() {
         rec.detail["suspicious_output"] = json!(flagged);
     }
+    // A call that ran and can be undone leaves its arguments, sealed, where its server keeps them.
+    if !is_error
+        && !preview
+        && let Some(id) = crate::undo::keep(app, rq.server, rq.caller, &tool, &args, crate::runs::run_of(&rec.detail)).await
+    {
+        rec.detail["undo"] = json!({ "id": id });
+    }
     match rec.finish(if is_error { "upstream_error" } else { "ok" }).await {
         Ok(()) => Outcome::Result(body),
         Err(m) => Outcome::Unavailable(m),
@@ -508,7 +515,7 @@ fn note_masked(app: &App, rec: &mut Recorder<'_>, hits: Vec<DataClass>) {
 }
 
 /// Redacts, then renders structured data as text too, for clients that only read text.
-fn shape(mut r: upstream::Reply, classes: &[DataClass]) -> (Value, Vec<DataClass>, Vec<String>) {
+pub(crate) fn shape(mut r: upstream::Reply, classes: &[DataClass]) -> (Value, Vec<DataClass>, Vec<String>) {
     let mut red = Redactor::new(classes);
     let from_http = r.structured.is_some() && !r.content.iter().any(|c| c["type"] == "text" && r.status.is_none());
     if let Some(v) = &mut r.structured {

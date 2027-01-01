@@ -177,6 +177,10 @@ export interface Server {
   confirm_by?: ConfirmBy;
   /** How long a call is held open for an approver, in seconds. */
   approval_wait_seconds?: number;
+  /** Keeps the arguments of calls that can be undone, sealed, so that an approver can take them back. */
+  keep_for_undo?: boolean;
+  /** The most that is kept for undo on this server, in MiB. */
+  undo_keep_mib?: number;
   redact: DataClass[];
   rate_per_minute: number;
   created_at?: string;
