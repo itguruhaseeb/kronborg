@@ -128,7 +128,9 @@ People who sign in through your identity provider are not in this list. They hav
 
 Agents were called consumers before 0.2. The management API still answers at `/api/consumers`, and a rule written as `consumer:<id>` still matches. The audit log names an agent's calls `consumer:<identifier>` as before, so that records from before and after the change read alike.
 
-Each agent has a page of its own in the console, reached from its name under **Agents**: owner and purpose, its state with **Pause…** and **Resume…**, its keys, the tools it may use on each MCP server and the models on each route, what it used of its model budget today, and its recent [runs](#runs). What it may use is worked out by the rules that serve its requests, so the page and the agent's own `tools/list` agree. A server or route that has a rule for the agent and is turned off serves nothing, and the page names it as turned off. Keys are made and revoked by an administrator, and runs are shown to auditors and approvers, as elsewhere.
+Each agent has a page of its own in the console, reached from its name under **Agents**: owner and purpose, its state with **Pause…** and **Resume…**, its keys, the tools it may use on each MCP server and the models on each route, what it used of its model budget today, and its recent [runs](#runs). What it may use is worked out by the rules that serve its requests, so the page and the agent's own `tools/list` agree. A server or route that has a rule for the agent and is turned off serves nothing, and the page names it as turned off. For a tool that needs a person first, the page says who that is on that server: the person at the client, an approver, or either. Keys are made and revoked by an administrator, and runs are shown to auditors and approvers, as elsewhere.
+
+![One agent's page: the calls of it that wait, its owner and keys, each tool it may use with its risk, effect and who is asked first, its models, its budget and its recent runs](images/agent.png)
 
 ## Access rules
 
@@ -179,6 +181,8 @@ The client shows the question, so a malicious client could answer it by itself. 
 ## Approvals inbox
 
 An agent that runs by itself has no person at its client to ask. On a server where an approver is asked, a call that needs a yes waits in the console under **Approvals** until an operator with the `approver` role approves or refuses it. The caller never decides about its own call.
+
+![The inbox with four calls that wait, each with what it would do, who asked and the buttons Approve and Refuse](images/approvals.png)
 
 **What the agent sees.** The call is answered with a result that is not an error and says that the call waits, that nothing has run, and to call the same tool again with the same arguments. Its `structuredContent` is `{"status": "waiting_for_approval", "approval_id": "apr_...", "expires_at": "..."}`. The same call, sent again:
 
@@ -296,6 +300,8 @@ The figures are counted from the audit log when the page opens, and again every 
 ## Runs
 
 A run is what one agent did in one piece of work: its requests to models, its tool calls, the decisions on what it asked for, and the pauses and stops that fell into it, in the order they happened. The console shows them under **Runs**, with how long each step took, its outcome, its risk and declared effect, its tokens and who approved.
+
+![One run on one page: model calls, tool calls, a refund that waited, who approved it, and the moment the agent was paused](images/run.png)
 
 An agent makes a run in one of two ways:
 
