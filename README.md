@@ -31,6 +31,7 @@ Most gateways for agents route calls and count them. Kronborg is built around th
 - **Risk is explicit.** Each tool is read, write or destructive. An API's author can [declare what an operation does](standards/operation-effects.md), and the gateway treats that as a claim: it can raise a risk at once, and lower one only after a reviewer accepts it.
 - **Definitions are pinned.** Every published tool carries a [digest](standards/tool-definition-digest.md) of exactly what the agent reads. Approvals, confirmations and audit records refer to it, and clients can check it themselves.
 - **A person says yes to what cannot be undone.** Destructive calls ask a person: the one at the client through MCP elicitation, or an approver in the console's [inbox](docs/governance.md#approvals-inbox) when the agent runs by itself. The call waits, the approver sees every argument, and one approval covers one call with exactly those arguments.
+- **What can be undone, a person can take back.** Where the API declares how a call is undone, an approver [takes it back](docs/governance.md#undo) from the run's page, with the call's own arguments, once, and also while all agents are stopped. This is off until you turn it on for a server, because it means keeping those arguments: encrypted, for as long as the API says the call can be undone, and never more than 30 days.
 - **Every agent has an owner and a stop button.** An operator pauses one agent, or stops all agent traffic, with a reason on record. It holds on every replica within two seconds, for tools and for models.
 - **Models pass the same gate.** An agent calls its [models](docs/models.md) through the gateway with the key it uses for tools, in the OpenAI or the Anthropic format. The provider's key stays in the gateway, each agent can have a daily budget in tokens or in money, and a pause cuts off an answer that is still being written.
 - **One page per run.** What an agent did in one piece of work is on [one page](docs/governance.md#runs), in order: model calls, tool calls, who approved what, what was refused and why. The record holds names and digests, never a prompt, an answer or the value of an argument.
@@ -67,6 +68,8 @@ echo "Agent key: $key"
 ```
 
 The sample API has two addresses here. The gateway reaches it inside Docker's network at the first one, and the script reaches it from your machine at the second. The same program also answers as a mock model provider, so nothing here calls a real model.
+
+The console now shows two agents, two MCP servers, a model route and six runs of the agents, and four of their calls already wait under **Approvals**.
 
 Now let an agent work, and keep the console open beside it:
 
@@ -177,7 +180,7 @@ Kronborg is young. Version 0.2 has automated tests and no production users yet, 
 |---|---|
 | [Publish your first API](docs/getting-started.md) | From a definition to a working agent |
 | [Put Kronborg in front of your own API](docs/own-api.md) | An internal API, its credential, a review, an agent and a client, in 30 minutes |
-| [Governance](docs/governance.md) | Reviews, risk, declared effects, digests, drift, agents, access rules, confirmation and the approvals inbox, pause and stop, runs, audit |
+| [Governance](docs/governance.md) | Reviews, risk, declared effects, digests, drift, agents, access rules, confirmation and the approvals inbox, undo, pause and stop, runs, audit |
 | [Standards](standards/README.md) | Operation Effects and Tool Definition Digest: specifications, vectors, reference code |
 | [Check a definition in a browser](https://itguruhaseeb.github.io/kronborg/) | A page that runs the compiler as WebAssembly and shows which operations change something without saying whether that can be undone. Nothing is uploaded. [How it is built](site/README.md) |
 | [Research](research/can-it-be-undone/README.md) | "Can It Be Undone?": what 13,255 delete operations in public API definitions say about recovery, with data and scripts |
