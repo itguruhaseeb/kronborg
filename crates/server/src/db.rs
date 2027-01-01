@@ -44,6 +44,16 @@ pub struct AuditRow {
     pub hash: String,
 }
 
+/// What a revision says about who submitted it, read without its content.
+#[derive(serde::Deserialize)]
+pub struct Submitted {
+    pub number: i64,
+    pub base_url: String,
+    pub created_by: String,
+    #[serde(default)]
+    pub contributors: Vec<String>,
+}
+
 fn doc<T: DeserializeOwned>(r: &AnyRow) -> anyhow::Result<T> {
     serde_json::from_str(r.try_get::<&str, _>("doc")?).context("a stored document cannot be read")
 }
@@ -172,6 +182,27 @@ impl Db {
                  AND (status = 'live' OR number > (SELECT COALESCE(MAX(number), 0) - 100 FROM revisions WHERE service_id = $2)) \
                  ORDER BY number DESC";
         sqlx::query(q).bind(service_id).bind(service_id).fetch_all(&self.pool).await?.iter().map(doc).collect()
+    }
+
+    /// The first revision of a service, which shows who registered it.
+    pub async fn first_revision(&self, service_id: &str) -> anyhow::Result<Option<Submitted>> {
+        let q = "SELECT doc FROM revisions WHERE service_id = $1 ORDER BY number LIMIT 1";
+        sqlx::query(q).bind(service_id).fetch_optional(&self.pool).await?.as_ref().map(doc).transpose()
+    }
+
+    /// The first revision of a service with this base URL, however many revisions came after it.
+    pub async fn first_revision_at(&self, service_id: &str, base_url: &str) -> anyhow::Result<Option<Submitted>> {
+        let q = "SELECT doc FROM revisions WHERE service_id = $1 AND number > $2 ORDER BY number LIMIT 50";
+        let mut after = 0;
+        loop {
+            let rows = sqlx::query(q).bind(service_id).bind(after).fetch_all(&self.pool).await?;
+            let page: Vec<Submitted> = rows.iter().map(doc).collect::<anyhow::Result<_>>()?;
+            let Some(last) = page.last() else { return Ok(None) };
+            after = last.number;
+            if let Some(found) = page.into_iter().find(|r| r.base_url == base_url) {
+                return Ok(Some(found));
+            }
+        }
     }
 
     pub async fn revisions_with(&self, status: Status) -> anyhow::Result<Vec<Revision>> {

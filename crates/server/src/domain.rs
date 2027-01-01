@@ -105,6 +105,11 @@ pub struct Watch {
     /// keeps no watch, and may be a difference that it found and let go of.
     #[serde(default)]
     pub seen: i64,
+    /// For an MCP server, whose tools are read from its address: who submitted the first revision
+    /// with each address it has had. A list of revisions holds the latest ones only, and this must
+    /// not be forgotten however many there are. The first revision with an address never changes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub addresses: BTreeMap<String, Vec<String>>,
 }
 
 /// Who chose a source address. Whoever chooses where a definition is read from is an author of what is read.

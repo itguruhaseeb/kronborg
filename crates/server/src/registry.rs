@@ -58,26 +58,46 @@ pub fn base_url(catalog: &Catalog, source: &str) -> Option<String> {
 /// Whoever controls where a definition comes from controls what it says, so for two-person review
 /// they are authors of everything read from there. An API's definition comes from its source URL.
 /// An MCP server's tools come from the server, which is the base URL.
-pub fn source_choosers(svc: &Service, watch: &Watch, history: &[Revision], base_url: &str) -> Vec<String> {
+///
+/// None of this is read off a list of revisions, which holds the latest ones only. A source that
+/// changes often must not be able to push out of sight who chose it.
+pub async fn source_choosers(db: &crate::db::Db, svc: &Service, watch: &Watch, base_url: &str) -> anyhow::Result<Vec<String>> {
     let mut out: Vec<String> = match svc.kind {
-        ServiceKind::Http => watch.chosen(svc).cloned().unwrap_or_else(|| registrar(history).into_iter().collect()),
-        ServiceKind::Mcp => history
-            .iter()
-            .filter(|r| r.base_url == base_url)
-            .min_by_key(|r| r.number)
-            .into_iter()
-            .flat_map(|r| std::iter::once(&r.created_by).chain(&r.contributors).cloned())
-            .collect(),
+        ServiceKind::Http => match watch.chosen(svc) {
+            Some(by) => by.clone(),
+            None => registrar(db, svc).await?.into_iter().collect(),
+        },
+        ServiceKind::Mcp => address_choosers(db, svc, watch, base_url).await?,
     };
     out.retain(|x| x != GATEWAY);
     out.sort_unstable();
     out.dedup();
-    out
+    Ok(out)
+}
+
+/// Who submitted the first revision of an MCP server with this address, and who else had a hand in
+/// that revision. Nobody, while no revision has the address.
+async fn address_choosers(db: &crate::db::Db, svc: &Service, watch: &Watch, base_url: &str) -> anyhow::Result<Vec<String>> {
+    if let Some(by) = watch.addresses.get(base_url) {
+        return Ok(by.clone());
+    }
+    let Some(first) = db.first_revision_at(&svc.id, base_url).await? else { return Ok(vec![]) };
+    let by: Vec<String> = std::iter::once(first.created_by).chain(first.contributors).collect();
+    // Revisions are numbered upwards and keep their address and authors, so this holds for good.
+    let note = |w: &mut Watch| {
+        let new = !w.addresses.contains_key(base_url);
+        if new {
+            w.addresses.insert(base_url.into(), by.clone());
+        }
+        new
+    };
+    db.modify_watch(&svc.id, note).await?;
+    Ok(by)
 }
 
 /// Whoever registered the service, which its first revision shows.
-fn registrar(history: &[Revision]) -> Option<String> {
-    history.iter().find(|r| r.number == 1).map(|r| r.created_by.clone())
+async fn registrar(db: &crate::db::Db, svc: &Service) -> anyhow::Result<Option<String>> {
+    Ok(db.first_revision(&svc.id).await?.map(|r| r.created_by))
 }
 
 /// Who chose a service's source address, as far as the audit log can say, and whether it says so.
@@ -112,10 +132,11 @@ fn source_setters(svc: &Service, registrar: Option<String>, updates: &[AuditRow]
 }
 
 /// Works out from the audit log who chose the address a service has now.
-async fn who_chose(db: &crate::db::Db, svc: &Service, history: &[Revision], before: Option<&Chosen>) -> anyhow::Result<Chosen> {
+async fn who_chose(db: &crate::db::Db, svc: &Service, before: Option<&Chosen>) -> anyhow::Result<Chosen> {
+    let registrar = registrar(db, svc).await?;
     let mut by = vec![];
     for attempt in 0..2 {
-        let (found, shown) = source_setters(svc, registrar(history), &db.audit_of("service.update").await?, before);
+        let (found, shown) = source_setters(svc, registrar.clone(), &db.audit_of("service.update").await?, before);
         by = found;
         if shown {
             break;
@@ -213,7 +234,7 @@ pub async fn watch_of(db: &crate::db::Db, svc: &Service, history: &[Revision]) -
         .await?;
     // An address that a replica without a watch set, before the upgrade or beside this version.
     if svc.kind == ServiceKind::Http && !svc.source_url.is_empty() && w.chosen(svc).is_none() {
-        let chosen = who_chose(db, svc, history, w.source.as_ref()).await?;
+        let chosen = who_chose(db, svc, w.source.as_ref()).await?;
         w = db
             .modify_watch(&svc.id, |w| {
                 let missing = w.chosen(svc).is_none();
@@ -433,7 +454,7 @@ pub async fn check_drift(app: &App, svc: &Service, asked_by: Option<&str>) -> an
             format!("Revision {} is waiting for review and was left in place. The difference from the source is on record.", w.number)
         }
         _ => {
-            let mut authors = source_choosers(svc, &watch, &history, &target.base_url);
+            let mut authors = source_choosers(&app.db, svc, &watch, &target.base_url).await?;
             authors.extend(asked_by.map(String::from));
             let (r, new) = place(app, svc, catalog, target.base_url.clone(), "drift", GATEWAY, "The source changed.", authors).await?;
             if new {

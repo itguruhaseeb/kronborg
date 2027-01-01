@@ -654,7 +654,7 @@ async fn create_revision(State(app): State<App>, op: Operator, Path(id): Path<St
     let mut choosers = vec![];
     let catalog = if b.spec.trim().is_empty() {
         let watch = registry::current(&app, &s, &revisions).await?;
-        choosers = registry::source_choosers(&s, &watch, &revisions, &base);
+        choosers = registry::source_choosers(&app.db, &s, &watch, &base).await?;
         registry::fetch(&app, &s, &base).await.map_err(|e| bad(format!("Could not read the definition: {e}.")))?.0
     } else if s.kind == ServiceKind::Mcp {
         return Err(bad("An MCP server's tools are read from the server, not uploaded."));
@@ -837,7 +837,7 @@ async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, J
     if app.config.two_person_review && unnamed {
         let history = app.db.revisions(&s.id).await?;
         let watch = registry::current(&app, &s, &history).await?;
-        chose_source = registry::source_choosers(&s, &watch, &history, &r.base_url).contains(&op.label);
+        chose_source = registry::source_choosers(&app.db, &s, &watch, &r.base_url).await?.contains(&op.label);
     }
     if app.config.two_person_review && (r.is_author(&op.label) || chose_source) {
         return Err(ApiError(

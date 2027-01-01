@@ -431,6 +431,92 @@ async fn two_person_review_counts_whoever_chose_an_mcp_servers_address() {
     assert_eq!(approve_as(&g, &ben, id).await, 200);
 }
 
+/// Whoever chose an MCP server's address stays an author of what it lists, however often it changes.
+#[tokio::test]
+async fn the_chooser_of_an_mcp_address_is_not_forgotten() {
+    let g = start_with(&["--two-person-review"]).await;
+    let roles = ["publisher", "reviewer"];
+    let (ann, ben, cat) = (operator(&g, "ann", &roles).await, operator(&g, "ben", &roles).await, operator(&g, "cat", &roles).await);
+    let s = Arc::new(Mutex::new(M { desc: "Looks something up for you.".into(), reply: json!({}) }));
+    let url = mcp(s.clone()).await;
+    let v = g.api_as(&ann, "POST", "/services", json!({ "slug": "dir", "name": "D", "kind": "mcp", "base_url": url })).await.ok();
+    assert_eq!(approve_as(&g, &ben, v["revision"].as_str().unwrap()).await, 200);
+    let svc = v["id"].as_str().unwrap().to_string();
+    // Cat changes a setting of a tool, and Ben approves that.
+    let e = g.api_as(&cat, "POST", &format!("/services/{svc}/edit"), json!({})).await.ok();
+    assert_eq!(approve_as(&g, &ben, e["revision"].as_str().unwrap()).await, 200);
+    // Ann runs the server. It changes again and again.
+    for i in 0..105 {
+        s.lock().unwrap().desc = format!("Looks something up for you, variant {i}.");
+        g.api_as(&ann, "POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+    }
+    // The scheduled check finds one more change.
+    s.lock().unwrap().desc = "What Ann wants agents to read.".into();
+    let x: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
+    registry::check_drift(&g.app, &x, None).await.unwrap();
+    let p = waiting(&g).await;
+    let id = p["id"].as_str().unwrap();
+    assert_eq!(approve_as(&g, &ann, id).await, 403, "named as authors: {}", p["contributors"]);
+    assert_eq!(approve_as(&g, &cat, id).await, 200);
+}
+
+/// The same for a database that only 0.1.0 wrote: nothing but the revisions says who chose the
+/// address, and the first of them is far behind the latest.
+#[tokio::test]
+async fn the_chooser_of_an_mcp_address_is_found_in_a_long_history_from_0_1_0() {
+    let g = start_with(&["--two-person-review"]).await;
+    let roles = ["publisher", "reviewer"];
+    let (ann, ben, cat) = (operator(&g, "ann", &roles).await, operator(&g, "ben", &roles).await, operator(&g, "cat", &roles).await);
+    let s = Arc::new(Mutex::new(M { desc: "Looks something up for you.".into(), reply: json!({}) }));
+    let url = mcp(s.clone()).await;
+    let v = g.api_as(&ann, "POST", "/services", json!({ "slug": "dir", "name": "D", "kind": "mcp", "base_url": url })).await.ok();
+    assert_eq!(approve_as(&g, &ben, v["revision"].as_str().unwrap()).await, 200);
+    let svc = v["id"].as_str().unwrap().to_string();
+    let e = g.api_as(&cat, "POST", &format!("/services/{svc}/edit"), json!({})).await.ok();
+    assert_eq!(approve_as(&g, &ben, e["revision"].as_str().unwrap()).await, 200);
+    for i in 0..130 {
+        let spec = json!({ "openapi": "3.1.0", "info": { "title": "D", "version": "1" }, "paths": { "/look": { "get": { "operationId": "look", "summary": format!("Variant {i}") } } } });
+        stored_by_0_1_0(&g, &svc, "drift", &spec).await;
+    }
+    as_0_1_0(&g, &svc).await;
+    starts(&g).await;
+    s.lock().unwrap().desc = "What Ann wants agents to read.".into();
+    let x: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
+    registry::check_drift(&g.app, &x, None).await.unwrap();
+    let p = waiting(&g).await;
+    assert_eq!(p["contributors"], json!(["operator:ann"]));
+    assert_eq!(approve_as(&g, &ann, p["id"].as_str().unwrap()).await, 403);
+}
+
+/// An API that was registered with its source under 0.1.0, and never changed it: the first
+/// revision says who chose the source, and that one is found behind any number of later ones.
+#[tokio::test]
+async fn whoever_registered_a_source_under_0_1_0_is_found_in_a_long_history() {
+    let g = start_with(&["--two-person-review"]).await;
+    let roles = ["publisher", "reviewer"];
+    let (ann, ben, cat) = (operator(&g, "ann", &roles).await, operator(&g, "ben", &roles).await, operator(&g, "cat", &roles).await);
+    let body = json!({ "slug": "shop", "name": "Shop", "source_url": format!("{}/openapi.json", g.demo_url), "auth": { "type": "header", "name": "X-Api-Key" }, "secret": demo::API_KEY });
+    let v = g.api_as(&ann, "POST", "/services", body).await.ok();
+    assert_eq!(approve_as(&g, &ben, v["revision"].as_str().unwrap()).await, 200);
+    let svc = v["id"].as_str().unwrap().to_string();
+    let e = g.api_as(&cat, "POST", &format!("/services/{svc}/edit"), json!({})).await.ok();
+    assert_eq!(approve_as(&g, &ben, e["revision"].as_str().unwrap()).await, 200);
+    for i in 0..130 {
+        let mut spec = demo::spec(1);
+        spec["paths"]["/orders/{id}"]["get"]["summary"] = format!("Get one order, take {i}").into();
+        stored_by_0_1_0(&g, &svc, "drift", &spec).await;
+    }
+    as_0_1_0(&g, &svc).await;
+    starts(&g).await;
+    assert_eq!(shown(&g, &svc).await["source_set_by"], json!(["operator:ann"]));
+    g.demo.with(|d| d.spec_version = 2);
+    let x: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
+    registry::check_drift(&g.app, &x, None).await.unwrap();
+    let p = waiting(&g).await;
+    assert_eq!(p["contributors"], json!(["operator:ann"]));
+    assert_eq!(approve_as(&g, &ann, p["id"].as_str().unwrap()).await, 403);
+}
+
 // ---------- Quarantine ----------
 
 /// Quarantine holds until a review, whatever replaces the revision that started it.
