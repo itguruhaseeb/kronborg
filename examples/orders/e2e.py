@@ -589,7 +589,13 @@ def main():
     section("Stopping an agent")
     why = "Its owner asked for it while a fault is looked into"
     api("POST", f"/agents/{reader_id}/pause", {"reason": why})
-    status, _, v = Client(narrow, reader).modern("tools/list")
+    # A replica that did not take the pause itself learns of it within two seconds, so the test asks until then.
+    told = time.time() + 2
+    while True:
+        status, _, v = Client(narrow, reader).modern("tools/list")
+        if status == 403 or time.time() > told:
+            break
+        time.sleep(0.2)
     check("a paused agent that asks for its tools is told that an operator paused it, and gets no list",
           status == 403 and v.get("error", {}).get("code") == PAUSED and "paused this agent" in v["error"]["message"] and "result" not in v, f"{status} {v}"[:300])
     time.sleep(2)
