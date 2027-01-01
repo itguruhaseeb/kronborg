@@ -296,6 +296,103 @@ async fn a_call_with_a_name_and_a_trace_is_in_the_named_run_alone_and_a_long_run
 }
 
 #[tokio::test]
+async fn a_request_stops_waiting_when_it_is_decided_or_runs_out_whatever_the_agent_does_next() {
+    let g = start().await;
+    g.ready(json!({})).await;
+    let asked = |run: &str, id: &str| Event {
+        kind: "call",
+        actor: "consumer:bot".into(),
+        action: "shop_deleteOrder".into(),
+        target: "ops/shop".into(),
+        outcome: "approval_requested".into(),
+        detail: json!({ "run": run, "trace": "ab".repeat(16), "ms": 1.0, "approval": { "id": id } }),
+    };
+    let ended = |run: &str, id: &str, kind: &'static str, action: &str| Event {
+        kind,
+        actor: if kind == "system" { "gateway".into() } else { "operator:ann".into() },
+        action: action.into(),
+        target: "ops/shop_deleteOrder".into(),
+        outcome: "ok".into(),
+        detail: json!({ "approval": { "id": id }, "caller": "consumer:bot", "run": run, "trace": "ab".repeat(16) }),
+    };
+    // Four runs that each asked once and never called again: one ran out, one was refused, one was
+    // approved, and one is still open. A fifth waited twice for one request that was then refused.
+    for (run, id, end) in [
+        ("ran-out", "apr_1", Some(("system", "approval.expire"))),
+        ("refused", "apr_2", Some(("admin", "approval.refuse"))),
+        ("approved", "apr_3", Some(("admin", "approval.approve"))),
+        ("open", "apr_4", None),
+    ] {
+        g.app.audit.record(asked(run, id)).await.unwrap();
+        if let Some((kind, action)) = end {
+            g.app.audit.record(ended(run, id, kind, action)).await.unwrap();
+        }
+    }
+    g.app.audit.record(asked("twice", "apr_5")).await.unwrap();
+    g.app.audit.record(Event { outcome: "waiting_for_approval".into(), ..asked("twice", "apr_5") }).await.unwrap();
+    g.app.audit.record(ended("twice", "apr_5", "admin", "approval.refuse")).await.unwrap();
+    // A decision that names another agent's request of the same run closes nothing here.
+    g.app
+        .audit
+        .record(Event {
+            detail: json!({ "approval": { "id": "apr_4" }, "caller": "consumer:other", "run": "open" }),
+            ..ended("open", "apr_4", "admin", "approval.refuse")
+        })
+        .await
+        .unwrap();
+
+    flush(&g.app).await;
+    let list = g.api("GET", "/runs", Value::Null).await.ok();
+    for (name, waiting) in [("ran-out", 0), ("refused", 0), ("approved", 0), ("open", 1), ("twice", 0)] {
+        let page = run(&g, "consumer:bot", &format!("run={name}")).await.ok();
+        let listed =
+            list["runs"].as_array().unwrap().iter().find(|r| r["id"] == name).unwrap_or_else(|| panic!("{name} is not listed: {list}"));
+        assert_eq!(
+            (page["totals"]["waiting_for_approval"].as_i64(), listed["totals"]["waiting_for_approval"].as_i64()),
+            (Some(waiting), Some(waiting)),
+            "{name}: {page}"
+        );
+        assert_eq!(page["totals"], listed["totals"], "{name}");
+    }
+}
+
+#[tokio::test]
+async fn the_list_of_runs_goes_on_from_a_record_so_calls_of_one_millisecond_are_never_skipped() {
+    let g = start().await;
+    // 3,600 calls that ended in three milliseconds, 1,200 in each, written by two replicas.
+    let rows: Vec<kronborg::db::AuditRow> = (0..3_600i64)
+        .map(|i| kronborg::db::AuditRow {
+            chain: if i % 2 == 0 { "one" } else { "two" }.into(),
+            seq: i + 1,
+            at: format!("2027-01-01T10:00:00.00{}Z", i / 1_200),
+            kind: "call".into(),
+            actor: "consumer:bot".into(),
+            action: "shop_getOrder".into(),
+            target: "ops/shop".into(),
+            outcome: "ok".into(),
+            detail: json!({ "run": format!("job-{}", i % 40), "trace": format!("{i:032x}"), "ms": 1.0 }),
+            hash: "x".into(),
+        })
+        .collect();
+    for chunk in rows.chunks(400) {
+        g.app.db.insert_audit(chunk).await.unwrap();
+    }
+    let first = g.api("GET", "/runs", Value::Null).await.ok();
+    let place = first["more_before"].as_str().expect("there is more").to_string();
+    let second = g.api("GET", &format!("/runs?before={place}"), Value::Null).await.ok();
+    assert_eq!(
+        (first["from_calls"].as_i64(), second["from_calls"].as_i64(), second["more_before"].is_null()),
+        (Some(3_000), Some(600), true),
+        "{place}"
+    );
+    let calls = |page: &Value| page["runs"].as_array().unwrap().iter().map(|r| r["totals"]["tools"].as_i64().unwrap()).sum::<i64>();
+    assert_eq!(calls(&first) + calls(&second), 3_600);
+    // A time alone still works, and means before that time.
+    let by_time = g.api("GET", "/runs?before=2027-01-01T10:00:00.001Z", Value::Null).await.ok();
+    assert_eq!(by_time["from_calls"].as_i64(), Some(1_200));
+}
+
+#[tokio::test]
 async fn auditors_and_approvers_read_runs_and_publishers_and_reviewers_do_not() {
     let g = start().await;
     let (_, key) = g.ready(json!({})).await;

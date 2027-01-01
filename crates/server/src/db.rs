@@ -874,11 +874,19 @@ impl Db {
         sqlx::query(q).bind(from).bind(to).fetch_all(&self.pool).await?.iter().map(audit_row).collect()
     }
 
-    /// The newest calls of all callers before `before`, newest first. Empty means from the end.
-    pub async fn recent_calls(&self, before: &str, limit: i64) -> anyhow::Result<Vec<AuditRow>> {
-        let q =
-            "SELECT * FROM audit WHERE kind IN ('call', 'model') AND ($1 = '' OR at < $1) ORDER BY at DESC, chain DESC, seq DESC LIMIT $2";
-        sqlx::query(q).bind(before).bind(limit).fetch_all(&self.pool).await?.iter().map(audit_row).collect()
+    /// The newest calls of all callers before one record, newest first. An empty time means from
+    /// the end, and a time alone means before that time.
+    pub async fn recent_calls(&self, at: &str, chain: &str, seq: i64, limit: i64) -> anyhow::Result<Vec<AuditRow>> {
+        let q = "SELECT * FROM audit WHERE kind IN ('call', 'model') AND ($1 = '' OR at < $1 OR (at = $1 AND (chain < $2 OR (chain = $2 AND seq < $3)))) \
+                 ORDER BY at DESC, chain DESC, seq DESC LIMIT $4";
+        sqlx::query(q).bind(at).bind(chain).bind(seq).bind(limit).fetch_all(&self.pool).await?.iter().map(audit_row).collect()
+    }
+
+    /// The newest decisions on requests for approval, and requests that ran out, from `from` on.
+    pub async fn decisions_since(&self, from: &str) -> anyhow::Result<Vec<AuditRow>> {
+        let q = "SELECT * FROM audit WHERE at >= $1 AND kind IN ('admin', 'system') AND action IN ('approval.approve', 'approval.refuse', 'approval.expire') \
+                 ORDER BY at DESC, chain DESC, seq DESC LIMIT 5000";
+        sqlx::query(q).bind(from).fetch_all(&self.pool).await?.iter().map(audit_row).collect()
     }
 
     /// The newest calls of one caller, newest first.

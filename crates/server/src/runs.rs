@@ -188,6 +188,8 @@ struct Sums {
     output_tokens: i64,
     cost_micro: i64,
     waiting: BTreeMap<String, bool>,
+    /// Requests that a person decided or that ran out. None of them waits, whatever the agent did next.
+    decided: std::collections::BTreeSet<String>,
 }
 
 impl Sums {
@@ -217,13 +219,19 @@ impl Sums {
                     self.refused += 1;
                 }
             }
+            // A decision or an expiry ends the waiting, also when the agent never called again.
+            "admin" | "system" if r.action.starts_with("approval.") => {
+                if let Some(id) = r.detail["approval"]["id"].as_str() {
+                    self.decided.insert(id.to_string());
+                }
+            }
             _ => {}
         }
     }
 
     fn json(&self) -> Value {
         json!({ "tools": self.tools, "models": self.models, "not_completed": self.refused, "input_tokens": self.input_tokens,
-                "output_tokens": self.output_tokens, "cost_micro": self.cost_micro, "waiting_for_approval": self.waiting.values().filter(|w| **w).count() })
+                "output_tokens": self.output_tokens, "cost_micro": self.cost_micro, "waiting_for_approval": self.waiting.iter().filter(|(id, open)| **open && !self.decided.contains(*id)).count() })
     }
 }
 
@@ -237,7 +245,11 @@ struct ListQuery {
 /// there belong to no run.
 async fn list(State(app): State<App>, op: Operator, Query(q): Query<ListQuery>) -> Api {
     may_read(&op)?;
-    let rows = app.db.recent_calls(&q.before, WINDOW).await?;
+    // The place to go on from is a record, not a time: several calls can end in one millisecond.
+    let mut place = q.before.splitn(3, ',');
+    let (at, chain, seq) =
+        (place.next().unwrap_or_default(), place.next().unwrap_or_default(), place.next().and_then(|s| s.parse().ok()).unwrap_or(0));
+    let rows = app.db.recent_calls(at, chain, seq, WINDOW).await?;
     // Keyed by caller and run, so the same name from two agents is two runs.
     let mut runs: BTreeMap<(String, &'static str, String), (String, String, Sums)> = BTreeMap::new();
     let mut outside: BTreeMap<String, (i64, String)> = BTreeMap::new();
@@ -255,6 +267,17 @@ async fn list(State(app): State<App>, op: Operator, Query(q): Query<ListQuery>) 
             }
         }
     }
+    // What was decided about the requests of these runs, so that none is counted as waiting after its decision.
+    if let Some(oldest) = rows.last() {
+        for d in app.db.decisions_since(&oldest.at).await? {
+            let by = if d.detail["run"].as_str().is_some_and(name_ok) { "run" } else { "trace" };
+            let key =
+                (d.detail["caller"].as_str().unwrap_or_default().to_string(), by, d.detail[by].as_str().unwrap_or_default().to_string());
+            if let Some(e) = runs.get_mut(&key) {
+                e.2.add(&d);
+            }
+        }
+    }
     let mut out: Vec<Value> = runs
         .into_iter()
         .map(|((caller, by, id), (first, last, sums))| json!({ "caller": caller, "by": by, "id": id, "first": first, "last": last, "totals": sums.json() }))
@@ -263,7 +286,7 @@ async fn list(State(app): State<App>, op: Operator, Query(q): Query<ListQuery>) 
     let outside: Vec<Value> =
         outside.into_iter().map(|(caller, (calls, last))| json!({ "caller": caller, "calls": calls, "last": last })).collect();
     // The window was full, so older calls exist. The next page starts before the oldest one read.
-    let more = if rows.len() as i64 == WINDOW { rows.last().map(|r| r.at.clone()) } else { None };
+    let more = if rows.len() as i64 == WINDOW { rows.last().map(|r| format!("{},{},{}", r.at, r.chain, r.seq)) } else { None };
     Ok(Json(json!({ "runs": out, "outside": outside, "from_calls": rows.len(), "more_before": more })))
 }
 
@@ -307,7 +330,10 @@ async fn one(State(app): State<App>, op: Operator, Query(q): Query<OneQuery>) ->
     let shown_to = if truncated { rows.last().map_or(last.clone(), |r| r.at.clone()) } else { String::new() };
     // A decision can come after the run's last call, when the agent gave up or was refused.
     let decisions = app.db.run_decisions(&first, &like).await?;
-    rows.extend(decisions.into_iter().filter(|r| belongs(&r.detail) && r.detail["caller"].as_str() == Some(q.caller.as_str())));
+    let decisions: Vec<AuditRow> =
+        decisions.into_iter().filter(|r| belongs(&r.detail) && r.detail["caller"].as_str() == Some(q.caller.as_str())).collect();
+    decisions.iter().for_each(|r| sums.add(r));
+    rows.extend(decisions);
     let stops = app.db.run_stops(&first, &last).await?;
     rows.extend(stops.into_iter().filter(|r| concerns(r, &q.caller)));
     // Of a run that is cut short, nothing is shown that happened after its last step here.
@@ -315,7 +341,8 @@ async fn one(State(app): State<App>, op: Operator, Query(q): Query<OneQuery>) ->
     rows.sort_by(|a, b| (&a.at, &a.chain, a.seq).cmp(&(&b.at, &b.chain, b.seq)));
     let steps: Vec<Value> = rows.iter().filter_map(step).collect();
     let replicas: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.chain.as_str()).collect();
-    Ok(Json(json!({ "caller": q.caller, "by": by, "id": id, "first": first, "last": last, "totals": sums.json(), "calls": calls,
+    let totals = sums.json();
+    Ok(Json(json!({ "caller": q.caller, "by": by, "id": id, "first": first, "last": last, "totals": totals, "calls": calls,
                     "replicas": replicas.len(), "truncated": truncated, "uncounted": uncounted, "steps": steps })))
 }
 
