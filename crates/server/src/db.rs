@@ -292,6 +292,9 @@ impl Db {
         for q in later {
             sqlx::query(q).execute(&pool).await.context("cannot prepare the database")?;
         }
+        // What the provider calls the person, for display only. The column came after the table, and
+        // SQLite cannot add a column only where it is missing, so the refusal of a second time is expected.
+        let _ = sqlx::query("ALTER TABLE sessions ADD COLUMN name TEXT NOT NULL DEFAULT ''").execute(&pool).await;
         Ok(Self { pool, sqlite })
     }
 
@@ -1288,6 +1291,8 @@ pub struct SessionRow {
     pub refresh: String,
     /// 0 while the session is open.
     pub ended_at: i64,
+    /// What the provider calls the person. For display only: nothing is decided or recorded by it.
+    pub name: String,
 }
 
 fn session_row(r: &sqlx::any::AnyRow) -> anyhow::Result<SessionRow> {
@@ -1304,15 +1309,23 @@ fn session_row(r: &sqlx::any::AnyRow) -> anyhow::Result<SessionRow> {
         renewing_until: r.try_get("renewing_until")?,
         refresh: r.try_get("refresh")?,
         ended_at: r.try_get("ended_at")?,
+        name: r.try_get("name")?,
     })
 }
 
 impl Db {
     pub async fn session_insert(&self, r: &SessionRow) -> anyhow::Result<()> {
-        let q = "INSERT INTO sessions (id, label, issuer, subject, roles, csrf, created_at, renew_at, hard_end, renewing_until, refresh, ended_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
+        let q = "INSERT INTO sessions (id, label, issuer, subject, roles, csrf, created_at, renew_at, hard_end, renewing_until, refresh, ended_at, name) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
         let q = sqlx::query(q).bind(&r.id).bind(&r.label).bind(&r.issuer).bind(&r.subject).bind(&r.roles).bind(&r.csrf).bind(r.created_at);
-        q.bind(r.renew_at).bind(r.hard_end).bind(r.renewing_until).bind(&r.refresh).bind(r.ended_at).execute(&self.pool).await?;
+        q.bind(r.renew_at)
+            .bind(r.hard_end)
+            .bind(r.renewing_until)
+            .bind(&r.refresh)
+            .bind(r.ended_at)
+            .bind(&r.name)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

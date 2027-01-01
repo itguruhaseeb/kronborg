@@ -200,10 +200,12 @@ async fn sign_out(State(app): State<App>, headers: HeaderMap) -> Response {
 
 async fn me(State(app): State<App>, headers: HeaderMap, op: Operator) -> Json<Value> {
     // What the console repeats in a header of its changing requests. A token sign-in has none, and any value does.
-    let console = if op.through_provider { crate::signin::person(&app, &headers).await.map(|p| p.csrf) } else { None };
+    // And what the provider calls the person, which the console shows beside the name that everything goes by.
+    let person = if op.through_provider { crate::signin::person(&app, &headers).await } else { None };
+    let (console, name) = (person.as_ref().map(|p| p.csrf.as_str()), person.as_ref().map(|p| p.name.as_str()).filter(|n| !n.is_empty()));
     Json(json!({
         "label": op.label, "roles": op.roles, "version": env!("CARGO_PKG_VERSION"),
-        "through_provider": op.through_provider, "console": console,
+        "through_provider": op.through_provider, "console": console, "name": name,
         "public_url": app.config.public_url(), "two_person_review": app.config.two_person_review,
         "issuers": app.config.issuers().collect::<Vec<_>>(), "operator_issuer": app.config.operator_issuer(),
     }))

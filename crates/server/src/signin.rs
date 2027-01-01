@@ -49,6 +49,8 @@ pub struct Identity {
     pub roles: Vec<Role>,
     /// What the console repeats in a header of every changing request.
     pub csrf: String,
+    /// What the provider calls the person, or empty. For display only.
+    pub name: String,
 }
 
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -215,6 +217,7 @@ async fn callback(State(app): State<App>, headers: HeaderMap, Query(q): Query<Ha
         renewing_until: 0,
         refresh: tokens.refresh_token.map(|t| app.keys.seal("session-refresh", t.as_bytes())).unwrap_or_default(),
         ended_at: 0,
+        name: display_name(&claims),
     };
     if let Err(e) = app.db.session_insert(&row).await {
         tracing::error!(error = %e, "cannot store a console session");
@@ -234,6 +237,18 @@ async fn callback(State(app): State<App>, headers: HeaderMap, Query(q): Query<Ha
     r
 }
 
+/// What the provider calls the person: the `name` claim, or else `preferred_username`. It is shown
+/// beside issuer and subject and nothing else is done with it, so it is cut short and kept to one line.
+fn display_name(claims: &Value) -> String {
+    let said = ["name", "preferred_username"]
+        .iter()
+        .filter_map(|c| claims[*c].as_str())
+        .map(str::trim)
+        .find(|n| !n.is_empty())
+        .unwrap_or_default();
+    said.chars().filter(|c| !c.is_control()).take(80).collect()
+}
+
 /// When a session has to be renewed next: when its ID token runs out, and after an hour at the latest.
 fn renewal(claims: &Value, at: i64) -> i64 {
     claims["exp"].as_i64().unwrap_or(at).clamp(at, at + RENEW_SECONDS)
@@ -243,7 +258,14 @@ fn renewal(claims: &Value, at: i64) -> i64 {
 
 fn identity(row: &SessionRow) -> Identity {
     let roles = serde_json::from_str(&row.roles).unwrap_or_default();
-    Identity { label: row.label.clone(), issuer: row.issuer.clone(), subject: row.subject.clone(), roles, csrf: row.csrf.clone() }
+    Identity {
+        label: row.label.clone(),
+        issuer: row.issuer.clone(),
+        subject: row.subject.clone(),
+        roles,
+        csrf: row.csrf.clone(),
+        name: row.name.clone(),
+    }
 }
 
 async fn end(app: &App, row: &SessionRow, why: &str) {
@@ -482,7 +504,7 @@ async fn list(State(app): State<App>, op: Operator) -> Result<Json<Value>, ApiEr
     need(&op, Role::Admin)?;
     let iso = |t: i64| chrono::DateTime::from_timestamp(t, 0).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     let rows = app.db.sessions_open(now()).await?;
-    let view = |r: &SessionRow| json!({ "person": r.label, "issuer": r.issuer, "subject": r.subject, "roles": serde_json::from_str::<Value>(&r.roles).unwrap_or_default(), "since": iso(r.created_at), "until": iso(r.hard_end) });
+    let view = |r: &SessionRow| json!({ "person": r.label, "issuer": r.issuer, "subject": r.subject, "roles": serde_json::from_str::<Value>(&r.roles).unwrap_or_default(), "name": r.name, "since": iso(r.created_at), "until": iso(r.hard_end) });
     Ok(Json(json!(rows.iter().map(view).collect::<Vec<_>>())))
 }
 
@@ -540,6 +562,15 @@ mod tests {
             assert_eq!(console_address(bad), None, "{bad:?}");
         }
         assert_eq!(console_address(&format!("/#/{}", "a".repeat(301))), None);
+    }
+
+    #[test]
+    fn a_display_name_is_one_short_line() {
+        assert_eq!(display_name(&json!({ "name": " Dana Example ", "preferred_username": "dana" })), "Dana Example");
+        assert_eq!(display_name(&json!({ "name": "", "preferred_username": "dana" })), "dana");
+        assert_eq!(display_name(&json!({ "name": 7 })), "");
+        assert_eq!(display_name(&json!({ "name": "Dana\nadmin\u{1b}[31m" })), "Danaadmin[31m");
+        assert_eq!(display_name(&json!({ "name": "x".repeat(500) })).chars().count(), 80);
     }
 
     #[test]

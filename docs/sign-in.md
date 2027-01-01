@@ -39,6 +39,7 @@ The console has to be served over HTTPS, because the session cookie is marked `S
 
 - **In the browser:** one cookie, `__Host-kronborg_session`, with `Secure`, `HttpOnly` and `SameSite=Lax`. It holds a random value and nothing else. Scripts cannot read it.
 - **In the database:** a hash of that value, the person (issuer and subject), their roles, and the refresh token, encrypted with the master key. So a session works on every replica, and ends on all of them at once.
+- **The person** is known by issuer and subject, as in rules and in the audit log. The console shows the name the provider gives (`name`, or else `preferred_username`) beside it. Nothing is decided or recorded by that name.
 - **Roles** come from the person's groups in the ID token, with the same mapping as for bearer tokens. A person whose groups give no role gets no session, and the sign-in page says why.
 - **Renewal:** a session is renewed at the provider when its ID token runs out, and after an hour at the latest. Each renewal reads the groups again. Take a person out of their group, or disable them at the provider, and the console stops working for them at the next renewal. If the provider gives no refresh token, the session ends when the ID token runs out. While the provider cannot be reached, a session that is due is refused and not extended; it works again when the provider is back.
 - **End:** after 12 hours the person signs in again, whatever the provider says (`KRONBORG_SESSION_HOURS`).
