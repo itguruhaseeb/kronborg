@@ -286,11 +286,58 @@ pub struct Revision {
     pub note: String,
 }
 
+/// A service's credential as a reviewer is shown it, and as an approval names it. Never the secret,
+/// and nothing made from it.
+///
+/// What the approved tools can do at the API depends on the credential as much as on their
+/// definition, so an approval holds only for the credential that the reviewer saw.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CredentialSeen {
+    /// Raised by every store, replace and remove.
+    pub version: i64,
+    /// How the secret is sent, with the settings that are no secret.
+    pub auth: UpstreamAuth,
+    /// The host the stored secret is bound to and the time in its row, where one is stored. A
+    /// replica of version 0.1 changes the credential without raising the number, and the time
+    /// shows that.
+    pub stored: Option<(String, String)>,
+    /// The note of who made the last change. It is written with the change, so it is as old as the
+    /// number. It is no part of the hash: who changed the credential follows from which change it was.
+    pub noted: Option<CredentialChange>,
+}
+
+impl CredentialSeen {
+    pub fn hash(&self) -> String {
+        let v = serde_json::json!([self.version, self.auth, self.stored]);
+        crate::crypto::token_hash(&kronborg_compiler::canonical(&v))
+    }
+
+    /// The last change of the credential as it is now, where a person is on record for it: who
+    /// stored what is stored, or who removed what was there.
+    ///
+    /// 0.1 kept the time only. A replica that still runs it stores a credential without saying who,
+    /// and the time in the row shows that, so that nobody is named for a change they did not make.
+    pub fn changed(&self) -> Option<&CredentialChange> {
+        match (&self.stored, &self.noted) {
+            (Some((_, at)), Some(c)) if c.stored && c.at == *at => Some(c),
+            (None, Some(c)) if !c.stored => Some(c),
+            _ => None,
+        }
+    }
+}
+
 impl Revision {
-    /// Covers everything a reviewer approves. Approving needs the hash that was reviewed.
+    /// Covers everything of the revision that a reviewer approves.
     pub fn content_hash(&self) -> String {
         let v = serde_json::json!([self.base_url, self.catalog_hash, self.overrides]);
         crate::crypto::token_hash(&kronborg_compiler::canonical(&v))
+    }
+
+    /// What an approval names: the revision, and the credential its calls would carry. Approving
+    /// needs the hash that was reviewed. The two halves are told apart so that a reviewer can be
+    /// told which of them changed.
+    pub fn approval_hash(&self, credential: &CredentialSeen) -> String {
+        format!("{}.{}", self.content_hash(), credential.hash())
     }
 
     /// Tools with a high-severity finding stay off until a reviewer turns them on.

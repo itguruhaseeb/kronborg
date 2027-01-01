@@ -622,6 +622,11 @@ async fn keep_current(app: App) {
 /// Keeps this replica current and runs the periodic work.
 pub async fn background(app: App) {
     tokio::spawn(keep_current(app.clone()));
+    // After the start, not during it: on a large log this takes a while.
+    tokio::spawn({
+        let db = app.db.clone();
+        async move { db.index_audit_by_actor().await }
+    });
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut n: u64 = 0;
@@ -629,10 +634,15 @@ pub async fn background(app: App) {
     loop {
         tokio::select! {
             _ = tick.tick() => {}
-            _ = app.shutdown.cancelled() => return,
+            _ = app.shutdown.cancelled() => {
+                // What was counted and not yet recorded goes into the log before the process ends.
+                app.record_refused(i64::MAX).await;
+                return;
+            }
         }
         n += 1;
         let now = chrono::Utc::now().timestamp();
+        app.record_refused(now).await;
         // The calls this replica has at upstreams, for an operator who stops an agent on another one.
         let mine = app.at_upstreams();
         if !mine.is_empty() || reported {

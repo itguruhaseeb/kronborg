@@ -776,3 +776,156 @@ async fn with_the_limit_off_a_replica_serves_on_and_keeps_the_stops_it_knows() {
     assert_eq!(g.http.get(format!("{url}/readyz")).send().await.unwrap().status().as_u16(), 200);
     wire.mend();
 }
+
+// ---------- What the first review of this asked for ----------
+
+/// A caller does not run again without the log saying who let it. The record of a resume is in the
+/// log before the stop goes, and if it cannot be written, the stop stays.
+#[tokio::test]
+async fn a_resume_is_on_record_before_it_takes_effect() {
+    let g = start().await;
+    let (_, key) = g.ready(json!({})).await;
+    pause(&g, "bot", "Refunds went to the wrong customers").await;
+    flush(&g.app).await;
+
+    // The log cannot be written.
+    sqlx::query("ALTER TABLE audit RENAME TO audit_away").execute(&g.app.db.pool).await.unwrap();
+    let started = Instant::now();
+    let r = g.api("POST", "/agents/bot/resume", json!({ "reason": "All clear" })).await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert!(r.body.to_string().contains("nothing was resumed"), "{}", r.body);
+    assert!(started.elapsed() < Duration::from_secs(8), "the operator is not kept waiting: {:?}", started.elapsed());
+    assert!(refused(&get_order(&g, &g.url, &key).await, PAUSED), "the agent stays paused");
+    assert_eq!(g.app.db.pauses().await.unwrap().len(), 1);
+
+    // It can be written again. What was asked and what came of it are both there, in that order,
+    // and the agent is still paused.
+    sqlx::query("ALTER TABLE audit_away RENAME TO audit").execute(&g.app.db.pool).await.unwrap();
+    let log = g.audit("kind=admin&q=agent.resume").await;
+    let said: Vec<&str> = log.iter().rev().filter(|r| r["action"] == "agent.resume").map(|r| r["outcome"].as_str().unwrap()).collect();
+    assert_eq!(said, ["ok", "failed"], "{log:?}");
+    assert_eq!(g.api("GET", "/agents/bot", Value::Null).await.ok()["status"], "paused");
+    assert!(refused(&get_order(&g, &g.url, &key).await, PAUSED));
+
+    // With the log in order, a resume works, and its record is there by the time it is answered.
+    assert_eq!(resume(&g, "bot").await["already"], false);
+    let rows = sqlx::query("SELECT COUNT(*) FROM audit WHERE action = 'agent.resume' AND outcome = 'ok'");
+    let n: i64 = sqlx::Row::try_get(&rows.fetch_one(&g.app.db.pool).await.unwrap(), 0).unwrap();
+    assert_eq!(n, 2, "no waiting for the writer: the record was there before the answer");
+    assert_eq!(get_order(&g, &g.url, &key).await["isError"], false);
+}
+
+/// An agent that is paused because it runs wild keeps calling. Its refused calls do not fill the
+/// log without end: the first ten in a minute are recorded one by one and the rest as one sum.
+/// Every one of them is refused, and every one is in the metrics.
+#[tokio::test]
+async fn the_refused_calls_of_a_stopped_caller_are_summed_up() {
+    const CALLS: u64 = 57;
+    let g = start().await;
+    let (_, key) = g.ready(json!({})).await;
+    pause(&g, "bot", "It runs wild").await;
+    let before = reached(&g);
+    for _ in 0..CALLS {
+        assert!(refused(&get_order(&g, &g.url, &key).await, PAUSED));
+    }
+    assert_eq!(reached(&g), before);
+    let paused = async || {
+        let log = g.audit("kind=call&limit=1000").await;
+        log.into_iter().filter(|r| r["outcome"] == "paused").collect::<Vec<_>>()
+    };
+    // The minute is over.
+    g.app.record_refused(i64::MAX).await;
+    let all = paused().await;
+    // The calls may have fallen into two minutes, and then each minute has its first ten.
+    let one_by_one: Vec<&Value> = all.iter().filter(|r| r["detail"]["sum"].is_null()).collect();
+    let limit = kronborg::state::REFUSALS_RECORDED as usize;
+    assert!(one_by_one.len() == limit || one_by_one.len() == 2 * limit, "{}", one_by_one.len());
+    assert!(one_by_one.iter().all(|r| r["action"] == "shop_getOrder" && r["detail"]["stopped"] == "caller"));
+    let sums: Vec<&Value> = all.iter().filter(|r| r["detail"]["sum"] == true).collect();
+    assert!(!sums.is_empty() && sums.len() <= 2, "{sums:?}");
+    for s in &sums {
+        assert_eq!(
+            (s["actor"].as_str(), s["target"].as_str(), s["detail"]["stopped"].as_str()),
+            (Some("consumer:bot"), Some("ops/"), Some("caller")),
+            "{s}"
+        );
+        assert!(s["detail"]["from"].is_string() && s["detail"]["to"].is_string(), "{s}");
+    }
+    let summed: u64 = sums.iter().map(|s| s["detail"]["calls"].as_u64().unwrap()).sum();
+    assert_eq!(one_by_one.len() as u64 + summed, CALLS, "every refused call is in the log, on its own or in a sum");
+    // Nothing is recorded twice.
+    g.app.record_refused(i64::MAX).await;
+    assert_eq!(paused().await.len(), all.len());
+
+    let metrics = g.http.get(format!("{}/metrics", g.url)).bearer_auth(ADMIN).send().await.unwrap().text().await.unwrap();
+    let counted: f64 = metrics
+        .lines()
+        .filter(|l| l.starts_with("kronborg_tool_calls_total") && l.contains(r#"outcome="paused""#))
+        .map(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
+        .sum();
+    assert_eq!(counted as u64, CALLS, "the metrics count each refused call");
+
+    // The stop on everything is summed up apart from the agent's own.
+    resume(&g, "bot").await;
+    stop_everything(&g).await;
+    for _ in 0..15 {
+        assert!(refused(&get_order(&g, &g.url, &key).await, STOPPED));
+    }
+    g.app.record_refused(i64::MAX).await;
+    let everything: Vec<Value> = paused().await.into_iter().filter(|r| r["detail"]["stopped"] == "everything").collect();
+    let in_sums: u64 = everything.iter().filter_map(|r| r["detail"]["calls"].as_u64()).sum();
+    assert_eq!(everything.iter().filter(|r| r["detail"]["sum"].is_null()).count() as u64 + in_sums, 15);
+}
+
+/// The index that answers "when did this agent last call" is built after the start, so that a
+/// large log does not keep a replica from serving. The question is answered without it too.
+#[tokio::test]
+async fn the_index_of_the_log_is_built_after_the_start() {
+    let g = start().await;
+    let (_, key) = g.ready(json!({})).await;
+    let postgres = std::env::var("TEST_POSTGRES_URL").is_ok();
+    let there = async || {
+        let q = if postgres {
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM pg_indexes WHERE indexname = 'audit_actor_at'"
+        } else {
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'audit_actor_at'"
+        };
+        let n: i64 = sqlx::Row::try_get(&sqlx::query(q).fetch_one(&g.app.db.pool).await.unwrap(), 0).unwrap();
+        n == 1
+    };
+    // The gateway builds it in the background once it has started. Here it is taken away again,
+    // to see what a gateway does that does not have it yet.
+    let waited = Instant::now();
+    while !there().await {
+        assert!(waited.elapsed() < Duration::from_secs(10), "the gateway builds the index by itself after the start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sqlx::query("DROP INDEX audit_actor_at").execute(&g.app.db.pool).await.unwrap();
+    kronborg::db::Db::connect(&g.db).await.unwrap();
+    assert!(!there().await, "connecting to the database does not build it, so a start does not wait for it");
+    assert_eq!(get_order(&g, &g.url, &key).await["isError"], false);
+    flush(&g.app).await;
+    assert!(g.api("GET", "/agents/bot", Value::Null).await.ok()["last_seen"].is_string(), "answered without the index");
+
+    g.app.db.index_audit_by_actor().await;
+    assert!(there().await);
+    assert!(g.api("GET", "/agents/bot", Value::Null).await.ok()["last_seen"].is_string());
+    // Asking again changes nothing, and two replicas that ask at once do not get in each other's way.
+    tokio::join!(g.app.db.index_audit_by_actor(), g.app.db.index_audit_by_actor());
+    assert!(there().await);
+
+    if postgres {
+        // A build that was cut short leaves an index that PostgreSQL never uses. The next start repairs it.
+        let valid = async || {
+            let q = "SELECT indisvalid FROM pg_index WHERE indexrelid = 'audit_actor_at'::regclass";
+            sqlx::Row::try_get::<bool, _>(&sqlx::query(q).fetch_one(&g.app.db.pool).await.unwrap(), 0).unwrap()
+        };
+        sqlx::query("UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'audit_actor_at'::regclass")
+            .execute(&g.app.db.pool)
+            .await
+            .unwrap();
+        assert!(!valid().await);
+        g.app.db.index_audit_by_actor().await;
+        assert!(valid().await);
+    }
+}
