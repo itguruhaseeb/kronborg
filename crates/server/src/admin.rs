@@ -982,7 +982,7 @@ async fn list_servers(State(app): State<App>, _op: Operator) -> Api {
     Ok(Json(json!(out)))
 }
 
-/// The access rules of a server that match nobody as the gateway is set up, each with the reason.
+/// The access rules of a server that match nobody although people can sign in, each with the reason.
 fn unmatched_rules(app: &App, s: &Server) -> Vec<Value> {
     let why = |a: &AccessRule| crate::auth::unmatched(&app.config, &a.subject).map(|w| json!({ "subject": a.subject, "reason": w }));
     s.access.iter().filter_map(why).collect()
@@ -1022,10 +1022,7 @@ async fn check_server(app: &App, s: &Server, old: Option<&Server>) -> Result<(),
         }
         // A rule that is already stored can stay while something else is changed. A new one has to mean someone.
         let stored = old.is_some_and(|o| o.access.iter().any(|x| x.subject == r.subject));
-        if !stored
-            && !app.config.issuers().next().is_none()
-            && let Some(why) = crate::auth::unmatched(&app.config, &r.subject)
-        {
+        if !stored && let Some(why) = crate::auth::unmatched(&app.config, &r.subject) {
             return Err(bad(why));
         }
     }

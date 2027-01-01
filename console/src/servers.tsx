@@ -325,6 +325,10 @@ function Editor({
                           );
                         })()}
                     </div>
+                    {/* Nothing is wrong with such a rule, so this is a remark and no warning. */}
+                    {custom(a.subject) && issuers.length === 0 && (
+                      <small>Applies once sign-in is set up. No issuer is trusted yet, so this rule matches nobody for now.</small>
+                    )}
                   </td>
                   <td>
                     <select

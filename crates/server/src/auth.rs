@@ -217,13 +217,16 @@ pub fn same_person(a: &str, b: &str) -> bool {
     x == y || ends(x, y) || ends(y, x)
 }
 
-/// Why an access rule for this subject matches nobody under the current settings, if that is so.
+/// Why an access rule for this subject matches nobody although people can sign in, if that is so:
+/// it names an issuer that is not trusted, or names none where several are.
+///
+/// Without any issuer, a rule for a user or a group matches nobody yet, and nothing about it is
+/// wrong: it waits for sign-in to be set up, as one in the sample data does. That is no fault to
+/// mark, so it is not reported here. The console says it beside the rule.
 pub fn unmatched(cfg: &Config, subject: &str) -> Option<String> {
     let (kind, name) = subject.split_once(':').filter(|(k, _)| matches!(*k, "user" | "group"))?;
     let issuers: Vec<&str> = cfg.issuers().collect();
-    let Some(first) = issuers.first() else {
-        return Some("No issuer is trusted, so nobody can sign in and this rule matches nobody.".into());
-    };
+    let first = issuers.first()?;
     if issuers.iter().any(|i| name.strip_prefix(i).is_some_and(|rest| rest.starts_with('#'))) {
         return None;
     }
@@ -362,7 +365,10 @@ mod tests {
                 assert_eq!(unmatched(cfg, subject), None);
             }
         }
-        assert!(unmatched(&none, "user:alice").unwrap().starts_with("No issuer is trusted"));
+        // Without an issuer a rule for a person waits for sign-in, and that is not a fault.
+        for subject in ["user:alice", "group:support", "user:https://a.example#alice"] {
+            assert_eq!(unmatched(&none, subject), None, "{subject}");
+        }
         assert_eq!((unmatched(&one, "user:alice"), unmatched(&one, "group:#ops")), (None, None));
         assert_eq!(unmatched(&one, "user:https://a.example#alice"), None);
         assert!(unmatched(&one, "user:https://b.example/realm#alice").unwrap().contains("https://b.example/realm, which is not among"));

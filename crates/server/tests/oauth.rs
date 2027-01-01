@@ -241,6 +241,47 @@ async fn one_issuer_keeps_the_names_of_0_1_0() {
     assert_eq!(status(idp.token(posing)).await, 404);
 }
 
+/// Without an issuer, a rule for a group or a user waits for sign-in to be set up. Nothing about it
+/// is wrong, and the sample data has one, so no server is marked for it.
+#[tokio::test]
+async fn without_an_issuer_a_rule_for_people_waits_and_is_no_fault() {
+    let g = start().await;
+    let (_, key) = g.ready(json!({})).await;
+    let waiting = ["group:support", "user:alice", "user:https://login.example.com#alice"];
+    let mut s = g.api("GET", "/servers/ops", Value::Null).await.ok();
+    s["access"].as_array_mut().unwrap().extend(waiting.iter().map(|x| json!({ "subject": x })));
+    g.api("PUT", "/servers/ops", s).await.ok();
+    // The same for rules that an earlier version stored without a check.
+    let (svc, _) = (g.api("GET", "/services", Value::Null).await.ok()[0]["id"].clone(), 0);
+    g.api("POST", "/servers", json!({ "slug": "old", "name": "Old", "members": [{ "service_id": svc }], "access": [] })).await.ok();
+    let id = g.api("GET", "/servers/old", Value::Null).await.ok()["id"].as_str().unwrap().to_string();
+    let access: Vec<AccessRule> = waiting.iter().map(|x| serde_json::from_value(json!({ "subject": x })).unwrap()).collect();
+    g.app
+        .db
+        .modify(Table::Servers, &id, |s: &mut Server| {
+            s.access = access.clone();
+            true
+        })
+        .await
+        .unwrap();
+    g.app.commit().await.unwrap();
+
+    let list = g.api("GET", "/servers", Value::Null).await.ok();
+    let shown = [
+        g.api("GET", "/servers/ops", Value::Null).await.ok(),
+        g.api("GET", "/servers/old", Value::Null).await.ok(),
+        list[0].clone(),
+        list[1].clone(),
+    ];
+    for s in &shown {
+        assert_eq!((s["unmatched"].clone(), s["clashes"].clone()), (json!([]), json!([])), "{}", s["slug"]);
+        assert!(s["access"].as_array().unwrap().len() >= 3, "the rules are kept: {}", s["access"]);
+    }
+    // They let nobody in, and the agent with a key is served as before.
+    assert_eq!(g.rpc("not-a-key-and-no-token", "tools/list", json!({})).await.status, 401);
+    assert!(!g.tools(&key).await.is_empty());
+}
+
 /// A role is a group name, and a group name means what one issuer says it means.
 #[tokio::test]
 async fn with_two_issuers_one_of_them_signs_operators_in() {
