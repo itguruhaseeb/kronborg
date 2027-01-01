@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fills a gateway with sample data: two services, a published server, two agents and some traffic.
+"""Fills a gateway with sample data: two services, a published server, a model route, two agents and some traffic.
 
     kronborg demo-api &
     KRONBORG_EGRESS_ALLOW=127.0.0.0/8 kronborg serve &
@@ -80,6 +80,16 @@ for slug, name, owner, purpose, quota in AGENTS:
     c = api("POST", "/agents", {"slug": slug, "name": name, "owner": owner, "purpose": purpose, "daily_quota": quota})
     keys[slug] = (c["id"], api("POST", f"/agents/{c['id']}/keys", {"name": "production", "expires_days": 90})["token"])
 
+# Requests to models go through the gateway too. The sample API also answers as a model provider, with canned
+# answers, so no key of a real provider is needed. Each model has a price, so the console shows money.
+api("POST", "/model-providers", {"slug": "mock", "name": "Mock provider", "format": "openai", "base_url": f"{args.api}/mock/openai/v1",
+                                 "models": ["mock-small", "mock-large"], "secret": "mock-provider-key",
+                                 "prices": {"mock-small": {"input": 0.15, "output": 0.6}, "mock-large": {"input": 2.5, "output": 10}}})
+api("POST", "/model-routes", {"slug": "assistants", "name": "Assistants", "providers": ["mock"],
+                              "access": [{"subject": f"agent:{keys['support-copilot'][0]}", "models": ["mock-small"]},
+                                         {"subject": f"agent:{keys['nightly-reports'][0]}", "models": ["mock-large"]}]})
+api("PUT", f"/agents/{keys['support-copilot'][0]}/budget", {"daily_tokens": 2_000_000, "daily_cost": 5})
+
 SUPPORT = {
     "slug": "support", "name": "Support desk", "instructions": "Look up the order before changing it.",
     "members": [{"service_id": shop["id"]}, {"service_id": status["id"]}],
@@ -96,12 +106,29 @@ api("POST", "/servers", {"slug": "everything", "name": "Everything", "mode": "se
                          "access": [{"subject": "authenticated", "max_risk": "read"}]})
 
 
-def call(who, name, arguments):
+def named(run):
+    """The header that makes requests one run: what an agent did in one piece of work, on one page of the console."""
+    return {"X-Kronborg-Run": run} if run else {}
+
+
+def call(who, name, arguments, run=None):
     version = "2026-07-28"
     meta = {"io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}}}
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments, "_meta": meta}}
-    headers = {"MCP-Protocol-Version": version, "Mcp-Method": "tools/call", "Mcp-Name": name, "Accept": "application/json, text/event-stream"}
+    headers = {"MCP-Protocol-Version": version, "Mcp-Method": "tools/call", "Mcp-Name": name, "Accept": "application/json, text/event-stream", **named(run)}
     r = urllib.request.Request(f"{args.url}/mcp/support", json.dumps(body).encode(), {"Content-Type": "application/json", "Authorization": f"Bearer {keys[who][1]}", **headers})
+    try:
+        with urllib.request.urlopen(r) as f:
+            return json.load(f)
+    except urllib.error.HTTPError as e:
+        return json.load(e)
+
+
+def ask(who, model, text, run=None):
+    """One request to a model through the route, as an SDK for the OpenAI format would send it."""
+    body = {"model": model, "messages": [{"role": "user", "content": text}]}
+    r = urllib.request.Request(f"{args.url}/models/assistants/v1/chat/completions", json.dumps(body).encode(),
+                               {"Content-Type": "application/json", "Authorization": f"Bearer {keys[who][1]}", **named(run)})
     try:
         with urllib.request.urlopen(r) as f:
             return json.load(f)
@@ -116,7 +143,6 @@ menu = [
     (14, "nightly-reports", "orders_listOrders", lambda: {"limit": 100}),
     (10, "support-copilot", "orders_getCustomer", lambda: {"id": random.randint(1, 3)}),
     (8, "support-copilot", "status_checkRegion", lambda: {"ms": random.randint(5, 60)}),
-    (4, "support-copilot", "orders_refundOrder", lambda: {"id": 1002, "body": {"reason": "Damaged on arrival"}}),
     (4, "nightly-reports", "orders_deleteOrder", lambda: {"id": 1001}),
     (4, "support-copilot", "orders_listOrders", lambda: {"status": "lost"}),
     (3, "support-copilot", "status_getIncident", lambda: {"code": 404}),
@@ -125,14 +151,38 @@ for _ in range(args.calls):
     _, who, tool, make = random.choices(menu, [m[0] for m in menu])[0]
     call(who, tool, make())
 
-# Four calls that wait for an approver, whatever the traffic above was. The same call twice is one request.
-for tool, arguments in (
-    ("orders_refundOrder", {"id": 1002, "body": {"reason": "Damaged on arrival"}}),
-    ("orders_refundOrder", {"id": 1003, "body": {"reason": "Charged twice"}}),
-    ("orders_deleteOrder", {"id": 1001}),
-    ("orders_notifyCustomer", {"id": 2, "body": {"subject": "Your refund", "body": "We have refunded the card ending 4242. Write to help@northwind.example with questions."}}),
-):
-    call("support-copilot", tool, arguments)
+# What the agents asked their models outside of any named piece of work. The last request names a model that
+# the route does not give this agent.
+for order in (1001, 1002, 1003) * 2:
+    ask("support-copilot", "mock-small", f"A customer asks where order {order} is. Write a short, friendly answer.")
+ask("support-copilot", "mock-large", "Write a long apology to a customer.")
+
+# Pieces of work that carry a name, so that each is one run in the console. A ticket of the support copilot: it
+# asks its model, reads the order and the customer, and then wants to do something that cannot be undone. That
+# call waits for an approver. There are four of them, whatever the traffic above was, and the first ticket
+# needed no approval.
+TICKETS = (
+    ("ticket-4811", 1003, 1, None, None),
+    ("ticket-4812", 1002, 2, "orders_refundOrder", {"id": 1002, "body": {"reason": "Damaged on arrival"}}),
+    ("ticket-4813", 1003, 1, "orders_refundOrder", {"id": 1003, "body": {"reason": "Charged twice"}}),
+    ("ticket-4814", 1001, 1, "orders_deleteOrder", {"id": 1001}),
+    ("ticket-4815", 1002, 2, "orders_notifyCustomer",
+     {"id": 2, "body": {"subject": "Your refund", "body": "We have refunded the card ending 4242. Write to help@northwind.example with questions."}}),
+)
+for run, order, customer, tool, arguments in TICKETS:
+    ask("support-copilot", "mock-small", f"A customer wrote about order {order}. What should I look up first?", run)
+    call("support-copilot", "orders_getOrder", {"id": order}, run)
+    call("support-copilot", "orders_getCustomer", {"id": customer}, run)
+    ask("support-copilot", "mock-small", f"Here are order {order} and its customer. What is the right next step?", run)
+    if tool:
+        call("support-copilot", tool, arguments, run)
+
+# The report of the night: it reads, asks its model, and tries one thing that its rule does not allow.
+call("nightly-reports", "orders_listOrders", {"status": "shipped", "limit": 100}, "sales-report")
+call("nightly-reports", "orders_listOrders", {"status": "pending", "limit": 100}, "sales-report")
+for part in ("orders by status", "refunds", "the week against the last"):
+    ask("nightly-reports", "mock-large", f"Summarize today's {part} for the sales report.", "sales-report")
+call("nightly-reports", "orders_deleteOrder", {"id": 1001}, "sales-report")
 
 api("PUT", "/servers/support", {**SUPPORT, "approval_wait_seconds": 20})
 

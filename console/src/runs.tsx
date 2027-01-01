@@ -251,6 +251,11 @@ function what(s: Step): { kind: string; name: ReactNode; about: ReactNode } {
       <>
         {[s.server ? `server ${s.server}` : "", args].filter(Boolean).join(", ")}
         {s.approval?.by ? `, approved by ${s.approval.by.replace(/^operator:/, "")}` : s.confirmed ? ", confirmed by the person at the agent" : ""}
+        {s.approval?.id && (s.outcome === "approval_requested" || s.outcome === "waiting_for_approval") && (
+          <>
+            , <a href={`#/approvals/${s.approval.id}`}>the request to an approver</a>
+          </>
+        )}
         {s.preview ? ", preview only" : ""}
       </>
     ),

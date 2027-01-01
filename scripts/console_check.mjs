@@ -5,7 +5,9 @@
 // First, by the API: no server of the sample data needs attention. Then, on every page, at every
 // size: no script errors, no warning about the sample data, and the page is not wider than the
 // screen. On the way it pauses an agent from the Overview in at most three clicks, stops all agent
-// traffic and resumes both, so that those pages are looked at as well and nothing is left stopped. A bar that holds a decision is on the screen without scrolling. On the phone, nothing has
+// traffic and resumes both, so that those pages are looked at as well and nothing is left stopped. The
+// Overview opens with its four answers, the menu of a phone opens and closes, and the addresses that
+// pages had before the menu was grouped still lead to them. A bar that holds a decision is on the screen without scrolling. On the phone, nothing has
 // to be scrolled sideways to be read, a table included, and no name is broken in the middle of a
 // word while there is room for it. On the desktop, the Tab key reaches every control, each shows
 // where the focus is, and nothing can be clicked that the keyboard cannot reach.
@@ -201,6 +203,11 @@ for (const [size, options, keyboard, larger] of sizes) {
     await page.waitForSelector("dialog[open]", { state: "detached" });
   };
 
+  /** The number beside Approvals that can be seen: in the top line of a phone, in the menu of a desktop. */
+  const counted = async () => ((await page.locator("nav .count").evaluateAll((all) => all.find((e) => e.getClientRects().length > 0)?.textContent)) ?? "none shown");
+  /** The address that the page has now, as the console writes it. */
+  const at = () => page.evaluate(() => location.hash.replace(/^#\/?/, ""));
+
   // Signing in, with the keyboard alone.
   await page.goto(url);
   await page.waitForSelector("input");
@@ -211,6 +218,34 @@ for (const [size, options, keyboard, larger] of sizes) {
   await page.waitForSelector("nav");
   await page.waitForLoadState("networkidle");
   await seen("overview");
+  // The Overview answers four questions before anything else, and the sample data gives each an answer.
+  const answers = await page.locator("main .answers section h2").allTextContents();
+  if (answers.join(", ") !== "Waiting for a person, Active agents, Stopped by the gateway, Cost today") {
+    problems.push(`${size}: the Overview does not open with its four answers, it has: ${answers.join(", ") || "none"}`);
+  }
+  if ((await page.locator("main .answers section .note").count()) !== 1) problems.push(`${size}: an answer of the Overview is empty with the sample data, or the day of the cost is not said`);
+  if (!(await page.textContent("main .answers section:last-child .figure")).includes("$")) problems.push(`${size}: the Overview does not say in money what today cost, and the sample's models have prices`);
+  if (!keyboard) {
+    // A phone folds the menu under one button, and what waits for approval stays in the top line.
+    if (await page.locator("#menu").isVisible()) problems.push(`${size}: the menu is open before it is asked for`);
+    if (!(await page.locator("nav .waits").isVisible())) problems.push(`${size}: the top line does not say that calls wait for approval`);
+    await page.click("nav button.menu");
+    await page.waitForSelector("#menu.open");
+    await seen("the menu");
+    const groups = await page.locator("#menu .group").allTextContents();
+    if (groups.join(", ") !== "Tools, Models, Activity, Settings") problems.push(`${size}: the menu does not have its four groups, it has: ${groups.join(", ")}`);
+    await page.click("#menu a[href='#/servers']");
+    await page.waitForSelector("main h1:text-is('MCP servers')");
+    if (await page.locator("#menu").isVisible()) problems.push(`${size}: the menu stays open over the page that was chosen in it`);
+    await open("");
+  } else if (await page.locator("nav button.menu").isVisible()) problems.push(`${size}: the button that opens the menu of a phone is shown on a desktop`);
+  // An auditor gets from a reason to the records behind it.
+  await page.click("main .answers a[href^='#/audit/outcome:']");
+  await page.waitForSelector("main .filter");
+  await settled("audit log, one reason");
+  if ((await page.locator("main table tbody tr").count()) === 0) problems.push(`${size}: the audit log shows no record for a reason that the Overview counts`);
+  await seen("audit log, what was stopped for one reason");
+  await open("");
   await page.click("text=Show table");
   await page.waitForSelector("figure table");
   await seen("the chart as a table");
@@ -245,7 +280,7 @@ for (const [size, options, keyboard, larger] of sizes) {
   // undone, so each size refuses one of the sample's four requests and leaves the rest to the next.
   await open("approvals", "main article.request");
   const waits = await page.locator("main article.request").count();
-  if ((await page.textContent("nav .count")) !== String(waits)) problems.push(`${size}: the count in the menu is not the ${waits} calls that wait`);
+  if ((await counted()) !== String(waits)) problems.push(`${size}: the count beside Approvals is not the ${waits} calls that wait`);
   await seen("approvals");
   await page.click("main article.request:has(.covered) h2 a");
   await page.waitForSelector("main article.request .covered");
@@ -268,7 +303,7 @@ for (const [size, options, keyboard, larger] of sizes) {
   await page.waitForSelector("main .panel table");
   await settled("approvals, one refused");
   if ((await page.locator("main article.request").count()) !== waits - 1) problems.push(`${size}: the refused call still waits`);
-  if ((await page.textContent("nav .count")) !== String(waits - 1)) problems.push(`${size}: the count in the menu does not follow a decision`);
+  if ((await counted()) !== String(waits - 1)) problems.push(`${size}: the count beside Approvals does not follow a decision`);
   await seen("approvals, one refused");
   await page.click("main .panel table td a");
   await page.waitForSelector("main article.request .badge:has-text('refused')");
@@ -290,7 +325,7 @@ for (const [size, options, keyboard, larger] of sizes) {
   await seen("overview, an agent paused");
   // The page was called Consumers at first, and a link to it still leads to the agents.
   await open("consumers", "main .panel table");
-  if ((await page.textContent("main h1")) !== "Agents") problems.push(`${size}: the old address #/consumers does not show the agents`);
+  if ((await page.textContent("main h1")) !== "Agents" || (await at()) !== "agents") problems.push(`${size}: the old address #/consumers does not lead to #/agents`);
   await open("agents", "main .panel table");
   if ((await page.locator("main .notice:has-text('Paused by')").count()) !== 1) problems.push(`${size}, agents: the page does not say who paused the agent and why`);
   await seen("agents, one paused", true);
@@ -331,8 +366,34 @@ for (const [size, options, keyboard, larger] of sizes) {
   const left = await stops();
   if (left.length) problems.push(`${size}: the walk left something paused or stopped: ${left.join(", ")}`);
 
+  // One agent: what it may do, what it did, and what of it waits for a person.
+  await open("agents", "main .panel table");
+  await page.click("main .panel h2 a:text-is('Support copilot')");
+  await page.waitForSelector("main .panel:has(h2:text-is('Waiting for approval')) a[href^='#/approvals/']");
+  await seen("an agent");
+
+  // Models. Both pages were one page at #/models, and that address still leads to the routes.
+  await open("models/routes");
+  await seen("model routes");
+  await open("models/providers");
+  await seen("model providers");
+  await open("models");
+  if ((await page.textContent("main h1")) !== "Model routes" || (await at()) !== "models/routes") problems.push(`${size}: the old address #/models does not lead to #/models/routes`);
+
+  // Runs: the pieces of work of the sample data, and one of them step by step.
+  await open("runs");
+  await seen("runs");
+  await page.click("main td a:text-is('ticket-4812')");
+  await page.waitForSelector("main h1:has-text('ticket-4812')");
+  await settled("a run");
+  if ((await page.locator("main a[href^='#/approvals/']").count()) === 0) problems.push(`${size}: the run that ends in a call that waits does not link to the request`);
+  await seen("a run");
+
   await open("operators");
   await seen("operators");
+  // The sample gateway sends no notices, and the page says what to set so that it does.
+  await open("notifications", "main .empty a[href='#/approvals']");
+  await seen("notifications");
   await open("audit");
   await seen("audit log");
   await page.click("main td button");

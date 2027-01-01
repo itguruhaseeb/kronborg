@@ -13,7 +13,7 @@ kronborg demo-api &                                     # sample API and mock pr
 KRONBORG_EGRESS_ALLOW=127.0.0.0/8 kronborg serve &      # prints the first administrator's token
 ```
 
-In the console under **Models**, add a provider with the address `http://127.0.0.1:9100/mock/openai/v1`, the models `mock-small` and `mock-large`, and the key `mock-provider-key`. Add a route, tick the provider, and add a rule for an agent. Then, with that agent's key:
+In the console under **Models**, open **Providers** and add a provider with the address `http://127.0.0.1:9100/mock/openai/v1`, the models `mock-small` and `mock-large`, and the key `mock-provider-key`. Open **Routes**, add a route, tick the provider, and add a rule for an agent. Then, with that agent's key:
 
 ```python
 from openai import OpenAI

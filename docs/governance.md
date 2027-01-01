@@ -213,7 +213,7 @@ Operators without the `approver` role see that a call waits and the names of its
 
 **Stops come first.** A pause of the caller or a stop of all agent traffic ends a held call within two seconds. An approval given while the caller is stopped runs nothing until the stop is lifted, and the request's page says so. The same goes for the key: a held call ends when the key it came with is revoked, or when its agent is removed or turned off, and whatever an approver says afterwards runs nothing through that key.
 
-**Notices.** With `KRONBORG_APPROVAL_WEBHOOK_URL` set, the gateway sends one request to that address when a call starts to wait. It carries the request's id and a link to its page, the agent, the server, the service, the tool with its title, the risk, the effect, and the two times, and never a value of an argument. In the format `generic` it is signed: the header `X-Kronborg-Signature` is `sha256=` and the HMAC-SHA256, in hex, of the header `X-Kronborg-Timestamp`, a dot and the body, keyed with `KRONBORG_APPROVAL_WEBHOOK_SECRET`. Check both, and refuse a timestamp that is old. The format `slack` sends one line of text to a Slack incoming webhook, which has no signature. A notice is tried four times within a quarter of a minute. A receiver that fails, hangs or is refused by the [network rules](configuration.md) changes nothing for the call: it waits in the inbox all the same. `kronborg_approval_notices_total` counts what was sent, what failed and what was refused.
+**Notices.** With `KRONBORG_APPROVAL_WEBHOOK_URL` set, the gateway sends one request to that address when a call starts to wait. It carries the request's id and a link to its page, the agent, the server, the service, the tool with its title, the risk, the effect, and the two times, and never a value of an argument. In the format `generic` it is signed: the header `X-Kronborg-Signature` is `sha256=` and the HMAC-SHA256, in hex, of the header `X-Kronborg-Timestamp`, a dot and the body, keyed with `KRONBORG_APPROVAL_WEBHOOK_SECRET`. Check both, and refuse a timestamp that is old. The format `slack` sends one line of text to a Slack incoming webhook, which has no signature. A notice is tried four times within a quarter of a minute. A receiver that fails, hangs or is refused by the [network rules](configuration.md) changes nothing for the call: it waits in the inbox all the same. `kronborg_approval_notices_total` counts what was sent, what failed and what was refused. The console's **Notifications** page, under Settings, says whether notices are sent, to which host and in which format, and whether the network rules let the gateway call that address. An administrator can send a test notice from there and read what the receiver answered. The page never shows the address itself, which can be a secret.
 
 **On record.** Every step is in the [audit log](#audit-log) and in the agent's [run](#runs): the call that asked (`approval_requested`), each call that found the request still open (`waiting_for_approval`), the decision with the approver, the note and whether they had issued a key (`approval.approve`, `approval.refuse`), the expiry (`approval.expire`), and the call that ran, which names the request and the approver under `detail.approval`. A decision and its record are stored in one transaction, and so is an expiry, so no call runs on an approval that the log does not have. A decision that cannot be written that way is answered with 503, and is not made later. Metrics: `kronborg_approvals_total` by `event`, `kronborg_approvals_waiting` and `kronborg_approvals_held`.
 
@@ -237,9 +237,9 @@ Three controls stop calls at once, without touching keys, rules or revisions. Ea
 
 | Control | What it stops | Who may | Who may lift it |
 |---|---|---|---|
-| Pause an agent | Every request made with that agent's keys, on every MCP server | `approver` or `admin` | `admin` |
-| Pause a person | Every request made with that person's tokens, on every MCP server | `approver` or `admin` | `admin` |
-| Stop all agent traffic | Every request to every MCP server, whether it comes with a key, with a token or with neither | `approver` or `admin`, after typing `stop everything` | `admin` |
+| Pause an agent | Every request made with that agent's keys, on every MCP server and every model route | `approver` or `admin` | `admin` |
+| Pause a person | Every request made with that person's tokens, on every MCP server and every model route | `approver` or `admin` | `admin` |
+| Stop all agent traffic | Every request to every MCP server and every model route, whether it comes with a key, with a token or with neither | `approver` or `admin`, after typing `stop everything` | `admin` |
 
 In the console, **Pause…** stands beside each agent on the Overview and under **Agents**. **Pause a person…** is under **Agents** once an issuer is set up. **Stop all agents…** is at the top of both pages. While everything is stopped, a red banner on every page says who stopped it, when and why. Operators, the console and the management API keep working throughout.
 
@@ -279,6 +279,19 @@ Each record's signature covers the record before it, keyed by the master key. Ed
 A call starts only when the log has room for its record. With `KRONBORG_AUDIT_SYNC=true`, its result is also held back until the record is committed.
 
 The gateway never deletes audit records. Plan for the growth, and archive before deleting, since a gap shows as a broken chain.
+
+## The Overview
+
+The console opens with four answers, so that nobody has to go looking for them:
+
+- **Waiting for a person.** The calls that wait for an approver, and the changes of an API that wait for a reviewer. Each links to where it is decided.
+- **Active agents.** How many of the agents called a tool or a model in the last 24 hours, and the five that called most. A paused agent that keeps calling is marked.
+- **Stopped by the gateway.** What the gateway itself ended in the last 24 hours, so that it never reached an API or a model, by reason: the agent was paused, a rule does not allow it, a person said no, it is held for a person to decide, a rate limit or a quota, the budget of the day, a check of the gateway, or a limit that could not be checked. Each reason links to the audit log with exactly those records. [The API](api.md#shapes) lists the outcomes behind each reason.
+- **Cost today.** The tokens of the UTC day over all agents, in money where the models have prices, and when the day starts again.
+
+Under them, the steps to set a gateway up stay until each is done: a service, a live revision, an MCP server, an agent with a key, and, for models, a provider and a route. The steps for models can be set aside with **Not now**.
+
+The figures are counted from the audit log when the page opens, and again every 30 seconds while it is open. With 100,000 records in one day that takes about a third of a second on SQLite and less on PostgreSQL. SQLite has one connection, which the page holds for that long, so a gateway that busy belongs on PostgreSQL.
 
 ## Runs
 
