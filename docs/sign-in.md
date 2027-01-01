@@ -44,7 +44,7 @@ The console has to be served over HTTPS, because the session cookie is marked `S
 - **End:** after 12 hours the person signs in again, whatever the provider says (`KRONBORG_SESSION_HOURS`).
 - **Sign-out** ends the session in the database first, which holds on every replica and does not need the provider. Then the browser is sent to the provider's own sign-out address, where it publishes one. The gateway does not listen for sign-outs that start at the provider (back-channel logout): such a session lasts until its next renewal.
 - **Requests that change something** and come with the cookie must also carry a header that only the console can set, with a value of that session, and must not name another origin. A page of another site that makes the browser send a request is refused (403). Requests with a bearer token are as before.
-- **The audit log** has every sign-in (`session.create`), every refused one with the reason (`session.refuse`), a renewal that changed the roles (`session.renew`), and every end with the reason (`session.end`), each with issuer and subject. It never has a token, a code or the cookie's value.
+- **The audit log** has every sign-in (`session.create`), every sign-in of a person the provider vouched for that the gateway refused (`session.refuse`), a renewal that changed the roles (`session.renew`), and every end with the reason (`session.end`), each with issuer and subject. It never has a token, a code or the cookie's value. An answer that was refused before anybody was identified, such as one with a wrong state, is in the gateway's log with its reason and in the metric `kronborg_auth_failures_total`, and not in the audit log, because anybody can send one.
 
 An administrator sees who is signed in under **Settings, Sign-in**, and can end all sessions of one person there. That signs them out; it does not stop them from signing in again. To keep somebody out, take them out of the group at your provider, or [pause](governance.md#pause-and-stop) them.
 
@@ -98,7 +98,7 @@ Written from [Okta's documentation](https://help.okta.com/en/prod/Content/Topics
 
 ## When it does not work
 
-The sign-in page says in a sentence why a sign-in did not end in a session. The audit log has the exact reason under `session.refuse`, for instance that the ID token carries no group, that it was made for another client, or that the provider refused the code. What to look at first:
+The sign-in page says in a sentence why a sign-in did not end in a session. The gateway's log has the exact reason in a line "a sign-in to the console was refused", for instance that the ID token was made for another client, or that the provider refused the code. What to look at first:
 
 - **"No role in this console":** the ID token has no `groups` claim, or no group with the prefix. Look at the token your provider issues for this client.
 - **"Could not be reached":** the gateway cannot fetch `<issuer>/.well-known/openid-configuration`. `kronborg doctor` says whether the network rules allow it.

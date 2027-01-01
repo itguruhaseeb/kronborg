@@ -396,10 +396,14 @@ async fn an_answer_the_gateway_did_not_ask_for_gives_no_session() {
     let a = b.sign_in_with(&g, &g.url, |_, back| with(&back, "error", "access_denied")).await;
     assert_eq!(a.location, "/?signin=provider");
 
-    // Each refusal is in the audit log, and only the one good sign-in made a session.
-    let refusals = records(&g, "session.refuse").await;
-    assert_eq!(refusals.len(), 9, "{refusals:?}");
-    assert!(refusals.iter().all(|r| r["outcome"] == "denied" && r["detail"]["issuer"] == json!(idp.url)));
+    // Only the one good sign-in made a session. Each refusal is counted, and none of them wrote into the
+    // audit log, which nobody may fill from an address that is open to everyone.
+    assert!(records(&g, "session.refuse").await.is_empty());
+    let metrics = g.http.get(format!("{}/metrics", g.url)).bearer_auth(ADMIN).send().await.unwrap().text().await.unwrap();
+    assert!(
+        metrics.lines().any(|l| l.starts_with("kronborg_auth_failures_total") && l.contains("signin") && l.ends_with(" 9")),
+        "{metrics}"
+    );
     assert_eq!(records(&g, "session.create").await.len(), 1);
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions").fetch_one(&pool(&g).await).await.unwrap();
     assert_eq!(n, 1);

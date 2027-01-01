@@ -19,7 +19,7 @@ import { Field, Problem, useAction, useTableLabels } from "./ui";
 /** Why a sign-in through the company's provider brought the person back here without a session. */
 const NOT_SIGNED_IN: Record<string, string> = {
   "no-role": "Your company's sign-in knows you, but your account has no role in this console. Ask an administrator of the gateway to add you to a group that gives one.",
-  refused: "The sign-in was not accepted. Try again. If it happens again, an administrator finds the reason in the audit log.",
+  refused: "The sign-in was not accepted. Try again. If it happens again, the gateway's log says why.",
   expired: "The sign-in took longer than ten minutes, or was started in another browser. Try again.",
   provider: "Your company's sign-in did not let you in.",
   unreachable: "Your company's sign-in could not be reached. Try again in a moment.",

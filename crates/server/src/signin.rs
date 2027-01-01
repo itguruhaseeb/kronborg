@@ -153,9 +153,14 @@ async fn start(State(app): State<App>, Query(q): Query<Start>) -> Response {
 /// Takes the browser back from the provider and, when everything holds, gives it a session.
 async fn callback(State(app): State<App>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     let issuer = app.config.operator_issuer().unwrap_or_default().to_string();
+    // A refusal before the provider has vouched for anybody goes to the log and the failure count, and
+    // not to the audit log: this address is open to everyone, and nobody may fill the audit log through it.
     let refuse = |reason: String| {
-        let (app, issuer) = (app.clone(), issuer.clone());
-        async move { record(&app, "anonymous", "session.refuse", "denied", json!({ "issuer": issuer, "reason": reason })).await }
+        let app = app.clone();
+        async move {
+            app.metrics.auth_failures.with_label_values(&["signin"]).inc();
+            tracing::warn!(reason, "a sign-in to the console was refused");
+        }
     };
     let remembered = cookie(&headers, PENDING)
         .and_then(|sealed| app.keys.open("signin", sealed).ok())
@@ -419,7 +424,10 @@ pub async fn token_allowed(app: &App, token: &str, method: &Method, path: &str) 
     let name = app.snap().credentials.get(&token_hash(token)).filter(|c| c.active()).map(|c| format!("operator:{}", c.name));
     let detail = json!({ "method": method.as_str(), "path": path });
     if first_administrator(app, token) {
-        record(app, name.as_deref().unwrap_or("operator:bootstrap"), "emergency.use", "ok", detail).await;
+        // A first administrator's token that was revoked is refused a moment later, like any unknown token.
+        if let Some(n) = &name {
+            record(app, n, "emergency.use", "ok", detail).await;
+        }
         return Ok(());
     }
     if let Some(n) = name {
