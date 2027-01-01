@@ -8,7 +8,7 @@ This is a young project with one maintainer. Expect a first answer within about 
 
 ## Supported versions
 
-Only the latest release gets security fixes.
+Only the latest release gets security fixes. [What each security release fixed](docs/security.md#security-releases) is written up once the fixed version is out.
 
 ## Scope
 
