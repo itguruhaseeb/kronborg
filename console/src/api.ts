@@ -31,6 +31,8 @@ export interface Me {
   through_provider?: boolean;
   /** What the console repeats in a header of each changing request of such a session. */
   console?: string | null;
+  /** What the provider calls the person. Shown beside `label`, which is what rules and records go by. */
+  name?: string | null;
 }
 /** What the sign-in page offers. */
 export interface SignInOptions {
@@ -40,6 +42,7 @@ export interface SignInOptions {
 }
 export interface OpenSession {
   person: string;
+  name: string;
   issuer: string;
   subject: string;
   roles: Role[];
