@@ -651,6 +651,27 @@ impl Db {
     }
 }
 
+/// For `kronborg doctor`, which looks and changes nothing.
+impl Db {
+    /// Connects without creating, migrating or preparing anything.
+    pub async fn look(url: &str) -> anyhow::Result<Self> {
+        sqlx::any::install_default_drivers();
+        // One plain connection first: it says why it failed, where a pool only says that it waited.
+        use sqlx::Connection;
+        let mut one = sqlx::AnyConnection::connect(url).await?;
+        sqlx::query("SELECT 1").execute(&mut one).await?;
+        one.close().await?;
+        let pool = AnyPoolOptions::new().max_connections(1).acquire_timeout(std::time::Duration::from_secs(5)).connect(url).await?;
+        Ok(Self { pool })
+    }
+
+    /// The first record of a chain.
+    pub async fn audit_first(&self, chain: &str) -> anyhow::Result<Option<AuditRow>> {
+        let row = sqlx::query("SELECT * FROM audit WHERE chain = $1 AND seq = 1").bind(chain).fetch_optional(&self.pool).await?;
+        row.as_ref().map(audit_row).transpose()
+    }
+}
+
 fn audit_row(r: &AnyRow) -> anyhow::Result<AuditRow> {
     Ok(AuditRow {
         chain: r.try_get("chain")?,

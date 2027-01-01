@@ -141,6 +141,13 @@ async fn write_loop(db: Db, keys: Keys, chain: String, mut rx: mpsc::Receiver<It
     }
 }
 
+/// Whether the audit log in this database was written with this key, judged by the first record
+/// of its newest chain. `None` when there is no record yet. Reads one record and changes nothing.
+pub async fn key_fits(db: &Db, keys: &Keys) -> anyhow::Result<Option<bool>> {
+    let Some(chain) = db.audit_chains().await?.pop() else { return Ok(None) };
+    Ok(db.audit_first(&chain).await?.map(|r| keys.audit_mac("", &body(&r)) == r.hash))
+}
+
 #[derive(Debug, Serialize)]
 pub struct ChainReport {
     pub chain: String,

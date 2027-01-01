@@ -44,6 +44,45 @@ helm install kronborg deploy/helm/kronborg \
 
 The chart uses the released image of its own version. To take the image from your own registry, set `image.repository`. The chart sets probes, a disruption budget, and a restricted security context. Autoscaling and a Prometheus `ServiceMonitor` are options in [values.yaml](../deploy/helm/kronborg/values.yaml). The chart is linted and rendered in tests. It has not been run on a live cluster yet.
 
+## Check the settings: `kronborg doctor`
+
+When the gateway does not start, a service cannot be registered or sign-in fails, run the doctor where the gateway runs, with the gateway's settings. It takes the same environment variables and flags as `kronborg serve`.
+
+```bash
+kronborg doctor --service http://orders.internal:8080/openapi.json
+docker exec kronborg /usr/local/bin/kronborg doctor                   # in the running container
+docker compose exec gateway /usr/local/bin/kronborg doctor            # in the Compose deployment
+kubectl exec deploy/kronborg -- /usr/local/bin/kronborg doctor        # in the cluster
+```
+
+```text
+ok       Settings: they can be read and fit together
+PROBLEM  Public URL: http://kronborg.example.com/ is not https, so tokens and agent keys would cross the network unencrypted
+         To fix: Put TLS in front of the gateway and set KRONBORG_PUBLIC_URL to the https:// address.
+PROBLEM  Master key: the key from KRONBORG_MASTER_KEY cannot be used: the master key is 5 bytes; it must be 32
+         To fix: It must be 32 bytes, as base64 or as 64 hex digits. Make one with: openssl rand -base64 32
+note     Database: none yet: the gateway creates ./data/kronborg.db when it first starts
+PROBLEM  Service http://orders.internal:8080/openapi.json: orders.internal stands for 10.20.4.17, which is a private or reserved address, and the gateway calls those only when told to
+         To fix: Add the address or its network to the private networks the gateway may call: KRONBORG_EGRESS_ALLOW=10.20.4.17/32
+
+3 problems found.
+```
+
+| It looks at | And finds |
+|---|---|
+| Settings | An operator issuer that is not among the issuers, an issuer written with a `#`, a first administrator token in the wrong form, a listen address without a port |
+| Public URL | An address that is not a URL, and one without `https` on a host that is not this machine |
+| Master key | A key that is not 32 bytes, a missing key with PostgreSQL, a key file that cannot be read, and a key that is not the one the database was written with |
+| Database | A database that cannot be reached or opened, and a data folder the gateway's user cannot write to |
+| Each `--service` address | An address the [network rules](configuration.md) refuse, with the line for `KRONBORG_EGRESS_ALLOW` that allows it, and a service that does not answer. Any answer counts, also 401 or 404: the doctor sends no credential. Give it the address of an API, of its definition, of an MCP server or of a model provider, as often as you like |
+| Each OIDC issuer | An issuer that cannot be reached, one whose discovery document names another issuer, and one that publishes no keys |
+
+A line that starts with `note` is worth knowing and keeps nothing from working. The command exits with 1 when it found a problem and with 0 otherwise, and `--json` prints the findings for a script. A setting that cannot be read at all, such as a network that is no network, is refused by name before any check runs, with the exit status 2.
+
+The doctor changes nothing: it creates no database, no key and no token, and it opens an SQLite database for reading only. It prints no secret. Passwords in addresses, the master key and tokens are left out of every line, and so is the query of any address.
+
+What it cannot tell you: whether clients reach the public URL from where they are, and whether a credential you stored for a service is right. It looks from the place where it runs, so a name that only the cluster or the Compose network knows has to be checked from inside.
+
 ## The load balancer
 
 - **Never repeat a request that reached a replica.** Tool calls are `POST`s that may not be safe to run twice. `deploy/nginx.conf` moves on only when a replica could not be reached.

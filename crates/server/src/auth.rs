@@ -67,7 +67,8 @@ impl Oidc {
         Ok(serde_json::from_slice(&body)?)
     }
 
-    async fn fetch(&self, issuer: &str) -> anyhow::Result<JwkSet> {
+    /// The issuer's signing keys, read from it now. `kronborg doctor` calls this to say what is wrong with an issuer.
+    pub async fn fetch(&self, issuer: &str) -> anyhow::Result<JwkSet> {
         let base = issuer.trim_end_matches('/');
         let meta = match self.get_json(&format!("{base}/.well-known/openid-configuration")).await {
             Ok(m) => m,

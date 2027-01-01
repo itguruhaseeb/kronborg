@@ -10,6 +10,7 @@ pub mod console;
 pub mod crypto;
 pub mod db;
 pub mod demo;
+pub mod doctor;
 pub mod domain;
 pub mod egress;
 pub mod limits;
