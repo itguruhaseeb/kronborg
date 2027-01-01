@@ -104,6 +104,7 @@ pub async fn build(cfg: Config) -> anyhow::Result<(App, tokio::task::JoinHandle<
     let egress =
         Egress::with_proxy(cfg.egress_allow.iter().flatten().copied().collect(), cfg.egress_proxy.as_deref().filter(|p| !p.is_empty()))?;
     let app = App::new(cfg, db, keys, audit, egress).await?;
+    crate::signin::at_start(&app).await?;
     tokio::spawn(registry::background(app.clone()));
     Ok((app, writer))
 }

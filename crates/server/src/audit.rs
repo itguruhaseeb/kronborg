@@ -43,6 +43,8 @@ pub enum Together {
     /// What became of an undo that was started: `done`, `open` for one that may be tried again, or
     /// `unknown`. A finished one empties the kept arguments.
     UndoEnd { id: String, doc: String, status: &'static str },
+    /// A console session that begins, with the record of the sign-in. Without the record nobody is signed in.
+    Session(Box<crate::db::SessionRow>),
 }
 
 /// What became of a change that was to be stored with its record.

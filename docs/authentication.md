@@ -52,7 +52,7 @@ The gateway never forwards a caller's token upstream. It calls the API with the 
 
 Every operator can read the configuration, without secrets.
 
-Operators sign in with a token (`kbo_...`) that an administrator creates under **Operators**. The first administrator uses the bootstrap token. After creating your own, revoke that one.
+Operators sign in with a token (`kbo_...`) that an administrator creates under **Operators**. The first administrator uses the bootstrap token. After creating your own, revoke that one, unless your team will sign in through the company's provider and switch operator tokens off: then the first administrator's token is the [emergency token](sign-in.md#the-emergency-token), the one token that still works on the day the provider does not. Keep it in the company's password vault, or issue a new emergency token later under **Settings, Sign-in**.
 
 The management API also accepts access tokens from the configured issuer with the audience `<public URL>/api`. Groups named `kronborg-admin`, `kronborg-publisher`, `kronborg-reviewer`, `kronborg-auditor` and `kronborg-approver` give the roles. Change the prefix with `KRONBORG_ROLE_GROUP_PREFIX`. Where the issuer names groups by an id, as Microsoft Entra ID does, name the group of each role with `KRONBORG_ROLE_GROUPS=admin=<id>,auditor=<id>`: then only those groups give a role, and a group that is merely called `kronborg-admin` gives none.
 

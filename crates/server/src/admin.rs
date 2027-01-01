@@ -1660,6 +1660,19 @@ pub async fn issue(
     token: Option<String>,
     issued_by: Option<String>,
 ) -> anyhow::Result<(Credential, String)> {
+    issue_marked(app_db, name, holder, expires_at, token, issued_by, false).await
+}
+
+/// Issues a credential. `emergency` marks an operator token that is still taken while operator tokens are switched off.
+pub(crate) async fn issue_marked(
+    app_db: &crate::db::Db,
+    name: &str,
+    holder: Holder,
+    expires_at: Option<String>,
+    token: Option<String>,
+    issued_by: Option<String>,
+    emergency: bool,
+) -> anyhow::Result<(Credential, String)> {
     let prefix = if matches!(holder, Holder::Operator { .. }) { "kbo" } else { "kbk" };
     let token = token.unwrap_or_else(|| new_token(prefix));
     let c = Credential {
@@ -1671,6 +1684,7 @@ pub async fn issue(
         revoked_at: None,
         created_at: now(),
         issued_by,
+        emergency,
     };
     app_db.insert_credential(&token_hash(&token), &c).await?;
     Ok((c, token))
@@ -1750,9 +1764,22 @@ async fn revoke(State(app): State<App>, op: Operator, Path(id): Path<String>) ->
     if is_admin(&c) && all.iter().filter(|(_, x)| is_admin(x)).count() == 1 {
         return Err(conflict("This is the last administrator token. Create another one first."));
     }
+    // While operator tokens are switched off, the emergency token is the one way in when the company's sign-in fails.
+    let last_way_in = "Operator tokens are switched off, and this is the emergency token: the one way in when your company's sign-in does not work. \
+                       Issue a new emergency token under Settings, Sign-in, which replaces this one, or take operator tokens again first.";
+    let only_emergency = crate::signin::is_emergency(&c) && all.iter().filter(|(_, x)| crate::signin::is_emergency(x)).count() == 1;
+    if only_emergency && app.db.tokens_off().await? {
+        return Err(conflict(last_way_in));
+    }
     if c.revoked_at.is_none() {
         c.revoked_at = Some(now());
         app.db.update_credential(&c).await?;
+        // The switch may have been turned at the same moment. Whoever wrote second sees the other's write and steps back.
+        if only_emergency && app.db.tokens_off().await? {
+            c.revoked_at = None;
+            app.db.update_credential(&c).await?;
+            return Err(conflict(last_way_in));
+        }
         app.commit().await?;
         log(&app, &op, "credential.revoke", &c.name, json!({ "credential": c.id })).await?;
     }

@@ -236,6 +236,14 @@ dialog footer .note { margin-right: auto; font-size: 0.88rem; }
 .signin .primary { padding: 0.55rem; text-align: center; }
 .signin details { display: grid; gap: 0.6rem; }
 .signin details > * + * { margin-top: 0.6rem; }
+/* With larger text the button's sentence and the provider's address take a second line instead of widening the page. */
+.signin form > * { min-width: 0; }
+.signin .button { white-space: normal; }
+.signin h1, .signin .mono { overflow-wrap: anywhere; }
+/* People signed in: a person is an issuer's address and an identifier, which breaks where it must, and the button keeps its line. */
+table.sessions td:first-child { overflow-wrap: anywhere; min-width: 12rem; }
+table.sessions .confirm { flex-wrap: wrap; justify-content: flex-end; }
+.pad > .confirm, .pad > button { margin-top: 0.8rem; }
 
 @media (max-width: 760px) {
   /* The line at the top keeps its height on a short page: what is left of the screen goes to the page. */

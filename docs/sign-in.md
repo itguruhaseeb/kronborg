@@ -54,15 +54,30 @@ An administrator sees who is signed in under **Settings, Sign-in**, and can end 
 An operator token does not end when its holder leaves the company. Once people sign in through your provider, an administrator can switch operator tokens off under **Settings, Sign-in**:
 
 - Every operator token is then refused, on the console and on the management API, on every replica. Each refused use is in the audit log (`operator.refuse`) under the operator's name.
-- **The first administrator's token still works.** That is the token from `KRONBORG_BOOTSTRAP_TOKEN`, or the one printed at the first start. It is there for the day your provider is down or misconfigured. Every request made with it is in the audit log (`emergency.use`), so keep it in a safe and watch for that record.
+- **The emergency token still works.** It is there for the day your provider is down or misconfigured. Every request made with it is in the audit log (`emergency.use`), so watch for that record.
 - Agent keys are not affected. Nor are people's own tokens on MCP endpoints and model routes.
 - Scripts that use an operator token stop working. Give them an access token of the operator issuer with the audience `<public URL>/api` instead.
 
-Switching them off is only possible from a console session that came through the provider, as an administrator. That shows the provider sign-in works for an administrator before tokens stop working, so nobody locks the company out. Switching them on again takes any administrator, the first administrator's token included.
+Switching them off is only possible from a console session that came through the provider, as an administrator. That shows the provider sign-in works for an administrator before tokens stop working. Switching them on again takes any administrator, with the emergency token too.
 
 Switch them off only once every replica runs a version with this setting. A replica of an earlier version does not know it and goes on taking operator tokens.
 
-If you revoked the first administrator's token earlier, as the quick start suggests, there is no token left once they are off: the way back is then an administrator who signs in through the provider.
+### The emergency token
+
+The emergency token is an administrator's operator token that is taken while all others are refused. At first it is the first administrator's token: the one from `KRONBORG_BOOTSTRAP_TOKEN`, or the one the gateway printed at its first start. **Settings, Sign-in** names it and says when it was made.
+
+- **Without an emergency token that works, operator tokens cannot be switched off.** If you revoked the first administrator's token earlier, the gateway refuses the switch (409) and says why. Issue an emergency token on the same page first. It is shown once.
+- **Issuing a new one replaces the one before it**, which stops working at once. That is also how you change it after somebody who knew it has left.
+- **While operator tokens are off, the emergency token cannot be revoked** (409). Replace it, or take operator tokens again first.
+- **Keep it where an administrator can get it on the day the provider is down, and nobody else can**: your company's password vault, or a sealed envelope in a safe. It is not for scripts. To read `/metrics` while tokens are off, let the scraper come without a token from inside your network (`KRONBORG_PUBLIC_METRICS`, see [Configuration](configuration.md)) or give it a token of the operator issuer: each request with the emergency token writes a record.
+
+### If nobody can sign in
+
+The provider is down or set up wrongly, and the emergency token is lost. Whoever runs the deployment can still take operator tokens again, without touching the database:
+
+1. Start the gateway with `KRONBORG_OPERATOR_TOKENS_ON=true` (Helm: `extraEnv`). At its start it takes operator tokens again and writes that to the audit log (`settings.operator_tokens`, by `gateway`). One replica started this way is enough: the setting is in the database.
+2. Sign in with an operator token of an administrator. The gateway never lets the last administrator token be revoked, so there is one.
+3. Repair the provider sign-in, issue a new emergency token, remove `KRONBORG_OPERATOR_TOKENS_ON` and start the gateway again. While that setting is there, operator tokens cannot be switched off.
 
 ## Keycloak
 

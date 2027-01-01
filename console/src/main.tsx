@@ -73,7 +73,7 @@ function SignIn({ onDone }: { onDone: () => void }) {
             </p>
             <details>
               <summary>{options.tokens ? "Sign in with an operator token" : "Operator tokens are switched off"}</summary>
-              {!options.tokens && <p className="note">Only the first administrator's token is still taken, for the day the company's sign-in does not work. Each use of it is in the audit log.</p>}
+              {!options.tokens && <p className="note">Only the emergency token is still taken, for the day the company's sign-in does not work. Each use of it is in the audit log.</p>}
               {form}
             </details>
           </>
