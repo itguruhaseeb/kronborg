@@ -34,8 +34,33 @@ async fn the_page_lists_the_tools_and_models_the_agent_is_served_and_its_runs_fo
     g.api("POST", "/model-routes", json!({ "slug": "llm", "name": "Models", "providers": ["oa"], "access": rules })).await.ok();
     g.api("POST", "/model-routes", json!({ "slug": "lab", "name": "Lab", "providers": ["oa"], "access": [{ "subject": format!("agent:{other}"), "models": ["mock-large"] }] })).await.ok();
 
+    // Turned off with a rule for the agent: served to nobody, and named on the page as turned off. Those
+    // of another agent are not named.
+    let named = json!([{ "subject": format!("agent:{bot}"), "max_risk": "read" }]);
+    g.api(
+        "POST",
+        "/servers",
+        json!({ "slug": "closed", "name": "Closed", "enabled": false, "members": [{ "service_id": svc }], "access": named }),
+    )
+    .await
+    .ok();
+    g.api(
+        "POST",
+        "/servers",
+        json!({ "slug": "closed-too", "name": "Closed too", "enabled": false, "members": [{ "service_id": svc }], "access": only_other }),
+    )
+    .await
+    .ok();
+    let off = json!({ "slug": "old", "name": "Old", "enabled": false, "providers": ["oa"], "access": [{ "subject": format!("agent:{bot}"), "models": ["mock-small"] }] });
+    g.api("POST", "/model-routes", off).await.ok();
+
     let page = g.api("GET", "/agents/bot/uses", Value::Null).await.ok();
     assert_eq!(page["caller"], "consumer:bot");
+    assert_eq!(
+        page["turned_off"],
+        json!([{ "kind": "route", "slug": "old", "name": "Old" }, { "kind": "server", "slug": "closed", "name": "Closed" }]),
+        "{page}"
+    );
     let servers = page["servers"].as_array().unwrap();
     assert_eq!(servers.iter().map(|s| s["slug"].as_str().unwrap()).collect::<Vec<_>>(), ["catalog", "ops"], "{page}");
     let names = |s: &Value| s["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();

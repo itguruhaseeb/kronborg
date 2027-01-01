@@ -4,7 +4,8 @@
 //! Read-only, and open to every operator, as the lists of agents, servers and routes are. The
 //! agent's recent runs are added for the operators who may read runs.
 use crate::auth::Operator;
-use crate::domain::{Consumer, Role};
+use crate::db::Table;
+use crate::domain::{Consumer, Role, Server};
 use crate::models::Format;
 use crate::runs::Fail;
 use crate::state::{App, Caller};
@@ -43,7 +44,7 @@ async fn uses(State(app): State<App>, op: Operator, Path(id): Path<String>) -> R
             .visible(&caller)
             .map(|t| {
                 let grant = s.grant(&caller, &t.name, t.tool.risk);
-                // Whether a person is asked before this tool runs for this agent.
+                // Whether the gateway asks for confirmation before this tool runs for this agent.
                 let asks = s.server.confirm_at.is_some_and(|c| t.tool.risk >= c) && !grant.is_some_and(|g| g.skip_confirmation);
                 json!({ "name": t.name, "title": t.tool.title, "risk": t.tool.risk.as_str(), "effect": t.tool.effect_in_force().map(|e| e.class().as_str()),
                         "service": t.service.service.slug, "asks_first": asks })
@@ -72,8 +73,26 @@ async fn uses(State(app): State<App>, op: Operator, Path(id): Path<String>) -> R
     }
     routes.sort_by(|a, b| a["slug"].as_str().cmp(&b["slug"].as_str()));
 
+    // A server or route that is turned off serves nobody, so the lists above leave it out. Those with
+    // a rule for this agent are named here, so that a reader sees why the agent has lost them.
+    let admitted = |subject: &str| caller.subjects.iter().any(|c| c == subject);
+    let off_servers: Vec<Server> = app.db.list(Table::Servers).await.map_err(Fail::from)?;
+    let mut off: Vec<Value> = off_servers
+        .iter()
+        .filter(|s| !s.enabled && s.access.iter().any(|r| admitted(&r.subject)))
+        .map(|s| json!({ "kind": "server", "slug": s.slug, "name": s.name }))
+        .collect();
+    let off_routes = crate::models::store::routes(&app.db).await.map_err(Fail::from)?;
+    off.extend(
+        off_routes
+            .iter()
+            .filter(|r| !r.enabled && r.access.iter().any(|a| admitted(&a.subject)))
+            .map(|r| json!({ "kind": "route", "slug": r.slug, "name": r.name })),
+    );
+    off.sort_by(|a, b| (a["kind"].as_str(), a["slug"].as_str()).cmp(&(b["kind"].as_str(), b["slug"].as_str())));
+
     // Runs are for auditors and approvers. Everybody else gets the page without them.
     let runs =
         if op.has(Role::Auditor) || op.has(Role::Approver) { Some(crate::runs::recent_of(&app, &caller.label, RUNS).await?) } else { None };
-    Ok(Json(json!({ "caller": caller.label, "servers": servers, "routes": routes, "runs": runs })))
+    Ok(Json(json!({ "caller": caller.label, "servers": servers, "routes": routes, "turned_off": off, "runs": runs })))
 }

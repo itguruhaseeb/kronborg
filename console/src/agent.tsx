@@ -15,6 +15,7 @@ interface Uses {
     tools: { name: string; title: string; risk: "read" | "write" | "destructive"; effect: string | null; service: string; asks_first: boolean }[];
   }[];
   routes: { slug: string; name: string; enabled: boolean; models: { model: string; provider: string; format: string; priced: boolean; usable: boolean }[] }[];
+  turned_off: { kind: "server" | "route"; slug: string; name: string }[];
   runs: { runs: RunRow[]; more: number; outside: number; last_call: string | null } | null;
 }
 
@@ -210,7 +211,19 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
         )}
       </Panel>
 
-      {u && reach === 0 && (
+      {u && u.turned_off.length > 0 && (
+        <Panel title="Turned off" note="A rule lets this agent in, and nothing is served while these are off.">
+          <div className="pad">
+            {u.turned_off.map((o) => (
+              <p key={`${o.kind} ${o.slug}`}>
+                {o.kind === "server" ? "MCP server" : "Model route"}{" "}
+                <a href={o.kind === "server" ? `#/servers/${o.slug}` : "#/models"}>{o.name}</a> <Badge>turned off</Badge>
+              </p>
+            ))}
+          </div>
+        </Panel>
+      )}
+      {u && reach === 0 && u.turned_off.length === 0 && (
         <Panel title="What it may use">
           <div className="pad">
             <p className="note">
@@ -255,7 +268,7 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
                       <RiskBadge risk={t.risk} />
                     </td>
                     <td>{t.effect && t.effect !== "read" ? <Badge tone={t.effect === "irreversible" ? "bad" : "warn"}>{t.effect}</Badge> : (t.effect ?? "not declared")}</td>
-                    <td>{t.asks_first ? "A person is asked" : "Nothing"}</td>
+                    <td>{t.asks_first ? "Asks for confirmation" : "Nothing"}</td>
                   </tr>
                 ))}
               </tbody>
