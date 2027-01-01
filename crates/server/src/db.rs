@@ -764,6 +764,10 @@ impl Db {
                 };
                 sqlx::query(q).bind(*status).bind(doc).bind(id).execute(&mut *tx).await?.rows_affected() == 1
             }
+            crate::audit::Together::Session(row) => {
+                Self::session_insert(&mut tx, row).await?;
+                true
+            }
         };
         if !applied {
             tx.rollback().await?;
@@ -1308,11 +1312,12 @@ fn session_row(r: &sqlx::any::AnyRow) -> anyhow::Result<SessionRow> {
 }
 
 impl Db {
-    pub async fn session_insert(&self, r: &SessionRow) -> anyhow::Result<()> {
+    /// A new session. It is stored only with the record of the sign-in, in one transaction (`Together::Session`).
+    async fn session_insert(tx: &mut sqlx::Transaction<'_, sqlx::Any>, r: &SessionRow) -> anyhow::Result<()> {
         let q = "INSERT INTO sessions (id, label, issuer, subject, roles, csrf, created_at, renew_at, hard_end, renewing_until, refresh, ended_at) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
         let q = sqlx::query(q).bind(&r.id).bind(&r.label).bind(&r.issuer).bind(&r.subject).bind(&r.roles).bind(&r.csrf).bind(r.created_at);
-        q.bind(r.renew_at).bind(r.hard_end).bind(r.renewing_until).bind(&r.refresh).bind(r.ended_at).execute(&self.pool).await?;
+        q.bind(r.renew_at).bind(r.hard_end).bind(r.renewing_until).bind(&r.refresh).bind(r.ended_at).execute(&mut **tx).await?;
         Ok(())
     }
 
@@ -1327,14 +1332,22 @@ impl Db {
     }
 
     /// Stores what a renewal brought, and gives the renewal up. Nothing changes for a session that ended meanwhile.
-    pub async fn session_renewed(&self, id: &str, roles: &str, renew_at: i64, refresh: &str) -> anyhow::Result<bool> {
-        let q = "UPDATE sessions SET roles = $1, renew_at = $2, refresh = $3, renewing_until = 0 WHERE id = $4 AND ended_at = 0";
-        Ok(sqlx::query(q).bind(roles).bind(renew_at).bind(refresh).bind(id).execute(&self.pool).await?.rows_affected() == 1)
+    ///
+    /// `claim` is what `session_claim` was given as `until`. A replica that held the provider's answer
+    /// for longer than its claim lasted writes nothing: another replica has renewed the session since,
+    /// and this answer is the older one.
+    pub async fn session_renewed(&self, id: &str, roles: &str, renew_at: i64, refresh: &str, claim: i64) -> anyhow::Result<bool> {
+        let q = "UPDATE sessions SET roles = $1, renew_at = $2, refresh = $3, renewing_until = 0 WHERE id = $4 AND ended_at = 0 AND renewing_until = $5";
+        Ok(sqlx::query(q).bind(roles).bind(renew_at).bind(refresh).bind(id).bind(claim).execute(&self.pool).await?.rows_affected() == 1)
     }
 
-    /// Gives up a renewal that brought nothing, so that the next request can try again.
-    pub async fn session_unclaim(&self, id: &str) -> anyhow::Result<()> {
-        sqlx::query("UPDATE sessions SET renewing_until = 0 WHERE id = $1").bind(id).execute(&self.pool).await?;
+    /// Gives up a renewal that brought nothing, so that the next request can try again. Another replica's claim is left alone.
+    pub async fn session_unclaim(&self, id: &str, claim: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE sessions SET renewing_until = 0 WHERE id = $1 AND renewing_until = $2")
+            .bind(id)
+            .bind(claim)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

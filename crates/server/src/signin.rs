@@ -8,13 +8,13 @@
 //! A session is about a person. Whether that person has console roles is a second question, which
 //! `operator` asks on top of `person`.
 
-use crate::admin::{ApiError, need};
-use crate::audit::Event;
+use crate::admin::{ApiError, conflict, need};
+use crate::audit::{Event, Stored, Together};
 use crate::auth::Operator;
 use crate::codeflow::{self, FlowError, Pending, Provider};
 use crate::crypto::{random_bytes, token_hash};
 use crate::db::SessionRow;
-use crate::domain::Role;
+use crate::domain::{Credential, Holder, Role};
 use crate::state::App;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -216,18 +216,38 @@ async fn callback(State(app): State<App>, headers: HeaderMap, Query(q): Query<Ha
         refresh: tokens.refresh_token.map(|t| app.keys.seal("session-refresh", t.as_bytes())).unwrap_or_default(),
         ended_at: 0,
     };
-    if let Err(e) = app.db.session_insert(&row).await {
-        tracing::error!(error = %e, "cannot store a console session");
+    // No session without its record: the two are stored in one transaction, and the browser gets the cookie only after it.
+    let signed_in = Event {
+        kind: "admin",
+        actor: label.clone(),
+        action: "session.create".into(),
+        target: label.clone(),
+        outcome: "ok".into(),
+        detail: json!({ "issuer": issuer, "subject": subject, "roles": roles, "through": "provider", "until": hard_end }),
+    };
+    let Ok(slot) = app.audit.reserve().await else {
+        tracing::error!("the audit log takes no record, so nobody is signed in");
         return back("unreachable");
+    };
+    let mut stored = slot.fill_with(signed_in, Together::Session(Box::new(row.clone())));
+    match tokio::time::timeout(std::time::Duration::from_secs(10), &mut stored).await {
+        Ok(Ok(Stored::Yes)) => {}
+        Ok(_) => {
+            tracing::error!("cannot store a console session with its audit record, so nobody is signed in");
+            return back("unreachable");
+        }
+        Err(_) => {
+            // The writer does not give up on a write that the database has not confirmed. Should it go through after all,
+            // the session is ended at once: the browser never got its cookie.
+            tracing::error!("the database did not confirm a console session in time, so nobody is signed in");
+            tokio::spawn(async move {
+                if stored.await == Ok(Stored::Yes) {
+                    end(&app, &row, "the database confirmed the sign-in too late, and the browser never got it").await;
+                }
+            });
+            return back("unreachable");
+        }
     }
-    record(
-        &app,
-        &label,
-        "session.create",
-        "ok",
-        json!({ "issuer": issuer, "subject": subject, "roles": roles, "through": "provider", "until": hard_end }),
-    )
-    .await;
     let mut r = to(&return_to);
     r.headers_mut().append(header::SET_COOKIE, set_cookie(COOKIE, &id, hard_end - at));
     r.headers_mut().append(header::SET_COOKIE, set_cookie(PENDING, "", 0));
@@ -260,7 +280,8 @@ async fn renew(app: &App, row: &SessionRow) -> Result<SessionRow, ApiError> {
         return Err(unauthorized("The session has ended. Sign in again."));
     }
     let at = now();
-    if !app.db.session_claim(&row.id, at, at + CLAIM_SECONDS).await? {
+    let claim = at + CLAIM_SECONDS;
+    if !app.db.session_claim(&row.id, at, claim).await? {
         // Another request is renewing it, here or on another replica. Its result is this one's too.
         for _ in 0..40 {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -273,7 +294,7 @@ async fn renew(app: &App, row: &SessionRow) -> Result<SessionRow, ApiError> {
         return Err(again());
     }
     let Some(p) = provider(app).await else {
-        app.db.session_unclaim(&row.id).await?;
+        app.db.session_unclaim(&row.id, claim).await?;
         return Err(again());
     };
     let Ok(refresh) = app.keys.open("session-refresh", &row.refresh).map(|b| String::from_utf8_lossy(&b).into_owned()) else {
@@ -288,7 +309,7 @@ async fn renew(app: &App, row: &SessionRow) -> Result<SessionRow, ApiError> {
             return Err(unauthorized("The session has ended. Sign in again."));
         }
         Err(FlowError::Exchange(_)) => {
-            app.db.session_unclaim(&row.id).await?;
+            app.db.session_unclaim(&row.id, claim).await?;
             return Err(again());
         }
         Err(_) => {
@@ -315,8 +336,11 @@ async fn renew(app: &App, row: &SessionRow) -> Result<SessionRow, ApiError> {
         renewing_until: 0,
         ..row.clone()
     };
-    if !app.db.session_renewed(&row.id, &next.roles, next.renew_at, &next.refresh).await? {
-        return Err(unauthorized("The session has ended. Sign in again."));
+    if !app.db.session_renewed(&row.id, &next.roles, next.renew_at, &next.refresh, claim).await? {
+        // The session ended meanwhile, or this replica held the answer for longer than its claim lasted
+        // and another has renewed since. Either way nothing of this answer is kept.
+        let open = app.db.session(&row.id).await?.is_some_and(|r| r.ended_at == 0);
+        return Err(if open { again() } else { unauthorized("The session has ended. Sign in again.") });
     }
     if roles != before {
         record(
@@ -397,37 +421,33 @@ pub async fn sign_out(app: &App, headers: &HeaderMap) -> (Option<String>, Header
 
 // ---------- Operator tokens ----------
 
-/// Whether this token is the first administrator's, the one account that still signs in with a
-/// token while operator tokens are refused.
-fn first_administrator(app: &App, token: &str) -> bool {
-    let hash = token_hash(token);
-    match app.config.bootstrap_token.as_deref().filter(|t| !t.is_empty()) {
-        Some(t) => token_hash(t) == hash,
-        // The gateway made the token itself at its first start: the oldest operator credential, under that name.
-        None => {
-            let snap = app.snap();
-            let operators = || snap.credentials.iter().filter(|(_, c)| matches!(c.holder, crate::domain::Holder::Operator { .. }));
-            let oldest = operators().min_by(|a, b| a.1.created_at.cmp(&b.1.created_at)).map(|(h, _)| h.as_str());
-            oldest == Some(hash.as_str()) && snap.credentials.get(&hash).is_some_and(|c| c.name == "bootstrap")
-        }
-    }
+/// Whether a credential is an emergency token: an administrator's operator token that is still taken
+/// while operator tokens are switched off. That is the token the gateway made at its first start,
+/// and one issued as such under Settings, Sign-in. No other way of creating a token marks it so.
+pub fn is_emergency(c: &Credential) -> bool {
+    let admin = matches!(&c.holder, Holder::Operator { roles } if roles.contains(&Role::Admin));
+    c.active() && admin && (c.emergency || (c.name == "bootstrap" && c.issued_by.is_none()))
+}
+
+/// The emergency tokens that work now, as the database has them.
+async fn emergency_tokens(app: &App) -> anyhow::Result<Vec<Credential>> {
+    Ok(app.db.credentials().await?.into_iter().map(|(_, c)| c).filter(is_emergency).collect())
 }
 
 /// Decides whether an operator token may be used now, and keeps the record that the setting asks for.
 ///
-/// While operator tokens are switched off, only the first administrator's is taken. Every request
-/// made with it is in the audit log, and so is every refused use of a token that is an operator's.
+/// While operator tokens are switched off, only an emergency token is taken. Every request made
+/// with it is in the audit log, and so is every refused use of a token that is an operator's.
 pub async fn token_allowed(app: &App, token: &str, method: &Method, path: &str) -> Result<(), ApiError> {
     if !token.starts_with("kbo_") || !app.db.tokens_off().await? {
         return Ok(());
     }
-    let name = app.snap().credentials.get(&token_hash(token)).filter(|c| c.active()).map(|c| format!("operator:{}", c.name));
+    let snap = app.snap();
+    let known = snap.credentials.get(&token_hash(token)).filter(|c| c.active());
+    let name = known.map(|c| format!("operator:{}", c.name));
     let detail = json!({ "method": method.as_str(), "path": path });
-    if first_administrator(app, token) {
-        // A first administrator's token that was revoked is refused a moment later, like any unknown token.
-        if let Some(n) = &name {
-            record(app, n, "emergency.use", "ok", detail).await;
-        }
+    if known.is_some_and(is_emergency) {
+        record(app, name.as_deref().unwrap_or_default(), "emergency.use", "ok", detail).await;
         return Ok(());
     }
     if let Some(n) = name {
@@ -447,7 +467,18 @@ async fn options(State(app): State<App>) -> Result<Json<Value>, ApiError> {
 
 async fn token_setting(State(app): State<App>, op: Operator) -> Result<Json<Value>, ApiError> {
     need(&op, Role::Admin)?;
-    Ok(Json(json!({ "allowed": !app.db.tokens_off().await?, "provider": offered(&app), "through_provider": op.through_provider })))
+    let emergency: Vec<Value> = emergency_tokens(&app)
+        .await?
+        .iter()
+        .map(|c| json!({ "id": c.id, "name": c.name, "hint": c.hint, "created_at": c.created_at }))
+        .collect();
+    Ok(Json(json!({
+        "allowed": !app.db.tokens_off().await?,
+        "provider": offered(&app),
+        "through_provider": op.through_provider,
+        "emergency": emergency,
+        "kept_on_at_start": app.config.operator_tokens_on,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -456,25 +487,89 @@ struct TokenSetting {
     allowed: bool,
 }
 
+const NO_EMERGENCY_TOKEN: &str = "There is no emergency token. With operator tokens off, it is the one way in when your company's sign-in does not work, \
+                                  so the gateway does not switch them off without one. Issue an emergency token first, under Settings, Sign-in, \
+                                  or with POST /api/settings/operator-tokens/emergency, and keep it somewhere safe.";
+
 /// Switches operator tokens off or on again.
 ///
 /// Off is for an administrator who is signed in through the provider in this very session: that
-/// shows that sign-in through the provider works for an administrator, so that switching tokens off
-/// locks nobody out.
+/// shows that sign-in through the provider works for an administrator. And it needs an emergency
+/// token that works, so that a failure of the provider later locks nobody out.
 async fn set_token_setting(State(app): State<App>, op: Operator, Json(b): Json<TokenSetting>) -> Result<Json<Value>, ApiError> {
     need(&op, Role::Admin)?;
-    if !b.allowed && !op.through_provider {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "Sign in through your company's sign-in first, as an administrator, and switch operator tokens off from that session. That shows it works before tokens stop working.".into(),
-        ));
+    if !b.allowed {
+        if !op.through_provider {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "Sign in through your company's sign-in first, as an administrator, and switch operator tokens off from that session. That shows it works before tokens stop working.".into(),
+            ));
+        }
+        if app.config.operator_tokens_on {
+            return Err(conflict(
+                "The gateway was started with KRONBORG_OPERATOR_TOKENS_ON, which takes operator tokens again at every start. Remove that setting and start the gateway again first.",
+            ));
+        }
+        if emergency_tokens(&app).await?.is_empty() {
+            return Err(conflict(NO_EMERGENCY_TOKEN));
+        }
     }
     let before = !app.db.tokens_off().await?;
     app.db.set_tokens_off(!b.allowed).await?;
+    // The emergency token may have been revoked at the same moment. Whoever wrote second sees the other's write and steps back.
+    if !b.allowed && emergency_tokens(&app).await?.is_empty() {
+        app.db.set_tokens_off(false).await?;
+        return Err(conflict(NO_EMERGENCY_TOKEN));
+    }
     if before != b.allowed {
         crate::admin::log(&app, &op, "settings.operator_tokens", "operator tokens", json!({ "allowed": b.allowed })).await?;
     }
     Ok(Json(json!({ "allowed": b.allowed })))
+}
+
+/// Issues a new emergency token and revokes the ones before it, so that there is one, and whoever
+/// holds an older one holds nothing. The answer shows the token once.
+async fn issue_emergency(State(app): State<App>, op: Operator) -> Result<Json<Value>, ApiError> {
+    need(&op, Role::Admin)?;
+    let all = app.db.credentials().await?;
+    // An operator's name is never used twice, so each emergency token has its own.
+    let taken = |n: &str| all.iter().any(|(_, c)| matches!(c.holder, Holder::Operator { .. }) && c.name == n);
+    let name = std::iter::once("emergency".to_string())
+        .chain((2..).map(|n| format!("emergency-{n}")))
+        .find(|n| !taken(n))
+        .expect("the numbers do not end");
+    let holder = Holder::Operator { roles: vec![Role::Admin] };
+    let (c, token) = crate::admin::issue_marked(&app.db, &name, holder, None, None, Some(op.label.clone()), true).await?;
+    let mut replaced = Vec::new();
+    for (_, mut old) in all.into_iter().filter(|(_, c)| is_emergency(c)) {
+        old.revoked_at = Some(crate::domain::now());
+        app.db.update_credential(&old).await?;
+        replaced.push(old.name);
+    }
+    app.commit().await?;
+    crate::admin::log(&app, &op, "emergency.issue", &c.name, json!({ "credential": c.id, "replaces": replaced })).await?;
+    Ok(Json(json!({ "token": token, "name": c.name, "hint": c.hint, "replaces": replaced })))
+}
+
+/// What the start setting `KRONBORG_OPERATOR_TOKENS_ON` asks for: operator tokens are taken again.
+/// It is the way back when the company's sign-in does not work and the emergency token is lost,
+/// for whoever controls the deployment. It leaves a record.
+pub async fn at_start(app: &App) -> anyhow::Result<()> {
+    if app.config.operator_tokens_on && app.db.tokens_off().await? {
+        app.db.set_tokens_off(false).await?;
+        let detail = json!({ "allowed": true, "by": "the start setting KRONBORG_OPERATOR_TOKENS_ON" });
+        let e = Event {
+            kind: "admin",
+            actor: "gateway".into(),
+            action: "settings.operator_tokens".into(),
+            target: "operator tokens".into(),
+            outcome: "ok".into(),
+            detail,
+        };
+        app.audit.record(e).await.map_err(|e| anyhow::anyhow!("cannot record that operator tokens are taken again: {e}"))?;
+        tracing::warn!("operator tokens are taken again, as KRONBORG_OPERATOR_TOKENS_ON asks. Remove the setting once you are signed in.");
+    }
+    Ok(())
 }
 
 /// The open sessions, for an administrator. Nothing in it can be used to take a session over.
@@ -508,6 +603,7 @@ pub fn router() -> Router<App> {
         .route("/sessions", get(list))
         .route("/sessions/end", post(end_of))
         .route("/settings/operator-tokens", get(token_setting).put(set_token_setting))
+        .route("/settings/operator-tokens/emergency", post(issue_emergency))
 }
 
 /// Removes what is left of sessions that ended more than a day ago.
