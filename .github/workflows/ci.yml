@@ -79,3 +79,29 @@ jobs:
           for _ in $(seq 30); do [ "$(docker inspect -f '{{.State.Health.Status}}' gateway)" = healthy ] && exit 0; sleep 1; done
           docker logs gateway; exit 1
       - run: helm lint deploy/helm/kronborg && helm template deploy/helm/kronborg > /dev/null
+      # The chart with the image built above, two replicas and a PostgreSQL, on a cluster that lives for this job.
+      # --wait fails when the pods do not get ready, for instance with a wrong port in a probe.
+      - name: The chart installs on a cluster
+        run: |
+          docker tag kronborg kronborg:ci
+          kind create cluster --config deploy/helm/ci/kind.yaml --wait 120s
+          kind load docker-image kronborg:ci
+          kubectl apply -f deploy/helm/ci/backing.yaml
+          kubectl rollout status deployment/postgres --timeout=180s
+          kubectl rollout status deployment/demo-api --timeout=180s
+          token="kbo_$(openssl rand -hex 24)"
+          echo "::add-mask::$token"
+          echo "TOKEN=$token" >> "$GITHUB_ENV"
+          kubectl create secret generic kronborg \
+            --from-literal=database-url=postgres://kronborg:only-for-this-test@postgres/kronborg \
+            --from-literal=master-key="$(openssl rand -base64 32)" --from-literal=bootstrap-token="$token"
+          helm install kronborg deploy/helm/kronborg -f deploy/helm/ci/values.yaml --wait --timeout 180s
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/readyz
+      - name: The end-to-end test passes against the cluster, through both replicas
+        run: examples/orders/e2e.py --url http://127.0.0.1:8080 --token "$TOKEN" --api http://demo-api:9100 --api-direct http://127.0.0.1:9100
+      - name: What the cluster says, when that failed
+        if: failure()
+        run: |
+          kubectl get pods,svc -o wide || true
+          kubectl describe pods -l app.kubernetes.io/name=kronborg | tail -80 || true
+          kubectl logs -l app.kubernetes.io/name=kronborg --tail=120 --prefix || true

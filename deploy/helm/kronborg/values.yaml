@@ -18,6 +18,7 @@ existingSecret: kronborg
 oidc:
   issuers: []
   operatorIssuer: ""  # with several issuers: the one whose groups give operator roles
+  modelScope: models:use  # the scope an access token needs for model routes; agent keys need none
 egressAllow: []  # private networks the gateway may call, such as 10.20.0.0/16
 twoPersonReview: true
 # Seconds for which a replica serves agents without having read the database. After that it reports not
@@ -32,11 +33,26 @@ approvals:
   webhook:
     enabled: false
     format: generic  # or slack
+# Requests that agents send to models through the gateway.
+models:
+  maxRequestBytes: 20971520  # images travel in these requests; an ingress in front must allow as much
+  mediaTokens: 1600          # reserved from an agent's budget for each image or file in a request
+  maxConcurrent: 8           # requests one agent may have running at once, on each replica
+  timeoutSeconds: 600        # longest a request may take, streamed answer included; an ingress must wait as long
+# Spans for calls and model requests, sent over OTLP/HTTP as JSON. Nothing is exported without an endpoint.
+otlp:
+  endpoint: ""  # such as http://otel-collector.observability:4318
+  serviceName: kronborg
+  # Headers for the collector, as name=value pairs separated by commas, are read from the key
+  # otlp-headers of existingSecret, because they usually hold a token.
+  headersFromSecret: false
+# Any other setting of `kronborg serve --help`, as a list of name and value.
 extraEnv: []
 
 service:
   type: ClusterIP
   port: 80
+  nodePort: null  # with type NodePort: a fixed port on every node, otherwise the cluster picks one
 ingress:
   enabled: false
   className: ""

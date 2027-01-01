@@ -1,0 +1,48 @@
+# What the chart needs around it in the test cluster of CI: a PostgreSQL and the sample API.
+# Not for real use: the database has no volume and a fixed password.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: postgres }
+spec:
+  selector: { matchLabels: { app: postgres } }
+  template:
+    metadata: { labels: { app: postgres } }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:18-alpine
+          env:
+            - { name: POSTGRES_USER, value: kronborg }
+            - { name: POSTGRES_PASSWORD, value: only-for-this-test }
+          ports: [{ containerPort: 5432 }]
+          readinessProbe: { exec: { command: [pg_isready, -U, kronborg] }, periodSeconds: 2 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: postgres }
+spec:
+  selector: { app: postgres }
+  ports: [{ port: 5432 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: demo-api }
+spec:
+  selector: { matchLabels: { app: demo-api } }
+  template:
+    metadata: { labels: { app: demo-api } }
+    spec:
+      containers:
+        - name: demo-api
+          image: kronborg:ci
+          imagePullPolicy: Never
+          args: [demo-api, --listen, "0.0.0.0:9100"]
+          ports: [{ containerPort: 9100 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: demo-api }
+spec:
+  type: NodePort
+  selector: { app: demo-api }
+  ports: [{ port: 9100, nodePort: 30910 }]
