@@ -10,7 +10,7 @@ This project follows [semantic versioning](https://semver.org). Before 1.0, a mi
   - Two-person review takes `user:alice` and `user:<issuer>#alice` for one person.
   - An issuer that does not answer no longer holds up callers who sign in elsewhere. Its keys are kept for an hour, read again at most every 30 seconds when a token names an unknown key, and the last ones stay valid while it is away.
 - One name, one tool. Two services can arrive at the same tool name on a server, as `admin_users` of `crm` and `users` of `crm-admin` do. Saving such a server is refused (400), and so is approving a revision that would bring such a pair to a server (409). Both answers name the tools. A pair that is already stored is offered under neither name, and the server lists it under `clashes`.
-- Two-person review and the credential. With two-person review on, only an administrator can replace or remove the credential of a service that has a live revision. A publisher gets 403 and the credential in use stays. A publisher still stores the first credential of a service that has none. Every change and every refused attempt is an audit record, and the service page shows who last changed the credential and when (`credential_changed`). Without two-person review nothing changes.
+- Two-person review and the credential. With two-person review on, only an administrator can store, replace or remove the credential of a service that has a live revision. A publisher gets 403 and what calls carry stays as it is. That includes the first credential of a service that went live without one. While nothing is live, a publisher stores the credential as before. Every change and every refused attempt is an audit record, and the service page shows who last changed the credential and when (`credential_changed`). Without two-person review nothing changes.
 - Two-person review and MCP servers. Everyone who submitted a revision with an MCP server's address counts as an author of what that server lists later, not only the first person. That includes whoever points a service back to an address it had before.
 - Masking covers more of what a model reads: the text of an error that quotes the upstream, links and embedded resources, the names of fields where a name is itself data, and card numbers that are bare numbers.
 - Search mode: a search is a call. It counts against the server's rate limit and is in the audit log under `search_tools`.
@@ -23,7 +23,7 @@ This project follows [semantic versioning](https://semver.org). Before 1.0, a mi
 - Upgrading from 0.1.1 or 0.1.0: nothing to run, and the database stays usable by both.
   - If you use one issuer or none, rules and names work as before.
   - If you use several issuers: rewrite `user:` and `group:` rules in the long form, which you can do before upgrading, and set `KRONBORG_OIDC_OPERATOR_ISSUER` if operators sign in with OAuth. Until then those rules match nobody and operators need operator tokens. The console shows which servers are affected.
-  - If two-person review is on: replacing a credential of a live service now needs the admin role.
+  - If two-person review is on: changing the credential of a live service now needs the admin role.
   - If two of your services already share a tool name on a server, neither tool is offered until one is left out. The server's page names them.
 
 ## 0.1.1, 2027-01-01

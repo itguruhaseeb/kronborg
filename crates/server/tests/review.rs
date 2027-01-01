@@ -1641,10 +1641,10 @@ async fn one_publisher_does_not_replace_the_credential_of_tools_in_use() {
     assert_eq!(gone["credential_origin"], Value::Null);
 }
 
-/// A service that went live without a credential can still get its first one from a publisher.
-/// After that it is a credential in use like any other.
+/// A first credential gives approved tools authority that they did not have when they were
+/// reviewed. So on a service that went live without one it is not a publisher's to store either.
 #[tokio::test]
-async fn a_publisher_still_sets_the_first_credential() {
+async fn a_publisher_does_not_store_the_first_credential_of_tools_in_use() {
     let g = start_with(&["--two-person-review"]).await;
     let pat = operator(&g, "pat", &["publisher"]).await;
     let rae = operator(&g, "rae", &["reviewer"]).await;
@@ -1657,14 +1657,41 @@ async fn a_publisher_still_sets_the_first_credential() {
     assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], true, "the sample API wants a key");
 
     let path = format!("/services/{svc}/credential");
-    g.api_as(&pat, "PUT", &path, header_key(demo::API_KEY)).await.ok();
+    let r = g.api_as(&pat, "PUT", &path, header_key(demo::API_KEY)).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    // Calls still go out without a credential.
+    assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], true);
+    assert_eq!(last_key(&g), "");
+    let s = shown(&g, &svc).await;
+    assert_eq!((&s["auth"]["type"], &s["credential_origin"], &s["credential_changed"]), (&json!("none"), &Value::Null, &Value::Null));
+    assert_eq!(credential_records(&g, "denied").await.len(), 1);
+
+    // An administrator stores it, and that is on record as a first credential.
+    let ada = operator(&g, "ada", &["admin"]).await;
+    g.api_as(&ada, "PUT", &path, header_key(demo::API_KEY)).await.ok();
     assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], false);
     assert_eq!(credential_records(&g, "ok").await[0]["detail"]["replaced"], false);
-    assert_eq!(shown(&g, &svc).await["credential_changed"]["by"], "operator:pat");
+    assert_eq!(shown(&g, &svc).await["credential_changed"]["by"], "operator:ada");
+}
 
-    assert_eq!(g.api_as(&pat, "PUT", &path, header_key("pats-own-key")).await.status, 403);
+/// While nothing is live, the same request is a publisher's to make, also for a first credential.
+#[tokio::test]
+async fn a_publisher_stores_a_credential_while_nothing_is_live() {
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let rae = operator(&g, "rae", &["reviewer"]).await;
+    let new = json!({ "slug": "shop", "name": "Shop", "spec": demo::spec(1).to_string(), "base_url": g.demo_url });
+    let v = g.api_as(&pat, "POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    let path = format!("/services/{svc}/credential");
+    g.api_as(&pat, "PUT", &path, header_key("a-first-try")).await.ok();
+    g.api_as(&pat, "PUT", &path, header_key(demo::API_KEY)).await.ok();
+    assert_eq!(shown(&g, &svc).await["credential_changed"]["by"], "operator:pat");
+    assert_eq!(approve_as(&g, &rae, &rev).await, 200);
+    let key = served(&g, &svc).await;
     assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], false);
     assert_eq!(last_key(&g), demo::API_KEY);
+    assert!(credential_records(&g, "denied").await.is_empty());
 }
 
 /// Where no second person is asked for, a publisher replaces a credential as in 0.1.0.

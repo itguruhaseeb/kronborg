@@ -9,7 +9,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 | An API definition or upstream MCP server slips instructions to the model into tool text | Changed text waits for review. Known patterns are flagged and start switched off |
 | A definition changes after approval | Agents keep the approved version. Approval covers a hash of the exact content |
 | A definition points approved tools, and their credential, at another host | The address is part of what is approved. A credential works only for the host it was stored for |
-| A publisher swaps the credential under approved tools for one that may do more | With two-person review, only an administrator replaces the credential of a service that is live. Every change and every refused attempt is in the audit log |
+| A publisher swaps the credential under approved tools for one that may do more | With two-person review, only an administrator changes the credential of a service that is live. Every change and every refused attempt is in the audit log |
 | A manipulated model tries something destructive | Risk limits per caller, and confirmation by a person for each call |
 | A caller probes for tools they may not use | Forbidden and missing tools give the same answer |
 | The gateway is used to reach internal systems (SSRF) | Private addresses are refused unless allowed, checked after name resolution. Link-local and cloud metadata addresses are always refused. Redirects are not followed |

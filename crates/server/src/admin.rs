@@ -570,8 +570,9 @@ struct SetCredential {
 }
 
 /// The credential decides what the approved tools can do at the API, as much as their definition
-/// does. So where a second person has to approve a definition, one publisher does not swap the
-/// credential under tools that are already in use.
+/// does. So where a second person has to approve a definition, a publisher does not change the
+/// credential under tools that are already in use. That holds for a first credential too: it gives
+/// the tools authority that they did not have when they were reviewed.
 async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<SetCredential>) -> Api {
     need(&op, Role::Publisher)?;
     let mut s = find_service(&app, &id).await?;
@@ -587,7 +588,7 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     let before = app.db.secret_stored(&s.id).await?;
     let replaces = s.auth != UpstreamAuth::None || before.is_some();
     let live = revisions.iter().any(|r| r.status == Status::Live);
-    if app.config.two_person_review && live && replaces && !op.has(Role::Admin) {
+    if app.config.two_person_review && live && !op.has(Role::Admin) {
         let detail = json!({ "auth": b.auth, "origin": origin(&target.base_url), "reason": "live_credential" });
         let e = Event {
             kind: "admin",
@@ -600,8 +601,8 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         app.audit.record(e).await?;
         return Err(ApiError(
             StatusCode::FORBIDDEN,
-            "This service has a live revision, and two-person review is on. Replacing or removing its credential needs the admin role. \
-             The credential in use stays as it is."
+            "This service has a live revision, and two-person review is on. Storing, replacing or removing its credential needs the admin role. \
+             What calls carry stays as it is."
                 .into(),
         ));
     }

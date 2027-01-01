@@ -322,8 +322,8 @@ export function ServicePage({ id, me }: { id: string; me: Me }) {
   const [cred, setCred] = useState(false);
   const [note, setNote] = useState("");
   if (!s) return <Page title="Service"><Problem text={error} /></Page>;
-  // With two-person review on, one publisher does not swap the credential under tools in use.
-  const adminOnly = me.two_person_review && !!s.live && hasCredential(s) && !me.roles.includes("admin");
+  // With two-person review on, a publisher does not change the credential under tools in use.
+  const adminOnly = me.two_person_review && !!s.live && !me.roles.includes("admin");
   const t = s.live?.tools;
   // Whether the revision that waits is the one to decide about the difference from the source.
   const held = !!s.pending && (s.pending.origin === "drift" || s.pending.catalog === s.drift?.catalog);
@@ -475,7 +475,7 @@ export function ServicePage({ id, me }: { id: string; me: Me }) {
               ? "Calls go out without a credential."
               : `Sent as ${s.auth.type.replace("_", " ")}, only to ${s.credential_origin ?? "nowhere yet"}.`}
             <CredentialChange s={s} />
-            {adminOnly && " This service is live and two-person review is on, so replacing the credential needs the admin role."}
+            {adminOnly && " This service is live and two-person review is on, so changing the credential needs the admin role."}
           </>
         }
         actions={

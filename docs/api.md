@@ -18,7 +18,7 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `GET /api/services/{id}` | any | One service with its revisions |
 | `PATCH /api/services/{id}` | publisher | Changes `name`, `owner`, `source_url` or `settings` |
 | `DELETE /api/services/{id}` | admin | Removes a service that no server uses |
-| `PUT /api/services/{id}/credential` | publisher, or admin | Stores the upstream credential. With [two-person review](governance.md#reviews), replacing or removing the credential of a service that has a live revision needs admin, and is 403 for anyone else |
+| `PUT /api/services/{id}/credential` | publisher, or admin | Stores the upstream credential. With [two-person review](governance.md#reviews), storing, replacing or removing the credential of a service that has a live revision needs admin, and is 403 for anyone else |
 | `POST /api/services/{id}/revisions` | publisher | Submits a new definition |
 | `POST /api/services/{id}/edit` | publisher or reviewer | Opens a copy of the live revision for changes |
 | `POST /api/services/{id}/check` | publisher | Checks the source for changes now |
