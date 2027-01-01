@@ -161,7 +161,10 @@ async fn ready(State(app): State<App>) -> Response {
 async fn metrics(State(app): State<App>, req: axum::extract::Request) -> Response {
     if !app.config.public_metrics {
         let ok = match crate::auth::bearer(req.headers()) {
-            Some(t) => crate::auth::operator(&app.config, &app.oidc, &app.snap(), t).await.is_ok(),
+            Some(t) => {
+                crate::signin::token_allowed(&app, t, req.method(), "/metrics").await.is_ok()
+                    && crate::auth::operator(&app.config, &app.oidc, &app.snap(), t).await.is_ok()
+            }
             None => false,
         };
         if !ok {

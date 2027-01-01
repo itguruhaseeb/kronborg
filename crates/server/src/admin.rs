@@ -76,6 +76,10 @@ impl FromRequestParts<App> for Operator {
         let token = match auth::bearer(&parts.headers) {
             Some(t) => t.to_string(),
             None => {
+                // A session from the company's sign-in comes first. It stands for a person, and needs no token.
+                if let Some(op) = crate::signin::operator(app, &parts.method, &parts.headers).await? {
+                    return Ok(op);
+                }
                 let sealed = cookie(&parts.headers).ok_or_else(|| deny("Sign in first."))?;
                 let raw = app.keys.open("session", sealed).map_err(|_| deny("The session is not valid. Sign in again."))?;
                 let v: Value = serde_json::from_slice(&raw).unwrap_or_default();
@@ -89,6 +93,7 @@ impl FromRequestParts<App> for Operator {
                 v["token"].as_str().unwrap_or_default().to_string()
             }
         };
+        crate::signin::token_allowed(app, &token, &parts.method, &format!("/api{}", parts.uri.path())).await?;
         auth::operator(&app.config, &app.oidc, &snap, &token).await.map_err(|e| {
             app.metrics.auth_failures.with_label_values(&["admin"]).inc();
             deny(&format!("Not signed in: {e}."))
@@ -152,6 +157,7 @@ pub fn router() -> Router<App> {
         .route("/audit/verify", get(verify_audit))
         .merge(crate::approvals::router())
         .merge(crate::undo::router())
+        .merge(crate::signin::router())
         .fallback(|| async { missing("endpoint") })
 }
 
@@ -166,27 +172,38 @@ async fn sign_in(State(app): State<App>, headers: HeaderMap, Json(b): Json<SignI
     if !crate::mcp::origin_allowed(&app, &headers) {
         return Err(ApiError(StatusCode::FORBIDDEN, "This origin is not allowed.".into()));
     }
+    crate::signin::token_allowed(&app, b.token.trim(), &Method::POST, "/api/session").await?;
     let op = auth::operator(&app.config, &app.oidc, &app.snap(), b.token.trim())
         .await
         .map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "That token is not valid.".into()))?;
     let expires = chrono::Utc::now().timestamp() + SESSION_SECONDS;
     let sealed = app.keys.seal("session", json!({ "token": b.token.trim(), "expires": expires }).to_string().as_bytes());
-    log(&app, &op, "session.create", &op.label, json!({})).await?;
+    log(&app, &op, "session.create", &op.label, json!({ "through": "token" })).await?;
     let secure = if app.config.public_url().starts_with("https://") { "; Secure" } else { "" };
     let c = format!("{COOKIE}={sealed}; Path=/api; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}{secure}");
     let mut r = Json(json!({ "label": op.label, "roles": op.roles })).into_response();
     r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&c).map_err(|e| ApiError::from(anyhow::Error::from(e)))?);
+    // A session from the company's sign-in that this browser still names would be asked first, and it may have ended.
+    r.headers_mut().append(header::SET_COOKIE, crate::signin::forget());
     Ok(r)
 }
 
-async fn sign_out() -> Response {
+/// Ends what the browser is signed in with: a session from the company's sign-in on every replica, and the cookie of a token sign-in.
+async fn sign_out(State(app): State<App>, headers: HeaderMap) -> Response {
+    let (provider, ended) = crate::signin::sign_out(&app, &headers).await;
     let c = format!("{COOKIE}=; Path=/api; HttpOnly; SameSite=Strict; Max-Age=0");
-    ([(header::SET_COOKIE, c)], StatusCode::NO_CONTENT).into_response()
+    let mut r = Json(json!({ "provider": provider })).into_response();
+    r.headers_mut().append(header::SET_COOKIE, HeaderValue::from_str(&c).expect("a fixed text"));
+    r.headers_mut().append(header::SET_COOKIE, ended);
+    r
 }
 
-async fn me(State(app): State<App>, op: Operator) -> Json<Value> {
+async fn me(State(app): State<App>, headers: HeaderMap, op: Operator) -> Json<Value> {
+    // What the console repeats in a header of its changing requests. A token sign-in has none, and any value does.
+    let console = if op.through_provider { crate::signin::person(&app, &headers).await.map(|p| p.csrf) } else { None };
     Json(json!({
         "label": op.label, "roles": op.roles, "version": env!("CARGO_PKG_VERSION"),
+        "through_provider": op.through_provider, "console": console,
         "public_url": app.config.public_url(), "two_person_review": app.config.two_person_review,
         "issuers": app.config.issuers().collect::<Vec<_>>(), "operator_issuer": app.config.operator_issuer(),
     }))

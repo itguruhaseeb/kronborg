@@ -657,6 +657,9 @@ pub async fn background(app: App) {
         if n == 1 || n.is_multiple_of(5) {
             crate::undo::sweep(&app, n.is_multiple_of(3600)).await;
         }
+        if n.is_multiple_of(3600) {
+            crate::signin::sweep(&app).await;
+        }
         if n.is_multiple_of(60) {
             let _ = app.db.forget_replicas(now - 300).await;
             app.limiter.sweep(now);

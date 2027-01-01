@@ -119,6 +119,23 @@ pub struct Config {
     #[arg(long, env = "KRONBORG_MODEL_TIMEOUT", default_value_t = 600)]
     pub model_timeout: u64,
 
+    /// The client that the gateway is at the operator issuer, for signing people in to the console
+    /// through it. Console sign-in through the provider is offered once this is set.
+    #[arg(long, env = "KRONBORG_OIDC_CLIENT_ID")]
+    pub oidc_client_id: Option<String>,
+
+    /// That client's secret, where the provider gave one.
+    #[arg(long, env = "KRONBORG_OIDC_CLIENT_SECRET", hide_env_values = true)]
+    pub oidc_client_secret: Option<String>,
+
+    /// Scopes asked for at console sign-in. Add `offline_access` where the provider gives a refresh token only for it.
+    #[arg(long, env = "KRONBORG_OIDC_CONSOLE_SCOPES", default_value = "openid profile")]
+    pub oidc_console_scopes: String,
+
+    /// Hours after which a console session ends and the person signs in again, whatever the provider says. From 1 to 168.
+    #[arg(long, env = "KRONBORG_SESSION_HOURS", default_value_t = 12, value_parser = clap::value_parser!(u32).range(1..=168))]
+    pub session_hours: u32,
+
     /// Scope an access token must carry to use model routes. Agent keys need none.
     #[arg(long, env = "KRONBORG_OIDC_MODEL_SCOPE", default_value = "models:use")]
     pub oidc_model_scope: String,

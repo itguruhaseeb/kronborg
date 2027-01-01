@@ -280,6 +280,14 @@ impl Db {
              status TEXT NOT NULL, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, claimed_at BIGINT NOT NULL, \
              doc TEXT NOT NULL, sealed TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS undoables_expiry ON undoables (expires_at)",
+            // Console sessions of people who signed in through the company's provider. `id` is a hash of
+            // what the browser's cookie holds, never that value. `refresh` is sealed or empty.
+            "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, label TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, \
+             roles TEXT NOT NULL, csrf TEXT NOT NULL, created_at BIGINT NOT NULL, renew_at BIGINT NOT NULL, hard_end BIGINT NOT NULL, \
+             renewing_until BIGINT NOT NULL, refresh TEXT NOT NULL, ended_at BIGINT NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS sessions_label ON sessions (label)",
+            // 1 while operator tokens are refused, except the first administrator's.
+            "INSERT INTO meta (name, value) VALUES ('tokens_off', 0) ON CONFLICT (name) DO NOTHING",
         ];
         for q in later {
             sqlx::query(q).execute(&pool).await.context("cannot prepare the database")?;
@@ -1253,5 +1261,120 @@ impl Db {
     pub async fn calls_of(&self, caller: &str, limit: i64) -> anyhow::Result<Vec<AuditRow>> {
         let q = "SELECT * FROM audit WHERE actor = $1 AND kind IN ('call', 'model') ORDER BY at DESC, chain DESC, seq DESC LIMIT $2";
         sqlx::query(q).bind(caller).bind(limit).fetch_all(&self.pool).await?.iter().map(audit_row).collect()
+    }
+}
+
+/// A console session of a person who signed in through the company's provider.
+#[derive(Debug, Clone)]
+pub struct SessionRow {
+    /// A hash of the value in the browser's cookie.
+    pub id: String,
+    /// The person, as `user:<issuer>#<subject>` or its short form.
+    pub label: String,
+    pub issuer: String,
+    pub subject: String,
+    /// Console roles as a JSON list, read from the person's groups at sign-in and at each renewal. It can be empty.
+    pub roles: String,
+    /// What a changing request has to repeat in a header, to show that the console sent it.
+    pub csrf: String,
+    pub created_at: i64,
+    /// From this time on, the session has to be renewed at the provider before it is used again.
+    pub renew_at: i64,
+    /// From this time on, the session is over whatever the provider says.
+    pub hard_end: i64,
+    /// A replica is renewing the session until this time at the latest.
+    pub renewing_until: i64,
+    /// The sealed refresh token, or empty.
+    pub refresh: String,
+    /// 0 while the session is open.
+    pub ended_at: i64,
+}
+
+fn session_row(r: &sqlx::any::AnyRow) -> anyhow::Result<SessionRow> {
+    Ok(SessionRow {
+        id: r.try_get("id")?,
+        label: r.try_get("label")?,
+        issuer: r.try_get("issuer")?,
+        subject: r.try_get("subject")?,
+        roles: r.try_get("roles")?,
+        csrf: r.try_get("csrf")?,
+        created_at: r.try_get("created_at")?,
+        renew_at: r.try_get("renew_at")?,
+        hard_end: r.try_get("hard_end")?,
+        renewing_until: r.try_get("renewing_until")?,
+        refresh: r.try_get("refresh")?,
+        ended_at: r.try_get("ended_at")?,
+    })
+}
+
+impl Db {
+    pub async fn session_insert(&self, r: &SessionRow) -> anyhow::Result<()> {
+        let q = "INSERT INTO sessions (id, label, issuer, subject, roles, csrf, created_at, renew_at, hard_end, renewing_until, refresh, ended_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
+        let q = sqlx::query(q).bind(&r.id).bind(&r.label).bind(&r.issuer).bind(&r.subject).bind(&r.roles).bind(&r.csrf).bind(r.created_at);
+        q.bind(r.renew_at).bind(r.hard_end).bind(r.renewing_until).bind(&r.refresh).bind(r.ended_at).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn session(&self, id: &str) -> anyhow::Result<Option<SessionRow>> {
+        sqlx::query("SELECT * FROM sessions WHERE id = $1").bind(id).fetch_optional(&self.pool).await?.as_ref().map(session_row).transpose()
+    }
+
+    /// Takes the renewal of a session for this replica until `until`. False where another replica has it, or the session has ended.
+    pub async fn session_claim(&self, id: &str, now: i64, until: i64) -> anyhow::Result<bool> {
+        let q = "UPDATE sessions SET renewing_until = $1 WHERE id = $2 AND ended_at = 0 AND renewing_until < $3 AND renew_at <= $3";
+        Ok(sqlx::query(q).bind(until).bind(id).bind(now).execute(&self.pool).await?.rows_affected() == 1)
+    }
+
+    /// Stores what a renewal brought, and gives the renewal up. Nothing changes for a session that ended meanwhile.
+    pub async fn session_renewed(&self, id: &str, roles: &str, renew_at: i64, refresh: &str) -> anyhow::Result<bool> {
+        let q = "UPDATE sessions SET roles = $1, renew_at = $2, refresh = $3, renewing_until = 0 WHERE id = $4 AND ended_at = 0";
+        Ok(sqlx::query(q).bind(roles).bind(renew_at).bind(refresh).bind(id).execute(&self.pool).await?.rows_affected() == 1)
+    }
+
+    /// Gives up a renewal that brought nothing, so that the next request can try again.
+    pub async fn session_unclaim(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE sessions SET renewing_until = 0 WHERE id = $1").bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Ends a session and erases its refresh token. True for the one call that ended it.
+    pub async fn session_end(&self, id: &str, now: i64) -> anyhow::Result<bool> {
+        let q = "UPDATE sessions SET ended_at = $1, refresh = '' WHERE id = $2 AND ended_at = 0";
+        Ok(sqlx::query(q).bind(now).bind(id).execute(&self.pool).await?.rows_affected() == 1)
+    }
+
+    /// Ends every open session of one person. Returns how many.
+    pub async fn sessions_end_of(&self, label: &str, now: i64) -> anyhow::Result<u64> {
+        let q = "UPDATE sessions SET ended_at = $1, refresh = '' WHERE label = $2 AND ended_at = 0";
+        Ok(sqlx::query(q).bind(now).bind(label).execute(&self.pool).await?.rows_affected())
+    }
+
+    /// The open sessions, newest first, without anything a session could be taken over with.
+    pub async fn sessions_open(&self, now: i64) -> anyhow::Result<Vec<SessionRow>> {
+        let q = "SELECT * FROM sessions WHERE ended_at = 0 AND hard_end > $1 ORDER BY created_at DESC LIMIT 500";
+        sqlx::query(q).bind(now).fetch_all(&self.pool).await?.iter().map(session_row).collect()
+    }
+
+    /// Removes sessions that ended, or reached their hard end, before `before`.
+    pub async fn sessions_forget(&self, before: i64) -> anyhow::Result<u64> {
+        let q = "DELETE FROM sessions WHERE (ended_at <> 0 AND ended_at < $1) OR hard_end < $1";
+        Ok(sqlx::query(q).bind(before).execute(&self.pool).await?.rows_affected())
+    }
+
+    /// Whether operator tokens are refused, except the first administrator's.
+    pub async fn tokens_off(&self) -> anyhow::Result<bool> {
+        let v: i64 = sqlx::query("SELECT value FROM meta WHERE name = 'tokens_off'")
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|r| r.try_get(0))
+            .transpose()?
+            .unwrap_or(0);
+        Ok(v != 0)
+    }
+
+    pub async fn set_tokens_off(&self, off: bool) -> anyhow::Result<()> {
+        sqlx::query("UPDATE meta SET value = $1 WHERE name = 'tokens_off'").bind(i64::from(off)).execute(&self.pool).await?;
+        Ok(())
     }
 }
