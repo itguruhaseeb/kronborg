@@ -45,6 +45,10 @@ pub enum Together {
     UndoEnd { id: String, doc: String, status: &'static str },
     /// A console session that begins, with the record of the sign-in. Without the record nobody is signed in.
     Session(Box<crate::db::SessionRow>),
+    /// An account connected at an API, in place of the one its owner had there, with the record of it.
+    Connection(Box<crate::db::ConnectionRow>),
+    /// The end of a connection: its tokens leave the database with the record of why. It applies to the one that ends it.
+    ConnectionEnd { id: String },
 }
 
 /// What became of a change that was to be stored with its record.

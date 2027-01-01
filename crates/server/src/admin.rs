@@ -482,10 +482,11 @@ fn check_identity(
     identity: Option<UpstreamIdentity>,
 ) -> Result<Option<UpstreamIdentity>, ApiError> {
     let Some(identity) = identity else { return Ok(None) };
-    let UpstreamIdentity::Known(PerCaller::TokenExchange { token_url, client_id, issuer, audience, scope }) = identity else {
+    let UpstreamIdentity::Known(known) = identity else {
         return Err(bad(
             "This version does not know that way of giving each caller their own identity at the API, or one of its settings. \
-             It knows the mode token_exchange with token_url, client_id, issuer, audience and scope.",
+             It knows the mode token_exchange with token_url, client_id, issuer, audience and scope, and the mode user_connection \
+             with authorization_url, token_url, client_id, scope, revocation_url and client_auth.",
         ));
     };
     if s.kind != ServiceKind::Http {
@@ -495,9 +496,45 @@ fn check_identity(
     }
     if *auth != UpstreamAuth::None {
         return Err(bad(
-            "With token exchange the API gets the caller's exchanged token and nothing else. Set auth to none. The secret to store is the client secret.",
+            "With each caller as themselves the API gets that caller's token and nothing else. Set auth to none. The secret to store is the client secret.",
         ));
     }
+    let (token_url, client_id, issuer, audience, scope) = match known {
+        PerCaller::TokenExchange { token_url, client_id, issuer, audience, scope } => (token_url, client_id, issuer, audience, scope),
+        PerCaller::UserConnection { authorization_url, token_url, client_id, scope, revocation_url, client_auth } => {
+            // The person's browser goes to the first address, and the gateway itself asks the others.
+            let parsed = url::Url::parse(authorization_url.trim()).ok().filter(|u| matches!(u.scheme(), "https" | "http") && u.has_host());
+            let Some(parsed) = parsed else { return Err(bad("Authorization URL: it has to be an address that starts with https://.")) };
+            if parsed.fragment().is_some() {
+                return Err(bad("Authorization URL: it must not contain a fragment."));
+            }
+            app.egress.check(&token_url).map_err(|e| bad(format!("Token URL: {e}.")))?;
+            let revocation_url = revocation_url.trim().to_string();
+            if !revocation_url.is_empty() {
+                app.egress.check(&revocation_url).map_err(|e| bad(format!("Revocation URL: {e}.")))?;
+            }
+            if client_id.trim().is_empty() {
+                return Err(bad("The client ID is missing."));
+            }
+            if client_auth == crate::codeflow::ClientAuth::None {
+                return Err(bad("This version connects people through a client that has a secret. Set client_auth to basic or post."));
+            }
+            if app.config.operator_issuer().is_none() {
+                return Err(bad(
+                    "People connect their account on a page of the console, so they have to be able to sign in there. \
+                     Set up sign-in through your identity provider first (KRONBORG_OIDC_ISSUERS and KRONBORG_OIDC_CLIENT_ID).",
+                ));
+            }
+            return Ok(Some(UpstreamIdentity::Known(PerCaller::UserConnection {
+                authorization_url: parsed.to_string(),
+                token_url,
+                client_id: client_id.trim().to_string(),
+                scope: scope.split_whitespace().collect::<Vec<_>>().join(" "),
+                revocation_url,
+                client_auth,
+            })));
+        }
+    };
     app.egress.check(&token_url).map_err(|e| bad(format!("Token URL: {e}.")))?;
     if client_id.trim().is_empty() {
         return Err(bad("The client ID is missing."));

@@ -1,0 +1,778 @@
+//! Accounts that people connect at an API, and the tokens the gateway calls with for them.
+//!
+//! A service can say that each person uses their own account at its API. A person then connects
+//! that account once, in a browser, by the OAuth authorization code flow with PKCE (`codeflow`).
+//! The gateway keeps the tokens sealed in the database, under the person and the service, renews
+//! them, and calls the API with that person's token and with nobody else's.
+//!
+//! Three things hold everywhere in this file. A connection belongs to whoever is signed in to the
+//! console when it is made, never to whoever a link was sent by. A token is sealed for one service,
+//! one address of its API, one token endpoint and one owner, so it opens nowhere else. And a
+//! connection that ends leaves the database with the record of why.
+
+use crate::admin::{Api, ApiError, bad, missing, need};
+use crate::audit::{Event, Stored, Together};
+use crate::auth::Operator;
+use crate::codeflow::{self, FlowError, Pending, Provider};
+use crate::db::{ConnectionRow, Table};
+use crate::domain::{PerCaller, Role, Service, UpstreamIdentity, new_id};
+use crate::egress::origin;
+use crate::signin::Identity;
+use crate::state::{App, Caller, LiveService};
+use crate::upstream::UpstreamError;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The cookie that remembers a connection between leaving for the API's authorization server and coming back.
+const PENDING: &str = "__Host-kronborg_connect";
+/// How long one replica may take to renew a token before another may try.
+const CLAIM_SECONDS: i64 = 20;
+/// A token is renewed this long before it runs out, so that it does not run out on the way to the API.
+const EARLY_SECONDS: i64 = 30;
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn at(seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(seconds, 0).unwrap_or_default().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+// ---------- Whose connection ----------
+
+/// The name a person's connections are kept under. Always with the issuer, so that the same
+/// subject at two issuers is two people, however many issuers are trusted.
+pub fn person_owner(issuer: &str, subject: &str) -> String {
+    format!("user:{issuer}#{subject}")
+}
+
+/// The name an agent's own connections are kept under.
+pub fn agent_owner(agent_id: &str) -> String {
+    format!("agent:{agent_id}")
+}
+
+/// Whose connection a caller's calls use: the person's who signed in, or the agent's own. An
+/// agent never stands for its owner here, and a caller that is nobody has none.
+pub fn owner_of(caller: &Caller) -> Option<String> {
+    match (&caller.person, &caller.agent) {
+        (Some(p), _) => Some(person_owner(&p.issuer, &p.subject)),
+        (None, Some(a)) => Some(agent_owner(a)),
+        (None, None) => None,
+    }
+}
+
+/// An owner as the console and the audit log name them.
+fn shown(app: &App, owner: &str) -> String {
+    if let Some((issuer, subject)) = owner.strip_prefix("user:").and_then(|r| r.split_once('#')) {
+        return crate::auth::user_label(&app.config, issuer, subject);
+    }
+    match owner.strip_prefix("agent:").and_then(|id| app.snap().consumers.get(id).map(|c| c.slug.clone())) {
+        Some(slug) => format!("consumer:{slug}"),
+        None => owner.to_string(),
+    }
+}
+
+/// What a connect address carries to say for whom it was made. It is a keyed digest: it names
+/// nobody to a reader, and it is no secret, because it opens nothing.
+pub fn made_for(app: &App, owner: &str) -> String {
+    app.keys.digest(&format!("connect-for|{owner}"))[..16].to_string()
+}
+
+// ---------- The service's settings ----------
+
+/// The settings of a service where each person connects their own account.
+pub struct Settings<'a> {
+    pub authorization_url: &'a str,
+    pub token_url: &'a str,
+    pub client_id: &'a str,
+    pub scope: &'a str,
+    pub revocation_url: &'a str,
+    pub issuer: &'a str,
+    pub client_auth: codeflow::ClientAuth,
+}
+
+pub fn settings(identity: Option<&UpstreamIdentity>) -> Option<Settings<'_>> {
+    match identity? {
+        UpstreamIdentity::Known(PerCaller::UserConnection { authorization_url, token_url, client_id, scope, revocation_url, issuer, client_auth }) => {
+            Some(Settings { authorization_url, token_url, client_id, scope, revocation_url, issuer, client_auth: *client_auth })
+        }
+        _ => None,
+    }
+}
+
+impl Settings<'_> {
+    /// The API's authorization server as the code flow sees it. It gives no ID token: what it says
+    /// about the person is between the person and the API.
+    fn provider(&self, secret: &str) -> Provider {
+        Provider {
+            issuer: self.issuer.to_string(),
+            client_id: self.client_id.to_string(),
+            client_secret: Some(secret.to_string()),
+            client_auth: self.client_auth,
+            authorization_endpoint: self.authorization_url.to_string(),
+            token_endpoint: self.token_url.to_string(),
+            end_session_endpoint: None,
+            revocation_endpoint: (!self.revocation_url.is_empty()).then(|| self.revocation_url.to_string()),
+            scopes: self.scope.to_string(),
+            openid: false,
+        }
+    }
+
+    /// What a remembered flow is tied to: a changed setting takes no answer that was asked for before it.
+    fn mark(&self, api_origin: &str) -> String {
+        crate::crypto::token_hash(&format!(
+            "{}\n{}\n{}\n{}\n{}\n{api_origin}",
+            self.authorization_url, self.token_url, self.client_id, self.scope, self.issuer
+        ))
+    }
+}
+
+/// What a token is sealed for. It opens only for this service, this address of its API, this token endpoint and this owner.
+fn context(service_id: &str, api_origin: &str, token_url: &str, owner: &str) -> String {
+    format!("connection|{service_id}|{api_origin}|{token_url}|{owner}")
+}
+
+/// Whether any service lets people connect an account. While one does, a person without a
+/// console role may sign in, to reach their own connections and nothing else.
+pub async fn offered(app: &App) -> bool {
+    match app.db.list::<Service>(Table::Services).await {
+        Ok(all) => all.iter().any(|s| settings(s.identity.as_ref()).is_some()),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot read the services, so nobody without a role is let in");
+            false
+        }
+    }
+}
+
+/// The address where a person connects their account at a service. It names the service and for
+/// whom the call was made, and carries nothing that opens anything: the page behind it asks for sign-in.
+pub fn address(app: &App, slug: &str, owner: &str) -> String {
+    format!("{}/#/connections?service={slug}&for={}", app.config.public_url().trim_end_matches('/'), made_for(app, owner))
+}
+
+/// What a caller is told when a call needs an account that is not connected. A normal result, so
+/// that every client passes it on, in the way a waiting approval is told.
+pub fn needed(app: &App, svc: &Service, owner: &str) -> Value {
+    let url = address(app, &svc.slug, owner);
+    let name = crate::show::label(&svc.name);
+    let text = format!(
+        "This tool works with your own account at {name}, and no account of yours is connected. Nothing has run. \
+         Open {url} in a browser, sign in, and connect your account there. Then call the tool again with the same arguments."
+    );
+    json!({ "content": [{ "type": "text", "text": text }], "isError": false,
+            "structuredContent": { "status": "connection_needed", "service": svc.slug, "url": url } })
+}
+
+/// The same, as a question to the person at a client that can open an address for them
+/// (MCP elicitation in URL mode). The client shows the address and asks before it opens it.
+pub fn ask(app: &App, svc: &Service, owner: &str) -> Value {
+    let name = crate::show::label(&svc.name);
+    json!({
+        "resultType": "input_required",
+        "inputRequests": { CONNECT_KEY: { "method": "elicitation/create", "params": {
+            "mode": "url",
+            "url": address(app, &svc.slug, owner),
+            "message": format!("This tool works with your own account at {name}. Connect it once in your browser, then the call goes on."),
+        } } },
+    })
+}
+
+/// The name of the question in `inputRequests` and of its answer in `inputResponses`.
+pub const CONNECT_KEY: &str = "connect_account";
+
+// ---------- The token a call goes out with ----------
+
+/// A connection's token for one call.
+#[derive(Clone)]
+pub struct Connected {
+    pub id: String,
+    pub token: Arc<str>,
+    /// Who the API's authorization server says this is, where the token names it. For the record only.
+    pub subject: Option<String>,
+    /// The token as it is stored, to tell later whether it is still the one that was used.
+    sealed: String,
+}
+
+/// Whether `owner` has a connection at the service. Asked before anybody is asked to approve a call.
+pub async fn exists(app: &App, service_id: &str, owner: &str) -> Result<bool, UpstreamError> {
+    match app.db.connection(service_id, owner).await {
+        Ok(row) => Ok(row.is_some()),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot read a connection");
+            Err(UpstreamError::IdentityUnavailable("the gateway could not read its connections".into()))
+        }
+    }
+}
+
+/// The token to call the service with for `owner`, renewed where it was due.
+///
+/// The row is read from the database on every call, so a connection that ended on any replica is
+/// gone for all of them at once. A renewal is claimed in the database first: an authorization
+/// server that gives a new refresh token each time takes the old one once, so two replicas must
+/// not renew the same connection side by side.
+pub async fn token_for(app: &App, svc: &LiveService, owner: &str) -> Result<Connected, UpstreamError> {
+    let Some(set) = settings(svc.service.identity.as_ref()) else {
+        return Err(UpstreamError::Config("it is not a service where each person connects an account.".into()));
+    };
+    let Some(secret) = svc.secret.as_deref() else {
+        return Err(UpstreamError::Config("its client secret has not been stored yet.".into()));
+    };
+    let api = origin(&svc.base_url).unwrap_or_default();
+    let ctx = context(&svc.service.id, &api, set.token_url, owner);
+    let down = |e: anyhow::Error| {
+        tracing::error!(error = %e, "cannot read or write a connection");
+        UpstreamError::IdentityUnavailable("the gateway could not read its connections".into())
+    };
+    let mut waits = 0;
+    loop {
+        let Some(row) = app.db.connection(&svc.service.id, owner).await.map_err(down)? else {
+            return Err(UpstreamError::ConnectionNeeded);
+        };
+        let at = now();
+        if row.expires_at == 0 || row.expires_at - EARLY_SECONDS > at {
+            let Ok(token) = app.keys.open(&ctx, &row.access).map(|b| String::from_utf8_lossy(&b).into_owned()) else {
+                // Sealed for another address of the API or another token endpoint: it is not sent to this one.
+                end(app, &row, "gateway", "the service's address or its token endpoint changed since the account was connected").await;
+                return Err(UpstreamError::ConnectionNeeded);
+            };
+            if let Err(e) = app.db.connection_used(&row.id, at).await {
+                tracing::warn!(error = %e, "cannot note that a connection was used");
+            }
+            let subject = (!row.upstream_subject.is_empty()).then(|| row.upstream_subject.clone());
+            return Ok(Connected { id: row.id, token: token.into(), subject, sealed: row.access });
+        }
+        if row.refresh.is_empty() {
+            end(app, &row, "gateway", "its token ran out, and the API's authorization server gave nothing to renew it with").await;
+            return Err(UpstreamError::ConnectionNeeded);
+        }
+        let claim = at + CLAIM_SECONDS;
+        if !app.db.connection_claim(&row.id, at, claim).await.map_err(down)? {
+            // Another request is renewing it, here or on another replica. Its result is this one's too.
+            waits += 1;
+            if waits > 60 {
+                return Err(UpstreamError::IdentityUnavailable("renewing your connection is taking too long".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        }
+        // Read again now that the claim is held: another replica may have finished a renewal in between.
+        let Some(row) = app.db.connection_by_id(&row.id).await.map_err(down)? else { return Err(UpstreamError::ConnectionNeeded) };
+        if row.expires_at == 0 || row.expires_at - EARLY_SECONDS > now() {
+            app.db.connection_unclaim(&row.id, claim).await.map_err(down)?;
+            continue;
+        }
+        let Ok(refresh) = app.keys.open(&ctx, &row.refresh).map(|b| String::from_utf8_lossy(&b).into_owned()) else {
+            end(app, &row, "gateway", "the service's address or its token endpoint changed since the account was connected").await;
+            return Err(UpstreamError::ConnectionNeeded);
+        };
+        let tokens = match codeflow::refresh(&app.oidc, &app.egress, &set.provider(secret), &refresh, &[]).await {
+            Ok(t) if !t.access_token.is_empty() => t,
+            Ok(_) => {
+                app.db.connection_unclaim(&row.id, claim).await.map_err(down)?;
+                return Err(UpstreamError::IdentityUnavailable("the API's authorization server answered the renewal without a token".into()));
+            }
+            Err(e) => {
+                return Err(match e.provider_said() {
+                    // The grant is over: the person took the access back at the API, or it ran out there.
+                    Some((_, "invalid_grant")) => {
+                        end(app, &row, "gateway", "the API's authorization server refused to renew it").await;
+                        UpstreamError::ConnectionNeeded
+                    }
+                    // It refused the gateway, not the person. That is for an operator, and nobody's connection ends over it.
+                    Some((status, code)) if (400..500).contains(&status) && status != 429 && status != 408 => {
+                        app.db.connection_unclaim(&row.id, claim).await.map_err(down)?;
+                        UpstreamError::Config(format!(
+                            "the API's authorization server refused the gateway when it renewed a connection (status {status}, {code}). \
+                             Check the client ID, the client secret and how the client signs in at the token endpoint."
+                        ))
+                    }
+                    _ => {
+                        app.db.connection_unclaim(&row.id, claim).await.map_err(down)?;
+                        UpstreamError::IdentityUnavailable(match e {
+                            FlowError::Exchange(m) => m,
+                            other => other.to_string(),
+                        })
+                    }
+                });
+            }
+        };
+        if tokens.token_type.as_deref().is_some_and(|t| !t.eq_ignore_ascii_case("bearer")) {
+            app.db.connection_unclaim(&row.id, claim).await.map_err(down)?;
+            return Err(UpstreamError::Identity("the API's authorization server issued a token that is not a bearer token.".into()));
+        }
+        let access = app.keys.seal(&ctx, tokens.access_token.as_bytes());
+        // A server that gives no new refresh token means that the old one goes on.
+        let next = tokens.refresh_token.as_deref().map_or_else(|| row.refresh.clone(), |t| app.keys.seal(&ctx, t.as_bytes()));
+        let expires = tokens.expires_in.filter(|s| *s > 0).map_or(0, |s| now() + s);
+        if app.db.connection_renewed(&row.id, &access, &next, expires, claim).await.map_err(down)? {
+            let subject = (!row.upstream_subject.is_empty()).then(|| row.upstream_subject.clone());
+            return Ok(Connected { id: row.id, token: tokens.access_token.into(), subject, sealed: access });
+        }
+        // The connection ended meanwhile, or this replica held the answer for longer than its claim lasted. Asked again.
+    }
+}
+
+/// The API answered 401 to a connection's token. The next call renews it first, and where nothing
+/// can renew it the connection ends, so that the person is asked to connect again.
+pub async fn refused_by_api(app: &App, used: &Connected) {
+    if let Err(e) = app.db.connection_refused(&used.id, &used.sealed).await {
+        tracing::warn!(error = %e, "cannot mark a connection's token as refused");
+    }
+}
+
+// ---------- Ending ----------
+
+/// Ends a connection. Its tokens leave the database together with the record of why, and after
+/// that they are handed back to the API's authorization server where the service names an address
+/// for that. `true` for the one caller that ended it.
+pub async fn end(app: &App, row: &ConnectionRow, by: &str, why: &str) -> bool {
+    let service = app.db.get::<Service>(Table::Services, &row.service).await.ok().flatten();
+    let slug = service.as_ref().map_or(row.service.as_str(), |s| s.slug.as_str()).to_string();
+    let owner = shown(app, &row.owner);
+    let ended = Event {
+        kind: "admin",
+        actor: by.into(),
+        action: "connection.end".into(),
+        target: slug.clone(),
+        outcome: "ok".into(),
+        detail: json!({ "connection": row.id, "owner": owner, "made_by": row.made_by, "reason": why }),
+    };
+    let Ok(slot) = app.audit.reserve().await else {
+        tracing::error!("the audit log takes no record, so a connection was not ended");
+        return false;
+    };
+    let stored = slot.fill_with(ended, Together::ConnectionEnd { id: row.id.clone() });
+    match tokio::time::timeout(Duration::from_secs(10), stored).await {
+        Ok(Ok(Stored::Yes)) => {}
+        Ok(Ok(Stored::NoLonger)) => return false,
+        _ => {
+            tracing::error!("cannot store the end of a connection with its audit record");
+            return false;
+        }
+    }
+    // Handed back after it is gone here: whatever the authorization server answers, the gateway no longer has it.
+    let revocable = service.as_ref().and_then(|s| settings(s.identity.as_ref()).filter(|set| !set.revocation_url.is_empty()).map(|_| s));
+    if let Some(svc) = revocable {
+        let outcome = revoke(app, svc, row).await;
+        let e = Event {
+            kind: "admin",
+            actor: by.into(),
+            action: "connection.revoke".into(),
+            target: slug,
+            outcome: if outcome.is_ok() { "ok" } else { "failed" }.into(),
+            detail: json!({ "connection": row.id, "owner": owner, "reason": outcome.err() }),
+        };
+        if let Err(e) = app.audit.record(e).await {
+            tracing::error!(error = %e, "cannot write the audit record of a revocation");
+        }
+    }
+    true
+}
+
+/// Hands a connection's tokens back to the API's authorization server (RFC 7009). The refresh
+/// token first: most servers end the whole grant with it.
+async fn revoke(app: &App, svc: &Service, row: &ConnectionRow) -> Result<(), String> {
+    let set = settings(svc.identity.as_ref()).ok_or("the service no longer connects accounts")?;
+    let (secret, bound) = crate::registry::stored_secret(app, &svc.id)
+        .await
+        .ok()
+        .flatten()
+        .ok_or("the service's client secret could not be read, so the tokens were not handed back")?;
+    let ctx = context(&svc.id, &bound, set.token_url, &row.owner);
+    let p = set.provider(&secret);
+    let mut handed = 0;
+    for sealed in [&row.refresh, &row.access] {
+        if sealed.is_empty() {
+            continue;
+        }
+        let token = app.keys.open(&ctx, sealed).map_err(|_| "the tokens were stored for another address, so they were not handed back")?;
+        codeflow::revoke(&app.egress, &p, &String::from_utf8_lossy(&token)).await.map_err(|e| e.to_string())?;
+        handed += 1;
+    }
+    if handed == 0 { Err("there was no token to hand back".into()) } else { Ok(()) }
+}
+
+/// Ends what nobody uses any more: connections that were not used for the number of days the
+/// gateway is set to, and those of a service that is gone or no longer connects accounts.
+pub async fn sweep(app: &App) {
+    let days = i64::from(app.config.connection_idle_days);
+    if days > 0 {
+        match app.db.connections_unused_since(now() - days * 86_400).await {
+            Ok(rows) => {
+                for row in rows {
+                    end(app, &row, "gateway", &format!("it was not used for {days} days")).await;
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot look for connections that nobody uses"),
+        }
+    }
+    let (Ok(rows), Ok(services)) = (app.db.connections(None).await, app.db.list::<Service>(Table::Services).await) else { return };
+    for row in rows {
+        if !services.iter().any(|s| s.id == row.service && settings(s.identity.as_ref()).is_some()) {
+            end(app, &row, "gateway", "the service is gone, or it no longer lets people connect an account").await;
+        }
+    }
+}
+
+/// Ends every connection at one service, when the way it signs people in has changed. They are
+/// not handed back: the settings they were made with are the ones that were just replaced.
+pub async fn end_all(app: &App, service_id: &str, by: &str, why: &str) {
+    let Ok(rows) = app.db.connections(Some(service_id)).await else { return };
+    for row in rows {
+        end(app, &row, by, why).await;
+    }
+}
+
+// ---------- The console's side ----------
+
+fn unauthorized(m: &str) -> ApiError {
+    ApiError(StatusCode::UNAUTHORIZED, m.into())
+}
+
+fn forbidden(m: &str) -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, m.into())
+}
+
+/// The person a request comes from. Connections are a person's, so a sign-in with an operator token does not do.
+async fn person(app: &App, method: &Method, headers: &HeaderMap) -> Result<Identity, ApiError> {
+    crate::signin::member(app, method, headers)
+        .await?
+        .ok_or_else(|| unauthorized("Connecting an account needs you to be signed in through your identity provider."))
+}
+
+fn set_cookie(value: &str, seconds: i64) -> HeaderValue {
+    HeaderValue::from_str(&format!("{PENDING}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={seconds}")).expect("cookie values are base64")
+}
+
+fn cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(PENDING)?.strip_prefix('='))
+        .filter(|v| !v.is_empty())
+}
+
+fn redirect_uri(app: &App, slug: &str) -> String {
+    format!("{}/api/connections/callback/{slug}", app.config.public_url().trim_end_matches('/'))
+}
+
+async fn service_by_slug(app: &App, slug: &str) -> Result<Service, ApiError> {
+    let all: Vec<Service> = app.db.list(Table::Services).await?;
+    all.into_iter().find(|s| s.slug == slug && settings(s.identity.as_ref()).is_some()).ok_or_else(|| missing("service"))
+}
+
+async fn record(app: &App, actor: &str, action: &str, target: &str, outcome: &str, detail: Value) {
+    let e = Event { kind: "admin", actor: actor.into(), action: action.into(), target: target.into(), outcome: outcome.into(), detail };
+    if let Err(e) = app.audit.record(e).await {
+        tracing::error!(error = %e, action, "cannot write an audit record about a connection");
+    }
+}
+
+fn row_json(app: &App, row: &ConnectionRow, services: &[Service]) -> Value {
+    let svc = services.iter().find(|s| s.id == row.service);
+    json!({
+        "id": row.id,
+        "service": svc.map(|s| s.slug.as_str()),
+        "service_name": svc.map(|s| s.name.as_str()),
+        "owner": shown(app, &row.owner),
+        "agent": row.owner.strip_prefix("agent:"),
+        "made_by": row.made_by,
+        "account": row.upstream_subject,
+        "scope": row.scope,
+        "since": at(row.created_at),
+        "used": at(row.used_at),
+        "renews": !row.refresh.is_empty(),
+    })
+}
+
+#[derive(Deserialize)]
+struct Mine {
+    /// The service that a connect address names. It is shown also where nothing is connected yet.
+    #[serde(default)]
+    service: String,
+}
+
+/// The signed-in person's own connections, and the services they could connect an account at.
+///
+/// An operator sees every such service. A person without a role sees the ones they are connected
+/// at, and the one that the address they came with names.
+async fn mine(State(app): State<App>, headers: HeaderMap, Query(q): Query<Mine>) -> Api {
+    let who = person(&app, &Method::GET, &headers).await?;
+    let owner = person_owner(&who.issuer, &who.subject);
+    let rows = app.db.connections_of(&owner).await?;
+    let all: Vec<Service> = app.db.list(Table::Services).await?;
+    let services: Vec<Value> = all
+        .iter()
+        .filter(|s| settings(s.identity.as_ref()).is_some())
+        .filter_map(|s| {
+            let row = rows.iter().find(|r| r.service == s.id);
+            if row.is_none() && who.roles.is_empty() && s.slug != q.service {
+                return None;
+            }
+            let mut v = json!({ "service": s.slug, "service_name": s.name, "connected": row.is_some() });
+            if let Some(r) = row {
+                for (k, x) in row_json(&app, r, &all).as_object().into_iter().flatten() {
+                    v[k] = x.clone();
+                }
+            }
+            Some(v)
+        })
+        .collect();
+    Ok(Json(json!({ "label": who.label, "for": made_for(&app, &owner), "services": services })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    /// The service's identifier.
+    service: String,
+    /// What a connect address carried to say for whom it was made. Empty from the page itself.
+    #[serde(default, rename = "for")]
+    made_for: String,
+    /// An agent, by id or identifier, where an administrator connects an account for the agent itself.
+    #[serde(default)]
+    agent: String,
+}
+
+/// Begins a connection: answers the address of the API's authorization server, and gives the
+/// browser a sealed note of what was asked, so that the answer is taken only from this browser,
+/// for this person and for this service.
+async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>) -> Api<Response> {
+    let who = person(&app, &Method::POST, &headers).await?;
+    let svc = service_by_slug(&app, &b.service).await?;
+    let set = settings(svc.identity.as_ref()).expect("found by its setting");
+    let mine = person_owner(&who.issuer, &who.subject);
+    let (owner, back) = if b.agent.is_empty() {
+        // An address that was made for somebody else's call connects nothing here. Whoever opens it
+        // would connect their own account, which would not help that call and is not what they were told.
+        if !b.made_for.is_empty() && b.made_for != made_for(&app, &mine) {
+            record(&app, &who.label, "connection.refuse", &svc.slug, "denied", json!({ "reason": "the address was made for another person's call" })).await;
+            return Err(forbidden(
+                "This address was made for another person's call, so nothing was connected. \
+                 To connect your own account, open My connections in the console.",
+            ));
+        }
+        (mine, String::new())
+    } else {
+        if !who.roles.contains(&Role::Admin) {
+            return Err(forbidden("Connecting an account for an agent needs the admin role."));
+        }
+        let snap = app.snap();
+        let agent = snap.consumers.values().find(|c| c.id == b.agent || c.slug == b.agent).ok_or_else(|| missing("agent"))?;
+        (agent_owner(&agent.id), agent.slug.clone())
+    };
+    let Some((secret, bound)) = crate::registry::stored_secret(&app, &svc.id).await? else {
+        return Err(bad("This service's client secret has not been stored yet, so nobody can connect an account."));
+    };
+    let (url, pending) = codeflow::start(&set.provider(&secret), &redirect_uri(&app, &svc.slug), &[])
+        .map_err(|_| bad("This service's authorization address cannot be used. An administrator has to correct it."))?;
+    let remembered = json!({
+        "flow": pending, "service": svc.id, "mark": set.mark(&bound), "owner": owner, "agent": back,
+        "issuer": who.issuer, "subject": who.subject,
+    });
+    let mut r = Json(json!({ "url": url })).into_response();
+    r.headers_mut().append(header::SET_COOKIE, set_cookie(&app.keys.seal("connect", remembered.to_string().as_bytes()), codeflow::PENDING_SECONDS));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(r)
+}
+
+/// Back to the console with a word that the page turns into a sentence.
+fn back(slug: &str, agent: &str, word: &str) -> Response {
+    let location =
+        if agent.is_empty() { format!("/#/connections?service={slug}&result={word}") } else { format!("/#/agents/{agent}?service={slug}&result={word}") };
+    let mut r = StatusCode::SEE_OTHER.into_response();
+    r.headers_mut().insert(header::LOCATION, HeaderValue::from_str(&location).unwrap_or(HeaderValue::from_static("/")));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().append(header::SET_COOKIE, set_cookie("", 0));
+    r
+}
+
+/// Takes the browser back from the API's authorization server and, when everything holds, stores the connection.
+async fn callback(State(app): State<App>, Path(slug): Path<String>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    // The path is text from outside until a remembered flow names the same service.
+    let safe: String = slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect();
+    // A refusal before anybody is known goes to the log and the failure count, and not to the audit
+    // log: this address is open to everyone, and nobody may fill the audit log through it.
+    let quiet = |reason: &str| {
+        app.metrics.auth_failures.with_label_values(&["connect"]).inc();
+        tracing::warn!(reason, "an answer to a connection was refused");
+    };
+    let remembered = cookie(&headers).and_then(|sealed| app.keys.open("connect", sealed).ok()).and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+    let Some(v) = remembered else {
+        quiet("this browser has no connection under way");
+        return back(&safe, "", "expired");
+    };
+    let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let agent = text("agent");
+    let Some(pending) = serde_json::from_value::<Pending>(v["flow"].clone()).ok().filter(|p| p.until >= now()) else {
+        quiet("the answer came later than ten minutes after the question");
+        return back(&safe, &agent, "expired");
+    };
+    // The one who is signed in now has to be the one who asked. Otherwise an account would be
+    // connected for a person who did not choose it.
+    let who = match crate::signin::member(&app, &Method::GET, &headers).await {
+        Ok(Some(who)) => who,
+        _ => {
+            quiet("nobody is signed in at the browser that came back");
+            return back(&safe, &agent, "signed-out");
+        }
+    };
+    let refuse = |reason: String| {
+        let (app, label, slug) = (app.clone(), who.label.clone(), safe.clone());
+        async move { record(&app, &label, "connection.refuse", &slug, "denied", json!({ "reason": reason })).await }
+    };
+    if who.issuer != text("issuer") || who.subject != text("subject") {
+        refuse("another person is signed in than the one who started the connection".into()).await;
+        return back(&safe, &agent, "other-person");
+    }
+    let owner = text("owner");
+    if !agent.is_empty() && !who.roles.contains(&Role::Admin) {
+        refuse("connecting an account for an agent needs the admin role".into()).await;
+        return back(&safe, &agent, "refused");
+    }
+    let svc = match app.db.get::<Service>(Table::Services, &text("service")).await {
+        Ok(Some(s)) if s.slug == slug => s,
+        Ok(Some(_)) => {
+            refuse("the answer arrived at the address of another service than the one that was asked".into()).await;
+            return back(&safe, &agent, "refused");
+        }
+        _ => return back(&safe, &agent, "changed"),
+    };
+    let secret = crate::registry::stored_secret(&app, &svc.id).await.ok().flatten();
+    let (Some(set), Some((secret, bound))) = (settings(svc.identity.as_ref()), secret) else { return back(&safe, &agent, "changed") };
+    if set.mark(&bound) != text("mark") {
+        refuse("the service's settings changed while the person was away".into()).await;
+        return back(&safe, &agent, "changed");
+    }
+    let tokens = match codeflow::finish(&app.oidc, &app.egress, &set.provider(&secret), &pending, &q, &[]).await {
+        Ok(t) if !t.access_token.is_empty() => t,
+        Ok(_) => {
+            refuse("the authorization server answered without a token".into()).await;
+            return back(&safe, &agent, "refused");
+        }
+        Err(e) => {
+            let word = match &e {
+                // The person said no there, or the server did: its own word for it is in the record.
+                FlowError::Provider(_) => "declined",
+                FlowError::Issuer => "issuer",
+                FlowError::Exchange(m) if !m.starts_with("status 4") => "unreachable",
+                _ => "refused",
+            };
+            refuse(e.to_string()).await;
+            return back(&safe, &agent, word);
+        }
+    };
+    if tokens.token_type.as_deref().is_some_and(|t| !t.eq_ignore_ascii_case("bearer")) {
+        refuse("the authorization server issued a token that is not a bearer token".into()).await;
+        return back(&safe, &agent, "refused");
+    }
+    let ctx = context(&svc.id, &bound, set.token_url, &owner);
+    let at = now();
+    let row = ConnectionRow {
+        id: new_id("con"),
+        service: svc.id.clone(),
+        owner: owner.clone(),
+        made_by: who.label.clone(),
+        access: app.keys.seal(&ctx, tokens.access_token.as_bytes()),
+        refresh: tokens.refresh_token.as_deref().map(|t| app.keys.seal(&ctx, t.as_bytes())).unwrap_or_default(),
+        expires_at: tokens.expires_in.filter(|s| *s > 0).map_or(0, |s| at + s),
+        scope: tokens.scope.clone().unwrap_or_else(|| set.scope.to_string()).chars().take(500).collect(),
+        upstream_subject: crate::upstream::subject_of(&tokens.access_token).unwrap_or_default(),
+        created_at: at,
+        used_at: at,
+        renewing_until: 0,
+    };
+    // What this owner had at the service before is replaced, and handed back afterwards.
+    let before = app.db.connection(&svc.id, &owner).await.ok().flatten();
+    let connected = Event {
+        kind: "admin",
+        actor: who.label.clone(),
+        action: "connection.create".into(),
+        target: svc.slug.clone(),
+        outcome: "ok".into(),
+        detail: json!({
+            "connection": row.id, "owner": shown(&app, &owner), "account": row.upstream_subject, "scope": row.scope,
+            "renews": !row.refresh.is_empty(), "replaces": before.as_ref().map(|b| b.id.as_str()),
+        }),
+    };
+    let Ok(slot) = app.audit.reserve().await else {
+        tracing::error!("the audit log takes no record, so no account was connected");
+        return back(&safe, &agent, "unreachable");
+    };
+    let stored = slot.fill_with(connected, Together::Connection(Box::new(row)));
+    if !matches!(tokio::time::timeout(Duration::from_secs(10), stored).await, Ok(Ok(Stored::Yes))) {
+        tracing::error!("cannot store a connection with its audit record, so no account was connected");
+        return back(&safe, &agent, "unreachable");
+    }
+    if let Some(old) = before.filter(|_| !set.revocation_url.is_empty())
+        && let Err(e) = revoke(&app, &svc, &old).await
+    {
+        tracing::warn!(reason = e, "the tokens of a replaced connection were not handed back");
+    }
+    back(&safe, &agent, "connected")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndMine {
+    service: String,
+}
+
+/// Ends the signed-in person's own connection at one service.
+async fn end_mine(State(app): State<App>, headers: HeaderMap, Json(b): Json<EndMine>) -> Api {
+    let who = person(&app, &Method::POST, &headers).await?;
+    let all: Vec<Service> = app.db.list(Table::Services).await?;
+    let svc = all.iter().find(|s| s.slug == b.service).ok_or_else(|| missing("connection"))?;
+    let row = app.db.connection(&svc.id, &person_owner(&who.issuer, &who.subject)).await?.ok_or_else(|| missing("connection"))?;
+    let ended = end(&app, &row, &who.label, "the person ended it").await;
+    Ok(Json(json!({ "ended": ended })))
+}
+
+#[derive(Deserialize)]
+struct Which {
+    #[serde(default)]
+    service: String,
+}
+
+/// Every connection, for operators: who is connected where, who made it and when it was last used. Never a token.
+async fn list(State(app): State<App>, _op: Operator, Query(q): Query<Which>) -> Api {
+    let all: Vec<Service> = app.db.list(Table::Services).await?;
+    let only = if q.service.is_empty() { None } else { Some(all.iter().find(|s| s.slug == q.service || s.id == q.service).ok_or_else(|| missing("service"))?) };
+    let rows = app.db.connections(only.map(|s| s.id.as_str())).await?;
+    let connections: Vec<Value> = rows.iter().map(|r| row_json(&app, r, &all)).collect();
+    Ok(Json(json!({ "connections": connections, "idle_days": app.config.connection_idle_days })))
+}
+
+/// An administrator ends anybody's connection.
+async fn end_any(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api {
+    need(&op, Role::Admin)?;
+    let row = app.db.connection_by_id(&id).await?.ok_or_else(|| missing("connection"))?;
+    let ended = end(&app, &row, &op.label, "an administrator ended it").await;
+    Ok(Json(json!({ "ended": ended })))
+}
+
+pub fn router() -> Router<App> {
+    Router::new()
+        .route("/connections/mine", get(mine))
+        .route("/connections/start", post(start))
+        .route("/connections/callback/{slug}", get(callback))
+        .route("/connections/end", post(end_mine))
+        .route("/connections", get(list))
+        .route("/connections/{id}/end", post(end_any))
+}
+
+/// The connections of one agent, for its page: the service, who connected the account and when.
+pub async fn of_agent(app: &App, agent_id: &str) -> Vec<Value> {
+    let (Ok(rows), Ok(all)) = (app.db.connections_of(&agent_owner(agent_id)).await, app.db.list::<Service>(Table::Services).await) else { return vec![] };
+    rows.iter().map(|r| row_json(app, r, &all)).collect()
+}

@@ -284,6 +284,12 @@ impl Db {
              roles TEXT NOT NULL, csrf TEXT NOT NULL, created_at BIGINT NOT NULL, renew_at BIGINT NOT NULL, hard_end BIGINT NOT NULL, \
              renewing_until BIGINT NOT NULL, refresh TEXT NOT NULL, ended_at BIGINT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS sessions_label ON sessions (label)",
+            // The account that a person, or an agent, connected at an API. One for each service and owner.
+            // `access` and `refresh` are sealed, and a connection that ends is removed with them.
+            "CREATE TABLE IF NOT EXISTS connections (id TEXT PRIMARY KEY, service TEXT NOT NULL, owner TEXT NOT NULL, \
+             made_by TEXT NOT NULL, access TEXT NOT NULL, refresh TEXT NOT NULL, expires_at BIGINT NOT NULL, scope TEXT NOT NULL, \
+             upstream_subject TEXT NOT NULL, created_at BIGINT NOT NULL, used_at BIGINT NOT NULL, renewing_until BIGINT NOT NULL)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS connections_owner ON connections (service, owner)",
             // 1 while operator tokens are refused, except an emergency token.
             "INSERT INTO meta (name, value) VALUES ('tokens_off', 0) ON CONFLICT (name) DO NOTHING",
         ])
@@ -786,6 +792,13 @@ impl Db {
             crate::audit::Together::Session(row) => {
                 Self::session_insert(&mut tx, row).await?;
                 true
+            }
+            crate::audit::Together::Connection(row) => {
+                Self::connection_put(&mut tx, row).await?;
+                true
+            }
+            crate::audit::Together::ConnectionEnd { id } => {
+                sqlx::query("DELETE FROM connections WHERE id = $1").bind(id).execute(&mut *tx).await?.rows_affected() == 1
             }
         };
         if !applied {
@@ -1408,6 +1421,130 @@ impl Db {
 
     pub async fn set_tokens_off(&self, off: bool) -> anyhow::Result<()> {
         sqlx::query("UPDATE meta SET value = $1 WHERE name = 'tokens_off'").bind(i64::from(off)).execute(&self.pool).await?;
+        Ok(())
+    }
+}
+
+/// The account that a person, or an agent, connected at an API, with the tokens the gateway calls with.
+#[derive(Clone)]
+pub struct ConnectionRow {
+    pub id: String,
+    /// The service's id.
+    pub service: String,
+    /// Whose it is: `user:<issuer>#<subject>` or `agent:<id>`. See `connections::Owner`.
+    pub owner: String,
+    /// Who connected it: the person themselves, or the administrator who connected an agent.
+    pub made_by: String,
+    /// The sealed access token.
+    pub access: String,
+    /// The sealed refresh token, or empty.
+    pub refresh: String,
+    /// When the access token ends, in seconds since 1970. 0 where the API's authorization server did not say.
+    pub expires_at: i64,
+    pub scope: String,
+    /// Who the API's authorization server says this is, where the token names it. For the record only.
+    pub upstream_subject: String,
+    pub created_at: i64,
+    pub used_at: i64,
+    /// A replica is renewing the access token until this time at the latest.
+    pub renewing_until: i64,
+}
+
+impl std::fmt::Debug for ConnectionRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Sealed or not, the tokens are never printed.
+        f.debug_struct("ConnectionRow").field("id", &self.id).field("service", &self.service).field("owner", &self.owner).finish_non_exhaustive()
+    }
+}
+
+fn connection_row(r: &sqlx::any::AnyRow) -> anyhow::Result<ConnectionRow> {
+    Ok(ConnectionRow {
+        id: r.try_get("id")?,
+        service: r.try_get("service")?,
+        owner: r.try_get("owner")?,
+        made_by: r.try_get("made_by")?,
+        access: r.try_get("access")?,
+        refresh: r.try_get("refresh")?,
+        expires_at: r.try_get("expires_at")?,
+        scope: r.try_get("scope")?,
+        upstream_subject: r.try_get("upstream_subject")?,
+        created_at: r.try_get("created_at")?,
+        used_at: r.try_get("used_at")?,
+        renewing_until: r.try_get("renewing_until")?,
+    })
+}
+
+impl Db {
+    /// Stores a connection in place of the one this owner had at the service. Only with its record (`Together::Connection`).
+    async fn connection_put(tx: &mut sqlx::Transaction<'_, sqlx::Any>, r: &ConnectionRow) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM connections WHERE service = $1 AND owner = $2").bind(&r.service).bind(&r.owner).execute(&mut **tx).await?;
+        let q = "INSERT INTO connections (id, service, owner, made_by, access, refresh, expires_at, scope, upstream_subject, created_at, used_at, renewing_until) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 0)";
+        let q = sqlx::query(q).bind(&r.id).bind(&r.service).bind(&r.owner).bind(&r.made_by).bind(&r.access).bind(&r.refresh);
+        q.bind(r.expires_at).bind(&r.scope).bind(&r.upstream_subject).bind(r.created_at).bind(r.used_at).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    /// The connection of one owner at one service.
+    pub async fn connection(&self, service: &str, owner: &str) -> anyhow::Result<Option<ConnectionRow>> {
+        let q = "SELECT * FROM connections WHERE service = $1 AND owner = $2";
+        sqlx::query(q).bind(service).bind(owner).fetch_optional(&self.pool).await?.as_ref().map(connection_row).transpose()
+    }
+
+    pub async fn connection_by_id(&self, id: &str) -> anyhow::Result<Option<ConnectionRow>> {
+        sqlx::query("SELECT * FROM connections WHERE id = $1").bind(id).fetch_optional(&self.pool).await?.as_ref().map(connection_row).transpose()
+    }
+
+    /// Every connection of one owner.
+    pub async fn connections_of(&self, owner: &str) -> anyhow::Result<Vec<ConnectionRow>> {
+        let q = "SELECT * FROM connections WHERE owner = $1 ORDER BY created_at";
+        sqlx::query(q).bind(owner).fetch_all(&self.pool).await?.iter().map(connection_row).collect()
+    }
+
+    /// The connections at one service, or all of them, the newest first. At most 1,000.
+    pub async fn connections(&self, service: Option<&str>) -> anyhow::Result<Vec<ConnectionRow>> {
+        let rows = match service {
+            Some(s) => sqlx::query("SELECT * FROM connections WHERE service = $1 ORDER BY created_at DESC LIMIT 1000").bind(s).fetch_all(&self.pool).await?,
+            None => sqlx::query("SELECT * FROM connections ORDER BY created_at DESC LIMIT 1000").fetch_all(&self.pool).await?,
+        };
+        rows.iter().map(connection_row).collect()
+    }
+
+    /// Whether anybody has a connection that was last used before `before`, and which.
+    pub async fn connections_unused_since(&self, before: i64) -> anyhow::Result<Vec<ConnectionRow>> {
+        let q = "SELECT * FROM connections WHERE used_at < $1 ORDER BY used_at LIMIT 200";
+        sqlx::query(q).bind(before).fetch_all(&self.pool).await?.iter().map(connection_row).collect()
+    }
+
+    /// Takes the renewal of a connection's token for this replica until `until`. False where another replica has it, or the connection is gone.
+    pub async fn connection_claim(&self, id: &str, now: i64, until: i64) -> anyhow::Result<bool> {
+        let q = "UPDATE connections SET renewing_until = $1 WHERE id = $2 AND renewing_until < $3";
+        Ok(sqlx::query(q).bind(until).bind(id).bind(now).execute(&self.pool).await?.rows_affected() == 1)
+    }
+
+    /// Stores what a renewal brought, and gives the renewal up. `claim` is what `connection_claim` was given as `until`:
+    /// a replica that held the answer for longer than its claim lasted writes nothing.
+    pub async fn connection_renewed(&self, id: &str, access: &str, refresh: &str, expires_at: i64, claim: i64) -> anyhow::Result<bool> {
+        let q = "UPDATE connections SET access = $1, refresh = $2, expires_at = $3, renewing_until = 0 WHERE id = $4 AND renewing_until = $5";
+        Ok(sqlx::query(q).bind(access).bind(refresh).bind(expires_at).bind(id).bind(claim).execute(&self.pool).await?.rows_affected() == 1)
+    }
+
+    /// Gives up a renewal that brought nothing. Another replica's claim is left alone.
+    pub async fn connection_unclaim(&self, id: &str, claim: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE connections SET renewing_until = 0 WHERE id = $1 AND renewing_until = $2").bind(id).bind(claim).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Notes that a connection was used, once an hour at most, so that a busy caller writes nothing more.
+    pub async fn connection_used(&self, id: &str, now: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE connections SET used_at = $1 WHERE id = $2 AND used_at < $3").bind(now).bind(id).bind(now - 3600).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Marks the access token as over, after the API refused it, so that the next call renews it first.
+    /// Only while the token is the one that was refused: another replica may have renewed it since.
+    pub async fn connection_refused(&self, id: &str, access: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE connections SET expires_at = 1 WHERE id = $1 AND access = $2").bind(id).bind(access).execute(&self.pool).await?;
         Ok(())
     }
 }

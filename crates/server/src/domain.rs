@@ -78,6 +78,27 @@ pub enum PerCaller {
         #[serde(default)]
         scope: String,
     },
+    /// Each person connects their own account at the API once, by the OAuth authorization code
+    /// flow with PKCE, and the gateway calls with that person's token and renews it. The stored
+    /// secret is the client secret of the gateway's client at the API's authorization server.
+    UserConnection {
+        /// Where the person's browser is sent to give the gateway access.
+        authorization_url: String,
+        token_url: String,
+        client_id: String,
+        #[serde(default)]
+        scope: String,
+        /// Where a token is handed back when a connection ends (RFC 7009). Empty where there is none.
+        #[serde(default)]
+        revocation_url: String,
+        /// How the gateway's client says who it is at the token endpoint.
+        #[serde(default = "basic")]
+        client_auth: crate::codeflow::ClientAuth,
+    },
+}
+
+fn basic() -> crate::codeflow::ClientAuth {
+    crate::codeflow::ClientAuth::Basic
 }
 
 impl UpstreamIdentity {
@@ -85,6 +106,7 @@ impl UpstreamIdentity {
     pub fn mode(&self) -> &str {
         match self {
             Self::Known(PerCaller::TokenExchange { .. }) => "token_exchange",
+            Self::Known(PerCaller::UserConnection { .. }) => "user_connection",
             Self::Later(v) => v["mode"].as_str().unwrap_or("unknown"),
         }
     }
