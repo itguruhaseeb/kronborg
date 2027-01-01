@@ -478,6 +478,17 @@ async fn requests_that_are_no_requests_are_refused_in_the_providers_words() {
     assert_eq!(r.json::<Value>().await.unwrap()["error"]["type"], "invalid_request_error");
     let r = post("{}".into()).await.unwrap();
     assert_eq!(r.status(), 400);
+    // The same two in the OpenAI format, where the code says which it was.
+    let post_chat =
+        |body: &'static str| m.g.http.post(format!("{}/models/llm/v1/chat/completions", m.g.url)).bearer_auth(&m.key).body(body).send();
+    for (body, code) in [("{", "invalid_json"), ("[1]", "missing_model"), ("{}", "missing_model"), (r#"{"model": 7}"#, "missing_model")] {
+        let r = post_chat(body).await.unwrap();
+        assert_eq!(
+            (r.status().as_u16(), r.json::<Value>().await.unwrap()["error"]["code"].as_str().map(String::from)),
+            (400, Some(code.into())),
+            "{body}"
+        );
+    }
     let r = post(message(&"x".repeat(3000)).to_string()).await.unwrap();
     assert_eq!(r.status(), 413);
     let e: Value = r.json().await.unwrap();
@@ -1206,4 +1217,128 @@ async fn a_second_replica_serves_what_the_first_was_told() {
     let third = replica(&m.g.url, &m.g.db, &[]).await;
     assert!(third.models.snap().routes.is_empty() && third.models.snap().budgets.is_empty());
     assert_eq!(kronborg::models::store::providers(&third.db).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_answer_that_breaks_off_or_is_too_large_is_not_passed_on_as_whole() {
+    let m = start_models(&[]).await;
+    m.mock.with(|d| d.cut = true);
+    let x = m.openai(&chat("hello")).await;
+    assert_eq!((x.status, x.json()["error"]["code"].as_str().map(String::from)), (502, Some("provider_interrupted".into())), "{}", x.text);
+    assert_eq!(m.last().await["outcome"], "interrupted");
+
+    // A stream that breaks must not look like one that finished: the client's read fails, and there is no last event.
+    let mut o = chat("hello");
+    o["stream"] = true.into();
+    let r = m.post_to(&m.g.url, "/v1/chat/completions", &m.key, &o).await;
+    if r.status() != 200 {
+        panic!("{} {} {:?}", r.status(), r.text().await.unwrap(), m.last().await);
+    }
+    let mut stream = r.bytes_stream();
+    let (mut text, mut broke) = (String::new(), false);
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(c) => text.push_str(&String::from_utf8_lossy(&c)),
+            Err(_) => broke = true,
+        }
+    }
+    assert!(broke && !text.contains("[DONE]") && text.contains("chat.completion.chunk"), "{broke} {text}");
+    let last = m.last().await;
+    assert_eq!((last["outcome"].as_str(), last["detail"]["estimated"].as_bool()), (Some("interrupted"), Some(true)), "{last}");
+
+    m.mock.with(|d| (d.cut, d.bulk) = (false, (64 << 20) + 1));
+    let x = m.openai(&chat("hello")).await;
+    assert_eq!(
+        (x.status, x.json()["error"]["code"].as_str().map(String::from)),
+        (502, Some("answer_too_large".into())),
+        "{}",
+        &x.text[..x.text.len().min(300)]
+    );
+    assert_eq!(m.last().await["outcome"], "too_large");
+}
+
+/// An OpenID Connect issuer with a key made for this test run, as in the tests of sign-in.
+async fn issuer() -> (String, jsonwebtoken::EncodingKey) {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+    use jsonwebtoken::{Algorithm, EncodingKey, jwk::Jwk};
+    let der = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &aws_lc_rs::rand::SystemRandom::new()).unwrap();
+    let key = EncodingKey::from_ec_der(der.as_ref());
+    let mut jwk = Jwk::from_encoding_key(&key, Algorithm::ES256).unwrap();
+    jwk.common.key_id = Some("k1".into());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let meta = json!({ "issuer": url, "jwks_uri": format!("{url}/keys") });
+    let r = axum::Router::new()
+        .route("/.well-known/openid-configuration", axum::routing::get(move || async move { axum::Json(meta) }))
+        .route("/keys", axum::routing::get(move || async move { axum::Json(json!({ "keys": [jwk] })) }));
+    tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+    (url, key)
+}
+
+#[tokio::test]
+async fn a_person_who_signs_in_calls_a_model_with_a_token_for_models() {
+    let (idp, signing) = issuer().await;
+    let m = start_models(&["--oidc-issuers", &idp]).await;
+    let mut route = m.g.api("GET", "/model-routes/llm", Value::Null).await.ok();
+    for k in ["id", "created_at", "provider_list", "endpoints", "attention"] {
+        route.as_object_mut().unwrap().remove(k);
+    }
+    route["access"] = json!([{ "subject": "group:support", "models": ["mock-small"] }]);
+    m.g.api("PUT", "/model-routes/llm", route).await.ok();
+    let token = |change: Value| {
+        let now = chrono::Utc::now().timestamp();
+        let mut c = json!({ "iss": idp, "sub": "alice", "exp": now + 300, "nbf": now - 5, "scope": "openid models:use", "groups": ["support"],
+                            "aud": format!("{}/models/llm", m.g.url) });
+        for (k, v) in change.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        h.kid = Some("k1".into());
+        jsonwebtoken::encode(&h, &c, &signing).unwrap()
+    };
+    let ask = async |t: String| m.ask_at(&m.g.url, "/v1/chat/completions", &t, &chat("hello")).await;
+
+    let good = token(json!({}));
+    let x = ask(good.clone()).await;
+    assert_eq!(x.status, 200, "{}", x.text);
+    // The token stays in the gateway, like a key, and the record names the person.
+    let seen = m.mock.with(|d| format!("{:?}", d.seen.last().unwrap().headers));
+    assert!(!seen.contains(&good) && seen.contains(KEY), "{seen}");
+    assert!(m.last().await["actor"].as_str().unwrap().starts_with("user:"), "{}", m.last().await);
+    assert_eq!(ask(token(json!({ "aud": m.g.url }))).await.status, 200, "a token for the gateway as a whole");
+
+    let before = m.seen();
+    let x = ask(token(json!({ "scope": "openid mcp:tools" }))).await;
+    assert_eq!(
+        (x.status, x.json()["error"]["code"].as_str().map(String::from)),
+        (403, Some("insufficient_scope".into())),
+        "a token for tools is not one for models: {}",
+        x.text
+    );
+    assert_eq!(ask(token(json!({ "aud": format!("{}/mcp/ops", m.g.url) }))).await.status, 401, "a token for an MCP server");
+    assert_eq!(ask(token(json!({ "aud": format!("{}/models/other", m.g.url) }))).await.status, 401, "a token for another route");
+    assert_eq!(ask(token(json!({ "exp": chrono::Utc::now().timestamp() - 600 }))).await.status, 401, "a token that has expired");
+    assert_eq!(ask(token(json!({ "groups": ["sales"] }))).await.status, 404, "a person no rule names");
+    // The rule is for one model. The other reads as if it did not exist.
+    let mut large = chat("hello");
+    large["model"] = "mock-large".into();
+    assert_eq!(m.ask_at(&m.g.url, "/v1/chat/completions", &good, &large).await.status, 404);
+    assert_eq!(m.seen(), before);
+}
+
+#[tokio::test]
+async fn a_replica_that_has_lost_the_database_refuses_model_calls() {
+    let m = start_models(&[]).await;
+    let (far, far_url) = m.g.second(&["--max-config-age", "1"]).await;
+    assert_eq!(m.ask_at(&far_url, "/v1/chat/completions", &m.key, &chat("hello")).await.status, 200);
+    far.db.pool.close().await;
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    let before = m.seen();
+    let x = m.ask_at(&far_url, "/v1/chat/completions", &m.key, &chat("hello")).await;
+    assert_eq!((x.status, x.json()["error"]["code"].as_str().map(String::from)), (503, Some("gateway_not_current".into())), "{}", x.text);
+    let x = m.ask_at(&far_url, "/v1/messages", &m.key, &message("hello")).await;
+    assert_eq!((x.status, x.json()["error"]["type"].as_str().map(String::from)), (503, Some("api_error".into())), "{}", x.text);
+    assert_eq!(m.seen(), before);
+    // The replica that still reads the database serves on.
+    assert_eq!(m.openai(&chat("hello")).await.status, 200);
 }

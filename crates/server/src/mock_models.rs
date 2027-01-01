@@ -56,6 +56,10 @@ pub struct Data {
     pub say: Option<String>,
     /// Report no usage at all, like a server that does not know how.
     pub no_usage: bool,
+    /// Break the connection in the middle of an answer.
+    pub cut: bool,
+    /// Answer a request that is not streamed with this many bytes, which are no answer at all.
+    pub bulk: usize,
     /// The events of the last streamed answer, as they were sent.
     pub last_stream: Vec<String>,
     pub streams_started: u64,
@@ -126,6 +130,19 @@ fn note(m: &Mock, path: &str, headers: &HeaderMap, body: &Value) -> Option<Respo
         if let Some(to) = &d.redirect {
             return Some((StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to.clone())]).into_response());
         }
+        if body["stream"].as_bool() != Some(true) && (d.cut || d.bulk > 0) {
+            let json = [(header::CONTENT_TYPE, "application/json")];
+            if d.cut {
+                let parts = async_stream::stream! {
+                    yield Ok(Bytes::from_static(b"{\"id\": \"chatcmpl-mo"));
+                    // The start is on its way before the connection breaks.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    yield Err(std::io::Error::other("the mock was told to break off"));
+                };
+                return Some((json, Body::from_stream(parts)).into_response());
+            }
+            return Some((json, Body::from(vec![b' '; d.bulk])).into_response());
+        }
         None
     })
 }
@@ -188,15 +205,22 @@ impl Drop for Watch {
 }
 
 fn stream(m: Mock, events: Vec<String>, delay: Duration) -> Response {
-    m.with(|d| {
+    let cut = m.with(|d| {
         d.streams_started += 1;
         d.last_stream.clear();
+        d.cut
     });
     let body = async_stream::stream! {
         let mut watch = Watch { mock: m.clone(), finished: false };
         for (i, e) in events.into_iter().enumerate() {
             if i > 0 && !delay.is_zero() {
                 tokio::time::sleep(delay).await;
+            }
+            if cut && i == 2 {
+                // What was sent is on its way before the connection breaks.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                yield Err(std::io::Error::other("the mock was told to break off"));
+                return;
             }
             m.with(|d| d.last_stream.push(e.clone()));
             yield Ok::<_, std::io::Error>(Bytes::from(e));
