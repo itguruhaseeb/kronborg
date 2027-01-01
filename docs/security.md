@@ -26,7 +26,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 ## What it does not protect against
 
 - **The host or the master key.** Whoever has both the key and the database has everything.
-- **A malicious administrator.** Administrators can change rules. Two-person review and the audit log limit and expose this, not prevent it.
+- **A malicious administrator.** Administrators can change rules. Two-person review and the audit log limit and expose this, not prevent it. An administrator can also create a second operator and act as that one, for example to approve a call of an agent whose key they issued. Creating the operator and the approval are both in the audit log. Where that matters, let operators sign in through your identity provider and keep the number of administrators small.
 - **A malicious client.** It can confirm its own calls. Use access rules for callers you do not trust.
 - **Data in ordinary responses.** A tool result can itself contain instructions for the model. The gateway masks sensitive values in results but does not judge their text.
 - **Mistakes in review.** Risk classification and findings are aids.
