@@ -2,6 +2,8 @@
 
 This takes an API from definition to working agent, on one machine, without Docker. For a real deployment, see [Deployment](deployment.md).
 
+To put a gateway that already runs in front of an internal API of yours, follow [Put Kronborg in front of your own API](own-api.md). It goes through the network rule, the credential, the review and the clients step by step.
+
 ## 1. Start the gateway
 
 You need Rust 1.90 or later and Node.js 22 or later.
@@ -19,6 +21,8 @@ By default the gateway refuses to call private addresses. If your API runs on th
 ```bash
 KRONBORG_EGRESS_ALLOW=127.0.0.0/8,10.20.0.0/16 kronborg serve
 ```
+
+If something does not work, `kronborg doctor --service <the API's address>` says what to change. [Deployment](deployment.md#check-the-settings-kronborg-doctor) shows what it looks at.
 
 To try this without an API of your own, run `kronborg demo-api` in another terminal. Its definition is at `http://127.0.0.1:9100/openapi.json`, and its key is `demo-key` in the header `X-Api-Key`.
 

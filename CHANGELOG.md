@@ -28,6 +28,8 @@ Agents with an owner, and the controls that stop them.
 - `kronborg demo-api` also serves a mock model provider in both formats under `/mock/openai` and `/mock/anthropic`, and `scripts/models_sdk_check.py` runs the official OpenAI and Anthropic Python SDKs against it through a route. Model routes were tested against this mock only. No real provider was called.
 - New settings: `KRONBORG_MODEL_MAX_REQUEST_BYTES`, `KRONBORG_MODEL_MAX_CONCURRENT`, `KRONBORG_MODEL_MEDIA_TOKENS`, `KRONBORG_MODEL_TIMEOUT`, `KRONBORG_OIDC_MODEL_SCOPE`.
 - Upgrading: model providers, routes, budgets and usage are in tables of their own, created at the first start. A replica that still runs 0.1 ignores them and serves no model route.
+- **`kronborg doctor`** looks at the settings a gateway would start with and says what to change: the settings themselves, the public URL, the master key and whether it is the one the database was written with, the database, each OIDC issuer, and with `--service <address>` whether an API answers through the network rules. It changes nothing, prints no secret, and exits with 1 when it found a problem. [Deployment](docs/deployment.md#check-the-settings-kronborg-doctor) has an example.
+- A guide, [Put Kronborg in front of your own API](docs/own-api.md): the internal address, the credential, the review, an agent and its key, an MCP server, and connecting Claude Code, Cursor and VS Code. It says for each client whether that was run or only written from the client's documentation. At its end is a link to a form with three questions for whoever tried it.
 
 ## 0.1.2, 2027-01-01
 

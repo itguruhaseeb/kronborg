@@ -1,0 +1,40 @@
+name: I tried it with my own API
+description: Three questions after the guide "Put Kronborg in front of your own API". Short answers are welcome
+title: "Tried it: "
+labels: [feedback]
+body:
+  - type: markdown
+    attributes:
+      value: "Thank you for trying it. Please leave out addresses, keys and anything else that is private: this issue is public."
+  - type: textarea
+    id: connected
+    attributes:
+      label: "What did you connect?"
+      description: "The kind of API or MCP server, roughly how many operations, how the gateway signs in to it, and which client or agent you used. How you ran the gateway, if you like: container, Compose, Kubernetes or the binary."
+      placeholder: "An internal ticketing API, about 40 operations, OpenAPI 3.0, bearer token. Claude Code on a laptop. Gateway in Docker."
+    validations:
+      required: true
+  - type: textarea
+    id: stuck
+    attributes:
+      label: "Where did you get stuck?"
+      description: "Every place where you had to guess, search or try twice, and how long the whole thing took. \"Nowhere\" is a useful answer too."
+      placeholder: "Step 1: I did not know which network to allow. About 40 minutes in all."
+    validations:
+      required: true
+  - type: dropdown
+    id: team
+    attributes:
+      label: "Would you run it for a team?"
+      options:
+        - "Yes"
+        - "Yes, once something is added or fixed"
+        - "Not sure yet"
+        - "No"
+    validations:
+      required: true
+  - type: textarea
+    id: missing
+    attributes:
+      label: "What would have to be there first, or why not?"
+      description: "Optional. The one thing that decides it for you."

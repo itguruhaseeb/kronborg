@@ -150,6 +150,7 @@ Kronborg is young. Version 0.1 has automated tests and no production users yet. 
 | | |
 |---|---|
 | [Publish your first API](docs/getting-started.md) | From a definition to a working agent |
+| [Put Kronborg in front of your own API](docs/own-api.md) | An internal API, its credential, a review, an agent and a client, in 30 minutes |
 | [Governance](docs/governance.md) | Reviews, risk, declared effects, digests, drift, agents, access rules, confirmation, pause and stop, audit |
 | [Standards](standards/README.md) | Operation Effects and Tool Definition Digest: specifications, vectors, reference code |
 | [Check a definition in a browser](https://itguruhaseeb.github.io/kronborg/) | A page that runs the compiler as WebAssembly and shows which operations change something without saying whether that can be undone. Nothing is uploaded. [How it is built](site/README.md) |
