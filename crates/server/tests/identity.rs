@@ -328,14 +328,20 @@ async fn the_identity_providers_words_carry_no_token() {
         "The token {alice} is not allowed here.\nClient secret {SECRET} or header {sent} or token {another} or key {opaque} or {short} \"quoted\" {}",
         "and more words ".repeat(200)
     );
+    // The error code is a word. One that carries a token, and one that is a long text of short words, are not passed on.
     let code = format!("invalid_grant {alice} {}", "x".repeat(500));
-    for (error, outcome) in [(code.as_str(), "identity_refused"), ("invalid_client", "misconfigured")] {
+    let wordy = format!("invalid_grant {}", "and \"more\"\n".repeat(300));
+    for (error, outcome, so_far) in
+        [(code.as_str(), "identity_refused", 1), (wordy.as_str(), "identity_refused", 2), ("invalid_client", "misconfigured", 1)]
+    {
         *seen.answer.lock().unwrap() = Some((400, json!({ "error": error, "error_description": long })));
         let r = tool(&g, &alice, "who_whoami", json!({})).await;
         assert_eq!(r["isError"], true, "{r}");
         flush(&g.app).await;
         let records = g.audit(&format!("outcome={outcome}")).await;
-        assert_eq!(records.len(), 1, "{outcome}: {records:?}");
+        assert_eq!(records.len(), so_far, "{outcome}: {records:?}");
+        assert!(text(&r).chars().count() < 700, "the whole message is short: {r}");
+        assert!(!text(&r).contains("and \"more\""), "the error code is passed on as it came: {r}");
         for shown in [r.to_string(), Value::from(records).to_string()] {
             for secret in [alice.as_str(), SECRET, sent.as_str(), another.as_str(), opaque, short] {
                 assert!(!shown.contains(secret), "{outcome}: {secret} is shown:\n{shown}");
