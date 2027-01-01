@@ -155,6 +155,7 @@ Kronborg is young. Version 0.1 has automated tests and no production users yet. 
 | [Check a definition in a browser](https://itguruhaseeb.github.io/kronborg/) | A page that runs the compiler as WebAssembly and shows which operations change something without saying whether that can be undone. Nothing is uploaded. [How it is built](site/README.md) |
 | [Research](research/can-it-be-undone/README.md) | "Can It Be Undone?": what 13,255 delete operations in public API definitions say about recovery, with data and scripts |
 | [Sample application](examples/orders/README.md) | The order API, and the end-to-end test that runs against any deployment |
+| [Models](docs/models.md) | Model calls through the gateway: providers, routes, budgets, what is recorded |
 | [Deployment](docs/deployment.md) | Docker, Compose, Kubernetes, scaling, backup, monitoring |
 | [Configuration](docs/configuration.md) | Every setting |
 | [Sign-in and OAuth](docs/authentication.md) | API keys, OpenID Connect, roles |

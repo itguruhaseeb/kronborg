@@ -788,7 +788,7 @@ impl Job {
                 chunk = res.chunk(), if !over && waiting.len() < 256 => match chunk {
                     Ok(Some(bytes)) => {
                         events.push(&bytes);
-                        while let Some(event) = events.next() {
+                        while let Some(event) = events.take() {
                             if !(meter.event(format, &usage::data_of(&event)) && self.drop_usage) {
                                 waiting.push_back(usage::scrub(event, secret.as_deref()).into());
                             }

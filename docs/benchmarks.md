@@ -23,6 +23,25 @@ KEY=$(scripts/demo.py --token kbo_...)
 cargo run --release --example load -- "$KEY"
 ```
 
+## Time added to the first byte of a model answer
+
+Measured on 1 January 2027 on the 0.2 development branch, on a cloud virtual machine with 4 CPU cores. The same streamed chat completion request was sent straight to the mock provider and through a [model route](models.md), 2,000 times each in turns, by one client, and the time until the first byte of the answer was taken. The mock answers at once, so this is the gateway's own time: authentication, the access rule, the reservation against the budget, and the connection to the provider. The client, the gateway, the mock and the database shared the 4 cores. No real provider was called.
+
+| Database | Agent | Direct p50 | Gateway p50 | Gateway p99 | Added at the median |
+|---|---|---:|---:|---:|---:|
+| SQLite | without a budget | 0.33 ms | 1.18 ms | 1.73 ms | 0.84 ms |
+| SQLite | with a budget | 0.52 ms | 1.17 ms | 4.64 ms | 0.65 ms |
+| PostgreSQL 16, same machine | without a budget | 0.32 ms | 1.12 ms | 1.65 ms | 0.81 ms |
+| PostgreSQL 16, same machine | with a budget | 0.49 ms | 1.64 ms | 4.19 ms | 1.15 ms |
+
+An agent with a budget costs one transaction in the database before the request goes out, so with a database on another machine the time to reach it comes on top. The two direct medians differ between runs on the same machine, by about 0.2 ms, which is the size of the noise here.
+
+```bash
+KRONBORG_MOCK_DELAY_MS=0 kronborg demo-api & KRONBORG_EGRESS_ALLOW=127.0.0.0/8 kronborg serve &
+# Store a provider at http://127.0.0.1:9100/mock/openai/v1 with the model mock-small and a route "llm" for an agent, then:
+cargo run --release --example model_ttfb -- http://127.0.0.1:9100/mock/openai/v1/chat/completions http://127.0.0.1:8080/models/llm kbk_...
+```
+
 ## Real definitions
 
 Published definitions, compiled as they are. Every input schema was valid JSON Schema, and every name was unique and at most 64 characters.

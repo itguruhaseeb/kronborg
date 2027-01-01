@@ -55,6 +55,8 @@ Version 0.1 does not have:
 - Automatic pausing. An agent is paused by a person. Nothing pauses one because of what it does.
 - An independent security audit.
 
+Model routes were tested against a mock provider only, and have [limits of their own](models.md#limits).
+
 Rate limits use fixed windows, so a caller can briefly reach twice the limit across a boundary. All callers of a public server without a credential share one limit.
 
 ## Security releases

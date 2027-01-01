@@ -24,6 +24,11 @@ Every setting is an environment variable and a flag of `kronborg serve`. For exa
 | `KRONBORG_MAX_CONFIG_AGE` | `60` | Seconds for which a replica serves agents without having read the database. After that it refuses agent traffic and reports not ready, because a [pause or a stop](governance.md#pause-and-stop) may not have reached it. `0` turns this off. [What to choose](deployment.md#when-things-fail) |
 | `KRONBORG_AUDIT_SYNC` | `false` | Return a result only once its audit record is committed |
 | `KRONBORG_MAX_REQUEST_BYTES` | `1048576` | Largest MCP request body |
+| `KRONBORG_MODEL_MAX_REQUEST_BYTES` | `20971520` | Largest request to a [model route](models.md) |
+| `KRONBORG_MODEL_MAX_CONCURRENT` | `8` | Requests to models that one agent may have running at once |
+| `KRONBORG_MODEL_MEDIA_TOKENS` | `1600` | Tokens reserved against a budget for each picture or file in a request to a model |
+| `KRONBORG_MODEL_TIMEOUT` | `600` | Seconds a request to a model may take, streamed or not |
+| `KRONBORG_OIDC_MODEL_SCOPE` | `models:use` | Scope a signed-in caller's token must carry on a model route. Empty skips the check |
 | `KRONBORG_PUBLIC_METRICS` | `false` | Serve `/metrics` without a token |
 | `KRONBORG_LOG_JSON` | `false` | Log as JSON |
 | `RUST_LOG` | `info` | Log filter |

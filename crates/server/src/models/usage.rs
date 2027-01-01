@@ -214,7 +214,7 @@ impl Events {
     }
 
     /// The next whole event, as the bytes that came.
-    pub fn next(&mut self) -> Option<Vec<u8>> {
+    pub fn take(&mut self) -> Option<Vec<u8>> {
         let b = &self.buf;
         let mut i = self.from;
         while i < b.len() {
@@ -339,15 +339,15 @@ mod tests {
     fn events_are_cut_where_they_end_whatever_the_line_ends() {
         let mut e = Events::default();
         e.push(b"data: a\n\ndata: b\r\n\r\nda");
-        assert_eq!(e.next().unwrap(), b"data: a\n\n");
-        assert_eq!(e.next().unwrap(), b"data: b\r\n\r\n");
-        assert_eq!(e.next(), None);
+        assert_eq!(e.take().unwrap(), b"data: a\n\n");
+        assert_eq!(e.take().unwrap(), b"data: b\r\n\r\n");
+        assert_eq!(e.take(), None);
         e.push(b"ta: c\n");
-        assert_eq!(e.next(), None);
+        assert_eq!(e.take(), None);
         e.push(b"\n");
-        assert_eq!(e.next().unwrap(), b"data: c\n\n");
+        assert_eq!(e.take().unwrap(), b"data: c\n\n");
         e.push(b"event: x\ndata: {\"a\":1}\n");
-        assert_eq!((e.next(), e.rest()), (None, b"event: x\ndata: {\"a\":1}\n".to_vec()));
+        assert_eq!((e.take(), e.rest()), (None, b"event: x\ndata: {\"a\":1}\n".to_vec()));
         assert_eq!(data_of(b"event: x\ndata: {\"a\":1}\n\n"), "{\"a\":1}");
         assert_eq!(data_of(b"data:one\ndata: two\n\n"), "one\ntwo");
     }
