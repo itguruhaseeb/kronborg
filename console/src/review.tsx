@@ -63,7 +63,30 @@ function CredentialPanel({ r }: { r: Revision }) {
   const calls = <span className="mono">{hostOf(r.base_url)}</span>;
   let says: ReactNode;
   let warns: ReactNode = null;
-  if (c.sent) {
+  const i = c.identity;
+  if (i && i.mode === "token_exchange") {
+    says = (
+      <>
+        The API sees each caller as themselves. The gateway exchanges the caller's own sign-in at <span className="mono">{i.token_url}</span> as
+        the client <span className="mono">{i.client_id}</span>
+        {i.audience && (
+          <>
+            , for the audience <span className="mono">{i.audience}</span>
+          </>
+        )}
+        {i.scope && (
+          <>
+            , with the scope <span className="mono">{i.scope}</span>
+          </>
+        )}
+        . Only sign-ins from <span className="mono">{i.issuer}</span> are exchanged, and a call with an agent's key is refused. Set{who}.
+      </>
+    );
+    if (!c.stored) warns = <>The client secret is not stored, so no call can be made yet.</>;
+  } else if (i) {
+    says = <>The API is to see each caller as themselves, in a way that this version of the gateway does not know ({i.mode}).</>;
+    warns = <>This version does not call a service with that setting. A newer version wrote it.</>;
+  } else if (c.sent) {
     says = (
       <>
         Calls carry a secret {sentAs(c.auth)}, only to {host}. Stored{who}.

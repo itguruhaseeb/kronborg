@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { type Auth, type Me, type Service, type Settings, api } from "./api";
+import { type Auth, type Identity, type Me, type Service, type Settings, api } from "./api";
 import { Badge, Confirm, Empty, Field, Modal, Page, Panel, Problem, StatusBadge, count, go, num, slugify, useAction, useApi, when } from "./ui";
 
 export function AuthFields({ auth, secret, onAuth, onSecret }: { auth: Auth; secret: string; onAuth: (a: Auth) => void; onSecret: (s: string) => void }) {
@@ -224,19 +224,78 @@ export function Services() {
   );
 }
 
+/** The settings of token exchange: where the caller's sign-in is exchanged, and for what. */
+function ExchangeFields({ id, secret, onId, onSecret }: { id: Identity; secret: string; onId: (i: Identity) => void; onSecret: (s: string) => void }) {
+  return (
+    <>
+      <p className="note">
+        The gateway exchanges each caller's own sign-in at your identity provider for a token that the API takes (OAuth 2.0 Token Exchange, RFC
+        8693). The API then applies that person's own permissions. A call with an agent's key has no person behind it and is refused.
+      </p>
+      <Field label="Token URL" hint="The token endpoint of the identity provider. The caller's sign-in is sent there and nowhere else.">
+        <input type="url" value={id.token_url ?? ""} onChange={(e) => onId({ ...id, token_url: e.target.value })} required />
+      </Field>
+      <div className="row">
+        <Field label="Client ID" hint="The gateway's own client at the identity provider.">
+          <input value={id.client_id ?? ""} onChange={(e) => onId({ ...id, client_id: e.target.value })} required />
+        </Field>
+        <Field label="Client secret" hint="Encrypted at rest. The API never sees it.">
+          <input type="password" autoComplete="off" value={secret} onChange={(e) => onSecret(e.target.value)} required />
+        </Field>
+      </div>
+      <div className="row">
+        <Field label="Audience" hint="Whom the exchanged token is for, as the identity provider names the API.">
+          <input value={id.audience ?? ""} onChange={(e) => onId({ ...id, audience: e.target.value })} />
+        </Field>
+        <Field label="Scope">
+          <input value={id.scope ?? ""} onChange={(e) => onId({ ...id, scope: e.target.value })} />
+        </Field>
+      </div>
+      <Field label="Issuer" hint="Whose sign-ins are exchanged. Leave it empty if the gateway trusts one issuer only.">
+        <input type="url" value={id.issuer ?? ""} onChange={(e) => onId({ ...id, issuer: e.target.value })} />
+      </Field>
+    </>
+  );
+}
+
+const EXCHANGE: Identity = { mode: "token_exchange", token_url: "", client_id: "", issuer: "", audience: "", scope: "" };
+
 function CredentialForm({ s, onDone }: { s: Service; onDone: () => void }) {
   const [auth, setAuth] = useState<Auth>(s.auth);
+  // A mode of a later version cannot be edited here: the form starts from token exchange then.
+  const [id, setId] = useState<Identity | null>(s.identity ? (s.identity.mode === "token_exchange" ? s.identity : EXCHANGE) : null);
   const [secret, setSecret] = useState("");
   const { busy, error, run } = useAction();
+  // Each caller's own identity is for an HTTP API. An upstream MCP server is called with the service's credential.
+  const choice = s.kind === "http";
   return (
     <Modal title={hasCredential(s) ? "Replace the credential" : "Set the credential"} onClose={onDone}>
       <form
         onSubmit={async (e) => {
           e.preventDefault();
-          if (await run(() => api("PUT", `/services/${s.id}/credential`, { auth, secret }))) onDone();
+          const body = id ? { identity: id, secret } : { auth, secret };
+          if (await run(() => api("PUT", `/services/${s.id}/credential`, body))) onDone();
         }}
       >
-        <AuthFields auth={auth} secret={secret} onAuth={setAuth} onSecret={setSecret} />
+        {choice && (
+          <Field label="Who the API sees">
+            <select
+              value={id ? "caller" : "gateway"}
+              onChange={(e) => {
+                setId(e.target.value === "caller" ? EXCHANGE : null);
+                setSecret("");
+              }}
+            >
+              <option value="gateway">The gateway, for every caller</option>
+              <option value="caller">Each caller as themselves, by token exchange</option>
+            </select>
+          </Field>
+        )}
+        {id ? (
+          <ExchangeFields id={id} secret={secret} onId={setId} onSecret={setSecret} />
+        ) : (
+          <AuthFields auth={auth} secret={secret} onAuth={setAuth} onSecret={setSecret} />
+        )}
         <Problem text={error} />
         <footer>
           <button type="submit" className="primary" disabled={busy}>
@@ -300,7 +359,16 @@ function SettingsForm({ s, onDone }: { s: Service; onDone: () => void }) {
   );
 }
 
-const hasCredential = (s: Service) => s.auth.type !== "none" || !!s.credential_origin;
+const hasCredential = (s: Service) => s.auth.type !== "none" || !!s.credential_origin || !!s.identity;
+
+/** What the service page says about whose identity the API sees. */
+function identityNote(i: Identity): string {
+  if (i.mode !== "token_exchange") {
+    return `The API is to see each caller as themselves in a way this version does not know (${i.mode}), so it does not call this service.`;
+  }
+  const what = [i.audience && `for the audience ${i.audience}`, i.scope && `with the scope ${i.scope}`].filter(Boolean).join(" ");
+  return `The API sees each caller as themselves. The gateway exchanges the caller's sign-in at ${i.token_url} as the client ${i.client_id}${what ? ` ${what}` : ""}. A call with an agent's key is refused.`;
+}
 
 /** Who last changed the credential, as far as the gateway has it on record. */
 function CredentialChange({ s }: { s: Service }) {
@@ -473,9 +541,11 @@ export function ServicePage({ id, me }: { id: string; me: Me }) {
         title="Credential"
         note={
           <>
-            {s.auth.type === "none"
-              ? "Calls go out without a credential."
-              : `Sent as ${s.auth.type.replace("_", " ")}, only to ${s.credential_origin ?? "nowhere yet"}.`}
+            {s.identity
+              ? identityNote(s.identity)
+              : s.auth.type === "none"
+                ? "Calls go out without a credential."
+                : `Sent as ${s.auth.type.replace("_", " ")}, only to ${s.credential_origin ?? "nowhere yet"}.`}
             <CredentialChange s={s} />
             {adminOnly && " This service is live and two-person review is on, so changing the credential needs the admin role."}
           </>
