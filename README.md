@@ -53,6 +53,8 @@ scripts/demo.py --token "$(sed -n 's/^KRONBORG_BOOTSTRAP_TOKEN=//p' .env)" \
     --api http://172.31.250.10:9100 --api-direct http://localhost:9100
 ```
 
+Keep the bootstrap token: if your team later signs in through the company's provider and switches operator tokens off, it is the [emergency token](docs/sign-in.md#the-emergency-token), the one that still works when the provider does not.
+
 The sample API has two addresses here. The gateway reaches it inside Docker's network at the first one, and the script reaches it from your machine at the second.
 
 The script prints an agent key. Point any MCP client at the published server:
