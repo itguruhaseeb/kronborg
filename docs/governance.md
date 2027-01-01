@@ -282,7 +282,7 @@ The gateway never deletes audit records. Plan for the growth, and archive before
 
 ## Runs
 
-A run is what one agent did in one piece of work: its requests to models, its tool calls, the decisions on what it asked for, and the pauses and stops that fell into it, in the order they happened. The console shows them under **Runs**, with how long each step took, its outcome, its effect, its tokens and who approved.
+A run is what one agent did in one piece of work: its requests to models, its tool calls, the decisions on what it asked for, and the pauses and stops that fell into it, in the order they happened. The console shows them under **Runs**, with how long each step took, its outcome, its risk and declared effect, its tokens and who approved.
 
 An agent makes a run in one of two ways:
 

@@ -141,7 +141,7 @@ td.step { min-width: 13rem; }
 .share .bar { display: block; height: 6px; margin-top: 0.35rem; border-radius: 3px; background: var(--wash); max-width: 28rem; overflow: hidden; }
 .share .bar i { display: block; height: 100%; background: var(--accent); }
 .share .bar.over i { background: var(--bad); }
-td.step small, td.nowrap > small { display: block; color: var(--soft); }
+td.step small, td.nowrap > small, td.stack > small { display: block; color: var(--soft); }
 
 .steps { display: flex; flex-wrap: wrap; gap: 0.5rem 2rem; padding: 0 1.1rem 1.1rem 2.4rem; }
 .steps .done a { color: var(--soft); text-decoration: line-through; }

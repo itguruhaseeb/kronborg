@@ -267,7 +267,7 @@ function Steps({ steps, start }: { steps: Step[]; start?: string }) {
             <th>{start ? "After" : "Time"}</th>
             <th>Step</th>
             <th>What</th>
-            <th>Effect</th>
+            <th>Risk and effect</th>
             <th>Result</th>
             <th className="n">Took</th>
             <th className="n">Tokens</th>
@@ -276,7 +276,6 @@ function Steps({ steps, start }: { steps: Step[]; start?: string }) {
         <tbody>
           {steps.map((s, i) => {
             const w = what(s);
-            const effect = s.effect ?? s.risk;
             return (
               // Steps have no id of their own, and the list is never reordered.
               <tr key={i}>
@@ -288,7 +287,11 @@ function Steps({ steps, start }: { steps: Step[]; start?: string }) {
                   <small>{w.kind}</small> {w.name}
                 </td>
                 <td>{w.about}</td>
-                <td>{effect && <Badge tone={effect === "read" ? "plain" : effect === "irreversible" || effect === "destructive" ? "bad" : "warn"}>{effect}</Badge>}</td>
+                <td className="stack">
+                  {/* Two different things: the risk the gateway gives the tool, and the effect its definition declares and a reviewer accepted. */}
+                  {s.risk && <Badge tone={s.risk === "read" ? "plain" : s.risk === "destructive" ? "bad" : "warn"}>{s.risk}</Badge>}
+                  {s.type === "tool" && s.risk && <small>{s.effect ? `declared effect: ${s.effect}` : "no accepted effect"}</small>}
+                </td>
                 <td className="wide">{(s.type === "tool" || s.type === "model") && <Badge tone={tone(s.outcome)}>{s.outcome.replaceAll("_", " ")}</Badge>}</td>
                 <td className="n nowrap">{s.ms === undefined ? "" : lasted(s.ms)}</td>
                 <td className="n nowrap">
