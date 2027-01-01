@@ -1,13 +1,13 @@
-// Walks through the console on a phone and on a desktop, and by keyboard alone.
+// Walks through the console on a phone, on a phone with larger text and on a desktop, and by keyboard alone.
 // Usage: node scripts/console_check.mjs <operator token> [gateway URL]
 // It expects a gateway filled by scripts/demo.py. `scripts/local.sh console` starts one and runs this.
 //
-// First, by the API: no server of the sample data needs attention. Then, on every page, at both
-// sizes: no script errors, no warning about the sample data, and the page is not wider than the screen. A bar
-// that holds a decision is on the screen without scrolling. On the phone, nothing has to be scrolled
-// sideways to be read, a table included, and no name is broken in the middle of a word while there
-// is room for it. On the desktop, the Tab key reaches every control, each shows where the focus is,
-// and nothing can be clicked that the keyboard cannot reach.
+// First, by the API: no server of the sample data needs attention. Then, on every page, at every
+// size: no script errors, no warning about the sample data, and the page is not wider than the
+// screen. A bar that holds a decision is on the screen without scrolling. On the phone, nothing has
+// to be scrolled sideways to be read, a table included, and no name is broken in the middle of a
+// word while there is room for it. On the desktop, the Tab key reaches every control, each shows
+// where the focus is, and nothing can be clicked that the keyboard cannot reach.
 import { createRequire } from "node:module";
 
 const { chromium, devices } = createRequire(import.meta.url)("playwright");
@@ -38,6 +38,8 @@ async function look(page, where, keyboard) {
       // A name set in the fixed-width type that takes two lines in a box that is narrower than
       // half the screen was given too little room: it is broken in the middle of a word.
       for (const e of document.querySelectorAll("main .mono")) {
+        // A field is not a name, and it is as high as its padding makes it.
+        if (e.matches("input, textarea, select") || !(e.textContent ?? "").trim()) continue;
         const r = e.getBoundingClientRect();
         const lines = Math.round(r.height / parseFloat(getComputedStyle(e).lineHeight));
         if (lines > 1 && r.width < screen.width / 2 && !/\s/.test((e.textContent ?? "").trim())) {
@@ -134,13 +136,31 @@ else {
 }
 
 const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL });
+const phone = { ...devices["iPhone 13"], defaultBrowserType: undefined };
 const sizes = [
-  ["phone", { ...devices["iPhone 13"], defaultBrowserType: undefined }, false],
-  ["desktop", { viewport: { width: 1440, height: 900 } }, true],
+  ["phone", phone, false, 1],
+  // The same phone with all text a fifth larger. A phone's own typeface can be wider than this
+  // machine's, and a reader can ask for larger text. Neither may cut anything off.
+  ["phone with larger text", phone, false, 1.2],
+  ["desktop", { viewport: { width: 1440, height: 900 } }, true, 1],
 ];
-for (const [size, options, keyboard] of sizes) {
+// CHECK_FONT="DejaVu Sans" shows the console in another typeface, to see it as another machine does.
+const font = process.env.CHECK_FONT ?? "";
+for (const [size, options, keyboard, larger] of sizes) {
   const context = await browser.newContext(options);
   const page = await context.newPage();
+  await page.addInitScript(({ larger, font }) => {
+    const css = [
+      larger === 1 ? "" : `:root { font-size: ${15 * larger}px !important; }`,
+      font ? `:root, button, input, select, textarea { font-family: "${font}", sans-serif !important; }` : "",
+    ].join("\n");
+    const add = () => {
+      const style = document.createElement("style");
+      style.textContent = css;
+      document.head.append(style);
+    };
+    if (css.trim()) document.head ? add() : document.addEventListener("DOMContentLoaded", add);
+  }, { larger, font });
   page.on("console", (m) => m.type() === "error" && !m.text().includes("401") && problems.push(`${size}: script error: ${m.text()}`));
   page.on("pageerror", (e) => problems.push(`${size}: script error: ${e}`));
   // A page is looked at once it has what it shows, and not while it still asks for it. Going from
@@ -224,5 +244,5 @@ for (const [size, options, keyboard] of sizes) {
 await browser.close();
 
 for (const p of [...new Set(problems)]) console.error(`FAIL ${p}`);
-console.log(problems.length ? `\n${new Set(problems).size} problems in ${views} page views` : `${views} page views on a phone and a desktop: nothing is cut off, and the keyboard reaches everything`);
+console.log(problems.length ? `\n${new Set(problems).size} problems in ${views} page views` : `${views} page views on a phone, a phone with larger text and a desktop: nothing is cut off, and the keyboard reaches everything`);
 process.exit(problems.length ? 1 : 0);

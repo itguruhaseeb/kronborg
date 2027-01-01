@@ -217,6 +217,15 @@ dialog footer .note { margin-right: auto; font-size: 0.88rem; }
   table:not(.fits) .n { text-align: left; }
   table:not(.fits) .clip { max-width: none; }
   table:not(.fits) :is(input:not([type="checkbox"]), select, textarea) { max-width: 100%; }
+  /* A table that stays a table is held to the width of the screen, whatever the typeface and the
+     type size are: its columns share the width, and a word that is too long for its column breaks
+     and does not widen the table. */
+  table.fits { table-layout: fixed; }
+  table.fits :is(th, td) { padding: 0.5rem 0.3rem; overflow-wrap: anywhere; hyphens: auto; }
+  table.fits th { font-size: 0.78rem; padding-inline: 0.2rem; }
+  table.fits :is(th, td):first-child { width: 21%; padding-left: 0.7rem; }
+  table.fits :is(th, td):last-child { padding-right: 0.8rem; }
+  table.fits .nowrap { white-space: normal; }
   .panel > table:first-child > tbody > tr:first-child, .panel > .scroll:first-child > table > tbody > tr:first-child { border-top: 0; }
   tr.open { background: var(--page); }
 
