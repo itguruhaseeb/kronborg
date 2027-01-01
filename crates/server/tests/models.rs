@@ -86,7 +86,14 @@ impl Models {
         self.g.audit("kind=model").await
     }
     async fn last(&self) -> Value {
-        self.records().await.first().cloned().expect("a record")
+        // A request whose client left is recorded a moment after the client knows.
+        for _ in 0..60 {
+            if let Some(r) = self.records().await.first() {
+                return r.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no request to a model was recorded")
     }
     /// How many requests the mock provider has seen.
     fn seen(&self) -> usize {
@@ -1243,7 +1250,15 @@ async fn an_answer_that_breaks_off_or_is_too_large_is_not_passed_on_as_whole() {
         }
     }
     assert!(broke && !text.contains("[DONE]") && text.contains("chat.completion.chunk"), "{broke} {text}");
-    let last = m.last().await;
+    // The stream's record comes just after the stream has broken for the client.
+    let mut last = m.last().await;
+    for _ in 0..60 {
+        if last["detail"]["stream"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        last = m.last().await;
+    }
     assert_eq!((last["outcome"].as_str(), last["detail"]["estimated"].as_bool()), (Some("interrupted"), Some(true)), "{last}");
 
     m.mock.with(|d| (d.cut, d.bulk) = (false, (64 << 20) + 1));

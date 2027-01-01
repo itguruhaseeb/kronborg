@@ -643,13 +643,13 @@ impl Job {
                 if let Ended::Stopped(s) = &why {
                     self.rec.detail["stopped"] = s.scope().into();
                 }
-                let _ = head.send(why.refusal().response(format));
-                return self.end(why.outcome(), Meter::default(), true).await;
+                let (answer, outcome) = (why.refusal().response(format), why.outcome());
+                return self.end_then(outcome, Meter::default(), true, move || drop(head.send(answer))).await;
             }
             Waited::ClientLeft => return self.end("cancelled", Meter::default(), true).await,
             Waited::TimedOut => {
-                let _ = head.send(timed_out().response(format));
-                return self.end("timeout", Meter::default(), true).await;
+                let answer = timed_out().response(format);
+                return self.end_then("timeout", Meter::default(), true, move || drop(head.send(answer))).await;
             }
         };
         if retried {
@@ -662,8 +662,8 @@ impl Job {
                 // Said to the operators. The client is told only that it did not work.
                 self.rec.detail["cause"] = crate::egress::explain(&e.without_url()).chars().take(300).collect::<String>().into();
                 let m = "The gateway could not reach the model provider.";
-                let _ = head.send(Refusal::new(StatusCode::BAD_GATEWAY, "provider_unreachable", m).response(format));
-                return self.end("unreachable", Meter::default(), false).await;
+                let answer = Refusal::new(StatusCode::BAD_GATEWAY, "provider_unreachable", m).response(format);
+                return self.end_then("unreachable", Meter::default(), false, move || drop(head.send(answer))).await;
             }
         };
         self.head_at = Some(Instant::now());
@@ -672,14 +672,14 @@ impl Job {
         self.provider.breaker.note(!status.is_server_error());
         if status.is_redirection() {
             let m = "The model provider answered with a redirect, which the gateway does not follow.";
-            let _ = head.send(Refusal::new(StatusCode::BAD_GATEWAY, "provider_redirected", m).final_answer().response(format));
-            return self.end("redirect", Meter::default(), false).await;
+            let answer = Refusal::new(StatusCode::BAD_GATEWAY, "provider_redirected", m).final_answer().response(format);
+            return self.end_then("redirect", Meter::default(), false, move || drop(head.send(answer))).await;
         }
         // What a provider says about a credential it refuses is about the gateway's credential, and stays here.
         if matches!(status.as_u16(), 401 | 403) {
             let m = "The model provider refused the credential that this gateway holds for it. An administrator has to store a valid one.";
-            let _ = head.send(Refusal::new(StatusCode::BAD_GATEWAY, "provider_refused", m).final_answer().response(format));
-            return self.end("provider_refused", Meter::default(), false).await;
+            let answer = Refusal::new(StatusCode::BAD_GATEWAY, "provider_refused", m).final_answer().response(format);
+            return self.end_then("provider_refused", Meter::default(), false, move || drop(head.send(answer))).await;
         }
         let mut out = Response::builder().status(status).header(header::CACHE_CONTROL, "no-store");
         for (k, v) in res.headers().iter().filter(|(k, _)| passes(k)) {
@@ -716,33 +716,31 @@ impl Job {
             let body = match waited {
                 Waited::Came(Ok(Some(b))) => b,
                 Waited::Came(Ok(None)) => {
-                    let _ = head.send(
-                        Refusal::new(
-                            StatusCode::BAD_GATEWAY,
-                            "answer_too_large",
-                            "The provider's answer is larger than this gateway passes on.",
-                        )
-                        .final_answer()
-                        .response(format),
-                    );
-                    return self.end("too_large", meter, true).await;
+                    let answer = Refusal::new(
+                        StatusCode::BAD_GATEWAY,
+                        "answer_too_large",
+                        "The provider's answer is larger than this gateway passes on.",
+                    )
+                    .final_answer()
+                    .response(format);
+                    return self.end_then("too_large", meter, true, move || drop(head.send(answer))).await;
                 }
                 Waited::Came(Err(_)) => {
                     let m = "The model provider's answer broke off.";
-                    let _ = head.send(Refusal::new(StatusCode::BAD_GATEWAY, "provider_interrupted", m).response(format));
-                    return self.end("interrupted", meter, true).await;
+                    let answer = Refusal::new(StatusCode::BAD_GATEWAY, "provider_interrupted", m).response(format);
+                    return self.end_then("interrupted", meter, true, move || drop(head.send(answer))).await;
                 }
                 Waited::Ended(why) => {
                     if let Ended::Stopped(s) = &why {
                         self.rec.detail["stopped"] = s.scope().into();
                     }
-                    let _ = head.send(why.refusal().response(format));
-                    return self.end(why.outcome(), meter, true).await;
+                    let (answer, outcome) = (why.refusal().response(format), why.outcome());
+                    return self.end_then(outcome, meter, true, move || drop(head.send(answer))).await;
                 }
                 Waited::ClientLeft => return self.end("cancelled", meter, true).await,
                 Waited::TimedOut => {
-                    let _ = head.send(timed_out().response(format));
-                    return self.end("timeout", meter, true).await;
+                    let answer = timed_out().response(format);
+                    return self.end_then("timeout", meter, true, move || drop(head.send(answer))).await;
                 }
             };
             if status.is_success() {
