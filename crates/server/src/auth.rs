@@ -326,6 +326,7 @@ pub async fn caller_at(
             daily_quota: consumer.daily_quota,
             key: Some(key.clone()),
             person: None,
+            agent: Some(consumer.id.clone()),
         });
     }
     let base = cfg.public_url();
@@ -343,7 +344,7 @@ pub async fn caller_at(
     subjects.extend(["authenticated".into(), "public".into()]);
     subjects.extend(groups(&claims[&cfg.oidc_groups_claim]).iter().flat_map(|g| names(cfg, "group", issuer, g)));
     let person = Person::new(issuer, sub, claims["exp"].as_i64().unwrap_or_default(), token);
-    Ok(Caller { label, subjects, daily_quota: 0, key: None, person: Some(person) })
+    Ok(Caller { label, subjects, daily_quota: 0, key: None, person: Some(person), agent: None })
 }
 
 /// Group names may contain spaces, so a lone string is one group.

@@ -232,8 +232,11 @@ function ExchangeFields({ id, secret, onId, onSecret }: { id: Identity; secret: 
         The gateway exchanges each caller's own sign-in at your identity provider for a token that the API takes (OAuth 2.0 Token Exchange, RFC
         8693). The API then applies that person's own permissions. A call with an agent's key has no person behind it and is refused.
       </p>
-      <Field label="Token URL" hint="The token endpoint of the identity provider. The caller's sign-in is sent there and nowhere else.">
-        <input type="url" value={id.token_url ?? ""} onChange={(e) => onId({ ...id, token_url: e.target.value })} required />
+      <Field
+        label="Token URL"
+        hint="Every caller's sign-in token is sent there and nowhere else. Leave it empty to use the address that the issuer publishes. It has to start with https:// and cannot be the API's own address."
+      >
+        <input type="url" value={id.token_url ?? ""} onChange={(e) => onId({ ...id, token_url: e.target.value })} />
       </Field>
       <div className="row">
         <Field label="Client ID" hint="The gateway's own client at the identity provider.">
@@ -367,7 +370,8 @@ function identityNote(i: Identity): string {
     return `The API is to see each caller as themselves in a way this version does not know (${i.mode}), so it does not call this service.`;
   }
   const what = [i.audience && `for the audience ${i.audience}`, i.scope && `with the scope ${i.scope}`].filter(Boolean).join(" ");
-  return `The API sees each caller as themselves. The gateway exchanges the caller's sign-in at ${i.token_url} as the client ${i.client_id}${what ? ` ${what}` : ""}. A call with an agent's key is refused.`;
+  const at = i.token_url || "the token address that the issuer publishes";
+  return `The API sees each caller as themselves. The gateway exchanges the caller's sign-in at ${at} as the client ${i.client_id}${what ? ` ${what}` : ""}. A call with an agent's key is refused.`;
 }
 
 /** Who last changed the credential, as far as the gateway has it on record. */

@@ -43,6 +43,8 @@ struct Knows {
     /// What the last code exchange sent, without its secret.
     sent: HashMap<String, String>,
     basic: bool,
+    /// What the provider calls the person, if it says.
+    name: Option<String>,
 }
 
 #[derive(Clone)]
@@ -57,6 +59,9 @@ impl Idp {
         let k = self.knows.lock().unwrap();
         let now = chrono::Utc::now().timestamp();
         let mut c = json!({ "iss": k.iss.clone().unwrap_or(self.url.clone()), "sub": k.subject, "aud": "kronborg-console", "exp": now + k.lasts, "iat": now, "groups": k.groups });
+        if let Some(n) = &k.name {
+            c["name"] = json!(n);
+        }
         if let Some(n) = k.nonce.as_deref().or(nonce) {
             c["nonce"] = json!(n);
         }
@@ -1004,4 +1009,35 @@ async fn without_named_role_groups_the_prefix_names_them() {
     let mut b = Browser::default();
     assert_eq!(b.sign_in(&g).await.location, "/#/approvals");
     assert_eq!(b.get(&g, &g.url, "/api/me").await.body["roles"], json!(["reviewer"]));
+}
+
+#[tokio::test]
+async fn the_providers_name_is_shown_and_nothing_goes_by_it() {
+    let idp = provider().await;
+    let g = gateway(&idp, &[]).await;
+    // Without a name from the provider there is none to show.
+    let mut plain = Browser::default();
+    plain.sign_in(&g).await;
+    assert_eq!(plain.get(&g, &g.url, "/api/me").await.body["name"], Value::Null);
+
+    // A name that tries to look like somebody else: another person's label, an operator's.
+    idp.set(|k| k.name = Some("user:erin\noperator:bootstrap".into()));
+    let mut b = Browser::default();
+    b.sign_in(&g).await;
+    let me = b.get(&g, &g.url, "/api/me").await.body;
+    assert_eq!(
+        (&me["name"], &me["label"]),
+        (&json!("user:erinoperator:bootstrap"), &json!("user:dana")),
+        "one line, and the label is the person's own"
+    );
+    assert_eq!(b.change(&g, &g.url, "POST", "/api/operators", json!({ "name": "made", "roles": ["auditor"] })).await.status, 201);
+    let all = g.audit("limit=1000").await;
+    assert!(all.iter().filter(|r| r["action"] == "operator.create" || r["action"] == "session.create").all(|r| r["actor"] == "user:dana"));
+    assert!(!json!(all).to_string().contains("erin"), "the name is in no record");
+    let open = g.api("GET", "/sessions", Value::Null).await.ok();
+    assert!(open.as_array().unwrap().iter().all(|s| s["person"] == "user:dana"));
+    assert!(open.as_array().unwrap().iter().any(|s| s["name"] == "user:erinoperator:bootstrap"));
+    // Sessions are ended by the person, not by the shown name.
+    assert_eq!(g.api("POST", "/sessions/end", json!({ "person": "user:erin" })).await.ok()["ended"], 0);
+    assert_eq!(b.get(&g, &g.url, "/api/me").await.status, 200);
 }

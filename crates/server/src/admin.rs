@@ -200,10 +200,12 @@ async fn sign_out(State(app): State<App>, headers: HeaderMap) -> Response {
 
 async fn me(State(app): State<App>, headers: HeaderMap, op: Operator) -> Json<Value> {
     // What the console repeats in a header of its changing requests. A token sign-in has none, and any value does.
-    let console = if op.through_provider { crate::signin::person(&app, &headers).await.map(|p| p.csrf) } else { None };
+    // And what the provider calls the person, which the console shows beside the name that everything goes by.
+    let person = if op.through_provider { crate::signin::person(&app, &headers).await } else { None };
+    let (console, name) = (person.as_ref().map(|p| p.csrf.as_str()), person.as_ref().map(|p| p.name.as_str()).filter(|n| !n.is_empty()));
     Json(json!({
         "label": op.label, "roles": op.roles, "version": env!("CARGO_PKG_VERSION"),
-        "through_provider": op.through_provider, "console": console,
+        "through_provider": op.through_provider, "console": console, "name": name,
         "public_url": app.config.public_url(), "two_person_review": app.config.two_person_review,
         "issuers": app.config.issuers().collect::<Vec<_>>(), "operator_issuer": app.config.operator_issuer(),
     }))
@@ -475,11 +477,13 @@ fn check_auth(app: &App, a: &UpstreamAuth) -> Result<(), ApiError> {
 }
 
 /// Checks whose identity the API is to see, and fills in the issuer where only one can be meant.
-fn check_identity(
+/// `apis` are the addresses of the service's API, as its revisions name them.
+async fn check_identity(
     app: &App,
     s: &Service,
     auth: &UpstreamAuth,
     identity: Option<UpstreamIdentity>,
+    apis: &[&str],
 ) -> Result<Option<UpstreamIdentity>, ApiError> {
     let Some(identity) = identity else { return Ok(None) };
     let UpstreamIdentity::Known(known) = identity else {
@@ -501,17 +505,28 @@ fn check_identity(
     }
     let (token_url, client_id, issuer, audience, scope) = match known {
         PerCaller::TokenExchange { token_url, client_id, issuer, audience, scope } => (token_url, client_id, issuer, audience, scope),
-        PerCaller::UserConnection { authorization_url, token_url, client_id, scope, revocation_url, client_auth } => {
+        PerCaller::UserConnection { authorization_url, token_url, client_id, scope, revocation_url, issuer, client_auth } => {
             // The person's browser goes to the first address, and the gateway itself asks the others.
             let parsed = url::Url::parse(authorization_url.trim()).ok().filter(|u| matches!(u.scheme(), "https" | "http") && u.has_host());
             let Some(parsed) = parsed else { return Err(bad("Authorization URL: it has to be an address that starts with https://.")) };
             if parsed.fragment().is_some() {
                 return Err(bad("Authorization URL: it must not contain a fragment."));
             }
-            app.egress.check(&token_url).map_err(|e| bad(format!("Token URL: {e}.")))?;
+            if parsed.scheme() != "https" && !app.egress.inside(&parsed).await {
+                return Err(bad(
+                    "Authorization URL: it is not encrypted. The person signs in there and the answer comes back through it, so it has to start with https://. \
+                     Plain http is taken only for an address inside the networks of KRONBORG_EGRESS_ALLOW.",
+                ));
+            }
+            const SENT: &str = "The client secret and each person's tokens for the API are sent there";
+            let token_url = token_url.trim().to_string();
+            if token_url.is_empty() {
+                return Err(bad("The token URL is missing."));
+            }
+            crate::upstream::encrypted_way(app, &token_url, SENT).await.map_err(|e| bad(format!("Token URL: {e}.")))?;
             let revocation_url = revocation_url.trim().to_string();
             if !revocation_url.is_empty() {
-                app.egress.check(&revocation_url).map_err(|e| bad(format!("Revocation URL: {e}.")))?;
+                crate::upstream::encrypted_way(app, &revocation_url, SENT).await.map_err(|e| bad(format!("Revocation URL: {e}.")))?;
             }
             if client_id.trim().is_empty() {
                 return Err(bad("The client ID is missing."));
@@ -519,7 +534,11 @@ fn check_identity(
             if client_auth == crate::codeflow::ClientAuth::None {
                 return Err(bad("This version connects people through a client that has a secret. Set client_auth to basic or post."));
             }
-            if app.config.operator_issuer().is_none() {
+            let issuer = issuer.trim().to_string();
+            if issuer.chars().count() > 300 || issuer.chars().any(char::is_control) {
+                return Err(bad("Issuer: it is the identifier that the API's authorization server names itself by, an address of up to 300 characters."));
+            }
+            if !crate::signin::offered(app) {
                 return Err(bad(
                     "People connect their account on a page of the console, so they have to be able to sign in there. \
                      Set up sign-in through your identity provider first (KRONBORG_OIDC_ISSUERS and KRONBORG_OIDC_CLIENT_ID).",
@@ -531,14 +550,15 @@ fn check_identity(
                 client_id: client_id.trim().to_string(),
                 scope: scope.split_whitespace().collect::<Vec<_>>().join(" "),
                 revocation_url,
+                issuer,
                 client_auth,
             })));
         }
     };
-    app.egress.check(&token_url).map_err(|e| bad(format!("Token URL: {e}.")))?;
     if client_id.trim().is_empty() {
         return Err(bad("The client ID is missing."));
     }
+    let token_url = token_url.trim().to_string();
     let issuer = match issuer.trim() {
         "" => {
             let mut trusted = app.config.issuers();
@@ -553,6 +573,17 @@ fn check_identity(
         named if app.config.issuers().any(|i| i == named) => named.to_string(),
         named => return Err(bad(format!("The issuer {named} is not among the trusted ones (KRONBORG_OIDC_ISSUERS)."))),
     };
+    // Every caller's sign-in token is sent to this address. It is the one that was written, or the
+    // one that the issuer publishes, and either has to pass the same rules now and again at each call.
+    let address = match crate::upstream::token_address(app, &token_url, &issuer).await {
+        Ok(a) => a,
+        Err(crate::upstream::UpstreamError::Config(m)) => return Err(bad(format!("Token URL: {m}"))),
+        Err(_) => {
+            return Err(bad("No token URL is set, and the issuer's published metadata could not be read just now to take it from. \
+                 Try again, or write the token URL."));
+        }
+    };
+    crate::upstream::token_address_allowed(app, &address, apis).await.map_err(|e| bad(format!("Token URL: {e}.")))?;
     let (audience, scope) = (audience.trim().to_string(), scope.trim().to_string());
     Ok(Some(UpstreamIdentity::Known(PerCaller::TokenExchange { token_url, client_id, issuer, audience, scope })))
 }
@@ -715,6 +746,16 @@ fn credential_view(seen: &CredentialSeen, r: &Revision, reader: &str) -> Value {
     v
 }
 
+/// Where every caller's sign-in token is sent, for a service that exchanges it: the address, whether
+/// the issuer publishes it or an operator wrote it, and whether the way there is encrypted. A
+/// reviewer approves this address with everything else, so it is shown in words beside it.
+async fn tokens_sent_to(app: &App, seen: &CredentialSeen) -> Option<Value> {
+    let Some(UpstreamIdentity::Known(PerCaller::TokenExchange { token_url, issuer, .. })) = &seen.identity else { return None };
+    let address = crate::upstream::token_address(app, token_url, issuer).await.ok();
+    let encrypted = address.as_deref().map(|a| a.starts_with("https://"));
+    Some(json!({ "address": address, "published": token_url.is_empty(), "encrypted": encrypted }))
+}
+
 /// Whether `operator` made the last change of the credential as it is now.
 fn credential_set_by(seen: &CredentialSeen, operator: &str) -> bool {
     seen.changed().is_some_and(|c| crate::auth::same_person(&c.by, operator))
@@ -835,8 +876,9 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     need(&op, Role::Publisher)?;
     let mut s = find_service(&app, &id).await?;
     check_auth(&app, &b.auth)?;
-    let identity = check_identity(&app, &s, &b.auth, b.identity)?;
     let revisions = app.db.revisions(&s.id).await?;
+    let apis: Vec<&str> = revisions.iter().map(|r| r.base_url.as_str()).collect();
+    let identity = check_identity(&app, &s, &b.auth, b.identity, &apis).await?;
     let target = match &b.revision {
         Some(r) => revisions.iter().find(|x| x.id == *r).ok_or_else(|| missing("revision"))?,
         None => revisions.iter().find(|r| r.status == Status::Live).or(revisions.first()).ok_or_else(|| missing("revision"))?,
@@ -1064,7 +1106,11 @@ async fn get_revision(State(app): State<App>, op: Operator, Path(id): Path<Strin
     let r = find_revision(&app, &id).await?;
     let s = find_service(&app, &r.service_id).await?;
     let watch = app.db.watch(&s.id).await?;
-    let mut v = revision_view(&r, &s.slug, &credential_seen(&app, &s).await?, &op.label);
+    let seen = credential_seen(&app, &s).await?;
+    let mut v = revision_view(&r, &s.slug, &seen, &op.label);
+    if let Some(to) = tokens_sent_to(&app, &seen).await {
+        v["credential"]["tokens_sent_to"] = to;
+    }
     v["service"] = json!({ "id": s.id, "slug": s.slug, "name": s.name, "kind": s.kind, "source_set_by": watch.chosen(&s) });
     if let Some(live) = s.live_revision.as_ref().filter(|l| **l != r.id) {
         // The reviewer sees the old text next to the new.
@@ -1129,7 +1175,12 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
     }
     let s = find_service(&app, &r.service_id).await?;
     log(&app, &op, "revision.edit", &s.slug, json!({ "revision": r.number, "overrides": r.overrides })).await?;
-    Ok(Json(revision_view(&r, &s.slug, &credential_seen(&app, &s).await?, &op.label)))
+    let seen = credential_seen(&app, &s).await?;
+    let mut v = revision_view(&r, &s.slug, &seen, &op.label);
+    if let Some(to) = tokens_sent_to(&app, &seen).await {
+        v["credential"]["tokens_sent_to"] = to;
+    }
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]

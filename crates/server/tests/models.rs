@@ -823,6 +823,7 @@ async fn a_client_that_leaves_ends_the_providers_request_and_is_recorded() {
         let mut body = if path.ends_with("messages") { message("A long story, please") } else { chat("A long story, please") };
         body["stream"] = true.into();
         let dropped = m.mock.with(|d| d.streams_dropped);
+        let recorded = m.records().await.len();
         let r = m.post_to(&m.g.url, path, &m.key, &body).await;
         let mut stream = r.bytes_stream();
         stream.next().await.unwrap().unwrap();
@@ -834,11 +835,13 @@ async fn a_client_that_leaves_ends_the_providers_request_and_is_recorded() {
             "the provider's request went on"
         );
         assert!(left.elapsed() < Duration::from_secs(2));
-        // The record says how it ended, and counts what had been written, as an estimate.
+        // The record says how it ended, and counts what had been written, as an estimate. It is
+        // this request's record that is waited for: the one before it ended the same way.
         let mut r = Value::Null;
-        for _ in 0..50 {
-            r = m.last().await;
-            if r["outcome"] == "cancelled" {
+        for _ in 0..100 {
+            let records = m.records().await;
+            if records.len() > recorded && records[0]["outcome"] == "cancelled" {
+                r = records[0].clone();
                 break;
             }
             tokio::time::sleep(Duration::from_millis(40)).await;

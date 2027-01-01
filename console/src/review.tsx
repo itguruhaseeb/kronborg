@@ -65,10 +65,20 @@ function CredentialPanel({ r }: { r: Revision }) {
   let warns: ReactNode = null;
   const i = c.identity;
   if (i && i.mode === "token_exchange") {
+    const to = c.tokens_sent_to;
+    const address = to?.address ?? i.token_url;
     says = (
       <>
-        The API sees each caller as themselves. The gateway exchanges the caller's own sign-in at <span className="mono">{i.token_url}</span> as
-        the client <span className="mono">{i.client_id}</span>
+        The API sees each caller as themselves. Every caller's sign-in token is sent to{" "}
+        {address ? <span className="mono">{address}</span> : <>the token address that the issuer publishes, which could not be read just now</>}
+        {to?.published && address && <> (the token address that the issuer publishes; none is written here)</>}
+        {to?.encrypted === false && (
+          <>
+            {" "}
+            <strong>not encrypted</strong>
+          </>
+        )}
+        , where the gateway exchanges it as the client <span className="mono">{i.client_id}</span>
         {i.audience && (
           <>
             , for the audience <span className="mono">{i.audience}</span>
@@ -83,6 +93,13 @@ function CredentialPanel({ r }: { r: Revision }) {
       </>
     );
     if (!c.stored) warns = <>The client secret is not stored, so no call can be made yet.</>;
+    else if (to?.encrypted === false)
+      warns = (
+        <>
+          The way to the token address is plain http. The gateway takes that only inside the networks it was opened for, and whoever can read
+          that network can read every caller's sign-in token and the client secret.
+        </>
+      );
   } else if (i) {
     says = <>The API is to see each caller as themselves, in a way that this version of the gateway does not know ({i.mode}).</>;
     warns = <>This version does not call a service with that setting. A newer version wrote it.</>;

@@ -132,6 +132,16 @@ pub enum FlowError {
     Nonce,
 }
 
+impl FlowError {
+    /// The status and the error code with which the provider refused a request at its token
+    /// endpoint, where it answered at all. `None` where it could not be reached or the fault is another.
+    pub fn provider_said(&self) -> Option<(u16, &str)> {
+        let Self::Exchange(m) = self else { return None };
+        let (status, code) = m.strip_prefix("status ")?.split_once(", ")?;
+        Some((status.parse().ok()?, code))
+    }
+}
+
 fn random() -> String {
     URL_SAFE_NO_PAD.encode(random_bytes::<32>())
 }
@@ -149,11 +159,12 @@ pub fn start(p: &Provider, redirect_uri: &str, extra: &[(&str, &str)]) -> anyhow
     let mut url = url::Url::parse(&p.authorization_endpoint)?;
     {
         let mut q = url.query_pairs_mut();
-        q.append_pair("response_type", "code")
-            .append_pair("client_id", &p.client_id)
-            .append_pair("redirect_uri", redirect_uri)
-            .append_pair("scope", &p.scopes)
-            .append_pair("state", &pending.state)
+        q.append_pair("response_type", "code").append_pair("client_id", &p.client_id).append_pair("redirect_uri", redirect_uri);
+        // An authorization server that is asked for no scope gives its default (RFC 6749, 3.3).
+        if !p.scopes.trim().is_empty() {
+            q.append_pair("scope", &p.scopes);
+        }
+        q.append_pair("state", &pending.state)
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256");
         if p.openid {

@@ -30,6 +30,7 @@ fn caller_of(c: &Consumer) -> Caller {
         daily_quota: c.daily_quota,
         key: None,
         person: None,
+        agent: Some(c.id.clone()),
     }
 }
 

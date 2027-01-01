@@ -67,6 +67,8 @@ pub enum PerCaller {
     /// OAuth 2.0 Token Exchange, RFC 8693. The caller's own token is exchanged at the identity
     /// provider for one that the API takes. The stored secret is the client secret.
     TokenExchange {
+        /// Where the caller's token is exchanged. Empty takes the address that the issuer publishes.
+        #[serde(default)]
         token_url: String,
         client_id: String,
         /// The issuer whose tokens are exchanged. A token of any other issuer is not sent anywhere.
@@ -91,6 +93,10 @@ pub enum PerCaller {
         /// Where a token is handed back when a connection ends (RFC 7009). Empty where there is none.
         #[serde(default)]
         revocation_url: String,
+        /// The identifier by which the API's authorization server names itself in its answer
+        /// (`iss`, RFC 9207). Empty for a server that does not: an answer that names one is then refused.
+        #[serde(default)]
+        issuer: String,
         /// How the gateway's client says who it is at the token endpoint.
         #[serde(default = "basic")]
         client_auth: crate::codeflow::ClientAuth,

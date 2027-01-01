@@ -1,7 +1,7 @@
 //! Calls to the systems behind the gateway: plain HTTP APIs and other MCP servers.
 
 use crate::domain::*;
-use crate::egress::{Egress, explain, origin, read_capped};
+use crate::egress::{Egress, explain, host_and_port, origin, read_capped};
 use crate::state::{App, LiveService, Person};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -365,8 +365,17 @@ async fn exchange(
     let Some(secret) = svc.secret.as_deref() else {
         return Err(UpstreamError::Config("its client secret has not been stored yet.".into()));
     };
+    // The address is asked for first and on every call. A token that was exchanged earlier is not
+    // sent either once the API has moved to where callers' tokens go.
+    let address = token_address(app, token_url, issuer).await?;
+    if host_and_port(&address).is_some_and(|there| host_and_port(&svc.base_url).as_ref() == Some(&there)) {
+        return Err(UpstreamError::Config(
+            "its token address is the address of its own API. Every caller's sign-in token is sent to the token address, and the API must never be given it."
+                .into(),
+        ));
+    }
     let key = crate::crypto::token_hash(&format!(
-        "{token_url}\n{client_id}\n{audience}\n{scope}\n{secret}\n{issuer}\n{}\n{}",
+        "{address}\n{client_id}\n{audience}\n{scope}\n{secret}\n{issuer}\n{}\n{}",
         person.subject,
         person.token()
     ));
@@ -379,7 +388,9 @@ async fn exchange(
         }
     }
     let down = |m: String| UpstreamError::IdentityUnavailable(m);
-    app.egress.check(token_url).map_err(|e| UpstreamError::Config(format!("the token endpoint cannot be used ({e}).")))?;
+    token_address_allowed(app, &address, &[svc.base_url.as_str()])
+        .await
+        .map_err(|e| UpstreamError::Config(format!("its token address cannot be used: {e}.")))?;
     let mut form = vec![
         ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
         ("subject_token", person.token()),
@@ -395,7 +406,7 @@ async fn exchange(
     let res = app
         .egress
         .client
-        .post(token_url)
+        .post(&address)
         .basic_auth(encode(client_id), Some(encode(secret)))
         .form(&form)
         .timeout(Duration::from_secs(10))
@@ -407,6 +418,19 @@ async fn exchange(
     let v: Value = serde_json::from_slice(&body).unwrap_or_default();
     if status.is_server_error() || status.as_u16() == 429 {
         return Err(down(format!("HTTP {}", status.as_u16())));
+    }
+    // Nothing that exchanges tokens is at this address. That is the service's setting, which an operator corrects.
+    let nothing_there = match status.as_u16() {
+        300..=399 => Some("a redirect, which the gateway does not follow with a caller's token"),
+        404 | 410 => Some("nothing is at that address"),
+        405 => Some("that address does not take what a token endpoint takes"),
+        _ => None,
+    };
+    if let Some(what) = nothing_there {
+        return Err(UpstreamError::Config(format!(
+            "its token address answered HTTP {} ({what}). Check the token address of this service.",
+            status.as_u16()
+        )));
     }
     // What the provider says about a refusal is text from outside: cut, cleaned and quoted before anybody reads it.
     let basic = STANDARD.encode(format!("{}:{}", encode(client_id), encode(secret)));
@@ -445,6 +469,52 @@ async fn exchange(
     Ok(got)
 }
 
+/// Where a service's callers have their tokens exchanged: the address that an operator wrote, or
+/// where none is written the one that the issuer publishes in its metadata.
+pub async fn token_address(app: &App, token_url: &str, issuer: &str) -> Result<String, UpstreamError> {
+    if !token_url.is_empty() {
+        return Ok(token_url.to_string());
+    }
+    let Some(meta) = app.oidc.metadata(issuer).await else {
+        return Err(UpstreamError::IdentityUnavailable("the issuer's published metadata could not be read".into()));
+    };
+    meta["token_endpoint"]
+        .as_str()
+        .filter(|u| !u.is_empty())
+        .map(String::from)
+        .ok_or_else(|| UpstreamError::Config("no token address is set, and the issuer publishes none.".into()))
+}
+
+/// Whether the gateway may send secrets to `address`, in words where it may not: the address
+/// passes the network rules, and the way there is encrypted unless it is inside the networks that
+/// the operator opened. `sent` says what is sent, for the message. `Ok(true)` where it is encrypted.
+pub async fn encrypted_way(app: &App, address: &str, sent: &str) -> Result<bool, String> {
+    let u = app.egress.check(address).map_err(|e| e.to_string())?;
+    let encrypted = u.scheme() == "https";
+    if !encrypted && !app.egress.inside(&u).await {
+        return Err(format!(
+            "it is not encrypted. {sent}, so it has to start with https://. \
+             Plain http is taken only for an address inside the networks of KRONBORG_EGRESS_ALLOW"
+        ));
+    }
+    Ok(encrypted)
+}
+
+/// Whether callers' sign-in tokens may be sent to `address`, in words where they may not. `apis`
+/// are the addresses of the service's own API. `Ok(true)` where the way there is encrypted.
+///
+/// The address passes the network rules like every address the gateway calls. It is encrypted,
+/// unless it is inside the networks that the operator opened. And it is not the API itself, in any
+/// spelling: the API is given the exchanged token, and never the one the caller came with.
+pub async fn token_address_allowed(app: &App, address: &str, apis: &[&str]) -> Result<bool, String> {
+    let encrypted = encrypted_way(app, address, "Every caller's sign-in token and the client secret are sent there").await?;
+    let there = host_and_port(address);
+    if there.is_some() && apis.iter().any(|a| host_and_port(a) == there) {
+        return Err("it is the address of the service's own API. Every caller's sign-in token is sent to the token address, and the API must never be given it".into());
+    }
+    Ok(encrypted)
+}
+
 /// The most characters of an identity provider's own words that are passed on.
 const PROVIDER_WORDS_MOST: usize = 300;
 
@@ -458,18 +528,23 @@ static TOKEN_SHAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_
 /// of a credential, then any long run without a space. Control characters and quotation marks
 /// go, and what is left is cut. The code is one of a few plain words (RFC 6749, 5.2).
 fn provider_words(v: &Value, never: &[&str]) -> (String, String) {
-    let code: String = v["error"]
-        .as_str()
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        .take(60)
-        .collect();
+    // The code is cleaned of what the gateway sent before anything else is done to it: a filter
+    // that runs first would change a secret just enough that it is no longer found.
+    let mut code = v["error"].as_str().unwrap_or_default().to_string();
+    let had = !code.is_empty();
+    for secret in never.iter().filter(|s| !s.is_empty()) {
+        code = code.replace(secret, " ");
+    }
+    let code: String = code.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).take(60).collect();
     let code = TOKEN_SHAPED.replace_all(&code, "[redacted]").into_owned();
+    // A code that was nothing but what the gateway sent is still a refusal, and says so.
+    let code = if had && code.trim_matches(|c| matches!(c, '_' | '-' | '.')).is_empty() { "[redacted]".to_string() } else { code };
     let mut words = v["error_description"].as_str().unwrap_or_default().to_string();
     for secret in never.iter().filter(|s| !s.is_empty()) {
         words = words.replace(secret, "[redacted]");
     }
+    // Characters that draw nothing or turn the direction of the text would let the words show as something else.
+    words.retain(|c| !crate::signin::unseen(c));
     let words = crate::redact::Redactor::new(&[kronborg_compiler::DataClass::Credential]).text(&words);
     let words = TOKEN_SHAPED.replace_all(&words, "[redacted]");
     let words: String = words

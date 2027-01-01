@@ -103,16 +103,21 @@ fn spec() -> Value {
             "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }] } } } })
 }
 
-/// The API and the token endpoint, and a place that nothing may ask.
-async fn stand_ins() -> (Seen, String) {
+/// The API, and at an address of its own the token endpoint with a place that nothing may ask.
+/// Returns what they saw, the address of the API and the address of the token endpoint's server.
+async fn stand_ins() -> (Seen, String, String) {
     let seen = Seen::default();
     seen.api_status.store(200, Ordering::SeqCst);
     let elsewhere = seen.elsewhere.clone();
-    let r = Router::new()
+    let api = Router::new()
         .route("/whoami", get(whoami))
         .route("/things/{id}", delete(whoami))
         .route("/things/{id}/archive", post(whoami))
         .route("/things/{id}/restore", post(whoami))
+        // The API's own address takes a form too, and writes it down: nothing may ever send it one.
+        .route("/token", post(token_endpoint))
+        .with_state(seen.clone());
+    let provider = Router::new()
         .route("/token", post(token_endpoint))
         .route(
             "/elsewhere",
@@ -122,21 +127,22 @@ async fn stand_ins() -> (Seen, String) {
             }),
         )
         .with_state(seen.clone());
-    (seen, serve(r).await)
+    (seen, serve(api).await, serve(provider).await)
 }
 
-fn exchange_at(base: &str) -> Value {
-    json!({ "mode": "token_exchange", "token_url": format!("{base}/token"), "client_id": CLIENT,
+/// The setting, with the token endpoint at the server `at`.
+fn exchange_at(at: &str) -> Value {
+    json!({ "mode": "token_exchange", "token_url": format!("{at}/token"), "client_id": CLIENT,
             "audience": "who-api", "scope": "things.read" })
 }
 
 /// The service "who" with token exchange, live, on the server "ops", which every signed-in person
 /// and the agent "bot" may use. Returns the service's id, the agent's key and the agent's id.
-async fn ready(g: &Gateway, base: &str, server: Value) -> (String, String, String) {
+async fn ready(g: &Gateway, base: &str, at: &str, server: Value) -> (String, String, String) {
     let new = json!({ "slug": "who", "name": "Who", "spec": spec().to_string(), "base_url": base });
     let v = g.api("POST", "/services", new).await.ok();
     let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
-    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": exchange_at(base), "secret": SECRET })).await.ok();
+    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": exchange_at(at), "secret": SECRET })).await.ok();
     g.approve(&rev).await.ok();
     let (con, key) = g.consumer("bot").await;
     let mut s = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "confirm_by": "client",
@@ -165,8 +171,8 @@ async fn tool(g: &Gateway, token: &str, name: &str, args: Value) -> Value {
 async fn two_people_are_two_identities_at_the_api() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
-    let (seen, base) = stand_ins().await;
-    ready(&g, &base, json!({})).await;
+    let (seen, base, at) = stand_ins().await;
+    ready(&g, &base, &at, json!({})).await;
     let (alice, bob) = (person(&idp, &g, "alice", json!({})), person(&idp, &g, "bob", json!({})));
 
     let a = tool(&g, &alice, "who_whoami", json!({})).await;
@@ -223,8 +229,8 @@ async fn two_people_are_two_identities_at_the_api() {
 async fn nothing_secret_is_stored_or_shown() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
-    let (_seen, base) = stand_ins().await;
-    let (svc, _, _) = ready(&g, &base, json!({})).await;
+    let (_seen, base, at) = stand_ins().await;
+    let (svc, _, _) = ready(&g, &base, &at, json!({})).await;
     let alice = person(&idp, &g, "alice", json!({}));
     tool(&g, &alice, "who_whoami", json!({})).await;
     flush(&g.app).await;
@@ -264,17 +270,17 @@ async fn a_token_of_another_issuer_goes_nowhere() {
     let (one, two) = (issuer().await, issuer().await);
     let both = format!("{},{}", one.url, two.url);
     let g = start_with(&["--oidc-issuers", &both]).await;
-    let (seen, base) = stand_ins().await;
+    let (seen, base, at) = stand_ins().await;
 
     // With two trusted issuers the service has to say whose tokens it exchanges.
     let new = json!({ "slug": "who", "name": "Who", "spec": spec().to_string(), "base_url": base });
     let v = g.api("POST", "/services", new).await.ok();
     let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
     let put = format!("/services/{svc}/credential");
-    let r = g.api("PUT", &put, json!({ "identity": exchange_at(&base), "secret": SECRET })).await;
+    let r = g.api("PUT", &put, json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.body.to_string().contains("More than one issuer is trusted"), "{}", r.body);
-    let mut identity = exchange_at(&base);
+    let mut identity = exchange_at(&at);
     identity["issuer"] = "https://unknown.example".into();
     let r = g.api("PUT", &put, json!({ "identity": identity, "secret": SECRET })).await;
     assert!(r.status == 400 && r.body.to_string().contains("not among the trusted ones"), "{}", r.body);
@@ -316,24 +322,32 @@ async fn a_token_of_another_issuer_goes_nowhere() {
 async fn the_identity_providers_words_carry_no_token() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
-    let (seen, base) = stand_ins().await;
-    ready(&g, &base, json!({})).await;
+    let (seen, base, at) = stand_ins().await;
+    ready(&g, &base, &at, json!({})).await;
     let alice = person(&idp, &g, "alice", json!({}));
     let another = for_the_api("somebody", 99).replace("made-by-the-stand-in", "c2lnbmF0dXJlLW9mLWFub3RoZXItdG9rZW4");
     let opaque = "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a3928";
     // A key of a kind the gateway knows by its shape, too short to be caught as a long run. It is the example key of AWS's own documents.
     let short = "AKIAIOSFODNN7EXAMPLE";
     let sent = STANDARD.encode(format!("{CLIENT}:{SECRET}"));
+    // Characters that draw nothing or turn the direction of the text, as a name could carry them too.
+    let unseen = ['\u{202e}', '\u{200b}', '\u{2066}', '\u{feff}', '\u{061c}'];
     let long = format!(
-        "The token {alice} is not allowed here.\nClient secret {SECRET} or header {sent} or token {another} or key {opaque} or {short} \"quoted\" {}",
+        "The to\u{200b}ken {alice} is not allowed\u{202e} here.\nClient secret {SECRET} or header {sent} or token {another} or key {opaque} or {short} \"quoted\" \u{2066}\u{feff}\u{061c}{}",
         "and more words ".repeat(200)
     );
     // The error code is a word. One that carries a token, and one that is a long text of short words, are not passed on.
     let code = format!("invalid_grant {alice} {}", "x".repeat(500));
     let wordy = format!("invalid_grant {}", "and \"more\"\n".repeat(300));
-    for (error, outcome, so_far) in
-        [(code.as_str(), "identity_refused", 1), (wordy.as_str(), "identity_refused", 2), ("invalid_client", "misconfigured", 1)]
-    {
+    // A code that is the client secret with the start of the caller's token: short enough to pass as a word.
+    let echoed = format!("{SECRET}.{}", &alice[..20]);
+    for (error, outcome, so_far) in [
+        (code.as_str(), "identity_refused", 1),
+        (wordy.as_str(), "identity_refused", 2),
+        (echoed.as_str(), "identity_refused", 3),
+        (SECRET, "identity_refused", 4),
+        ("invalid_client", "misconfigured", 1),
+    ] {
         *seen.answer.lock().unwrap() = Some((400, json!({ "error": error, "error_description": long })));
         let r = tool(&g, &alice, "who_whoami", json!({})).await;
         assert_eq!(r["isError"], true, "{r}");
@@ -351,6 +365,9 @@ async fn the_identity_providers_words_carry_no_token() {
                 assert!(!shown.contains(part), "{outcome}: a part of the caller's token is shown:\n{shown}");
             }
             assert!(!shown.contains(&"x".repeat(61)), "{outcome}: the error code is not cut:\n{shown}");
+            for c in unseen {
+                assert!(!shown.contains(c), "{outcome}: U+{:04X} is shown:\n{shown:?}", c as u32);
+            }
         }
         // The words are there, as a quoted value of 300 characters at most, on one line.
         let said = text(&r);
@@ -369,10 +386,11 @@ async fn the_identity_providers_words_carry_no_token() {
 async fn a_held_call_runs_as_its_caller_when_it_runs() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
-    let (seen, base) = stand_ins().await;
+    let (seen, base, at) = stand_ins().await;
     ready(
         &g,
         &base,
+        &at,
         json!({ "confirm_by": "inbox", "approval_wait_seconds": 0,
         "access": [{ "subject": "authenticated", "max_risk": "destructive" }] }),
     )
@@ -414,11 +432,12 @@ async fn a_held_call_runs_as_its_caller_when_it_runs() {
 async fn an_agents_key_has_no_person() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
-    let (seen, base) = stand_ins().await;
+    let (seen, base, at) = stand_ins().await;
     // The server asks an approver for what is destructive. A call that cannot be sent is not held for one.
     let (_, key, agent) = ready(
         &g,
         &base,
+        &at,
         json!({ "confirm_by": "inbox", "approval_wait_seconds": 0,
         "access": [{ "subject": "authenticated", "max_risk": "destructive" }] }),
     )
@@ -451,8 +470,8 @@ async fn an_agents_key_has_no_person() {
 async fn what_the_identity_provider_refuses_is_not_sent() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
-    let (seen, base) = stand_ins().await;
-    ready(&g, &base, json!({})).await;
+    let (seen, base, at) = stand_ins().await;
+    ready(&g, &base, &at, json!({})).await;
     let mut n = 0;
     let mut fresh = || {
         n += 1;
@@ -469,7 +488,10 @@ async fn what_the_identity_provider_refuses_is_not_sent() {
         (403, json!({ "error": "access_denied" }), "identity_refused", "access_denied"),
         (200, json!({ "access_token": "x.y.z", "token_type": "mac" }), "identity_refused", "not a bearer token"),
         (200, json!({ "token_type": "Bearer" }), "identity_refused", "HTTP 200"),
-        (307, json!({}), "identity_refused", "HTTP 307"),
+        // Nothing that exchanges tokens is at the address: that is the service's setting, for an operator.
+        (307, json!({}), "misconfigured", "HTTP 307 (a redirect, which the gateway does not follow"),
+        (404, json!({ "error": "not_found" }), "misconfigured", "HTTP 404 (nothing is at that address). Check the token address"),
+        (405, json!({}), "misconfigured", "HTTP 405"),
         (401, json!({ "error": "invalid_client" }), "misconfigured", "refused the gateway as a client (invalid_client)"),
         // Keycloak 26.4 answers an audience it does not know in these words.
         (
@@ -503,8 +525,8 @@ async fn what_the_identity_provider_refuses_is_not_sent() {
 async fn a_token_the_api_refuses_is_asked_for_again() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
-    let (seen, base) = stand_ins().await;
-    ready(&g, &base, json!({})).await;
+    let (seen, base, at) = stand_ins().await;
+    ready(&g, &base, &at, json!({})).await;
     let alice = person(&idp, &g, "alice", json!({}));
     tool(&g, &alice, "who_whoami", json!({})).await;
     seen.api_status.store(401, Ordering::SeqCst);
@@ -524,8 +546,8 @@ async fn a_token_the_api_refuses_is_asked_for_again() {
 async fn under_load_nobody_is_seen_as_somebody_else() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
-    let (seen, base) = stand_ins().await;
-    ready(&g, &base, json!({ "rate_per_minute": 100000 })).await;
+    let (seen, base, at) = stand_ins().await;
+    ready(&g, &base, &at, json!({ "rate_per_minute": 100000 })).await;
     let (_two, second) = g.second(&["--oidc-issuers", &idp.url]).await;
     let g = Arc::new(g);
     let mut work = vec![];
@@ -555,27 +577,52 @@ async fn under_load_nobody_is_seen_as_somebody_else() {
 async fn the_setting_is_checked() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
-    let (_seen, base) = stand_ins().await;
+    let (_seen, base, at) = stand_ins().await;
     let new = json!({ "slug": "who", "name": "Who", "spec": spec().to_string(), "base_url": base });
     let svc = g.api("POST", "/services", new).await.ok()["id"].as_str().unwrap().to_string();
     let put = format!("/services/{svc}/credential");
     let with = |change: Value| {
-        let mut i = exchange_at(&base);
+        let mut i = exchange_at(&at);
         for (k, v) in change.as_object().unwrap() {
             i[k] = v.clone();
         }
         i
     };
     for (name, body, says) in [
-        ("no secret", json!({ "identity": exchange_at(&base) }), "client secret is missing"),
+        ("no secret", json!({ "identity": exchange_at(&at) }), "client secret is missing"),
         ("a mode of a later version", json!({ "identity": { "mode": "user_connection" }, "secret": SECRET }), "does not know that way"),
         ("a setting that is not one", json!({ "identity": with(json!({ "resource": "x" })), "secret": SECRET }), "does not know that way"),
-        ("auth beside it", json!({ "auth": { "type": "bearer" }, "identity": exchange_at(&base), "secret": SECRET }), "Set auth to none"),
+        ("auth beside it", json!({ "auth": { "type": "bearer" }, "identity": exchange_at(&at), "secret": SECRET }), "Set auth to none"),
         ("no client", json!({ "identity": with(json!({ "client_id": " " })), "secret": SECRET }), "client ID is missing"),
         (
             "a token endpoint that egress refuses",
             json!({ "identity": with(json!({ "token_url": "http://169.254.169.254/token" })), "secret": SECRET }),
             "Token URL",
+        ),
+        (
+            "a token address that is not encrypted, at a public host",
+            json!({ "identity": with(json!({ "token_url": "http://93.184.216.34/token" })), "secret": SECRET }),
+            "it is not encrypted",
+        ),
+        (
+            "a token address that is not encrypted, at a name",
+            json!({ "identity": with(json!({ "token_url": "http://login.example.com/oauth/token" })), "secret": SECRET }),
+            "it is not encrypted",
+        ),
+        (
+            "the API's own address as the token address",
+            json!({ "identity": with(json!({ "token_url": format!("{base}/token") })), "secret": SECRET }),
+            "the address of the service's own API",
+        ),
+        (
+            "the API's own address in another spelling",
+            json!({ "identity": with(json!({ "token_url": format!("{}/token", base.replace("127.0.0.1", "[::ffff:127.0.0.1]")) })), "secret": SECRET }),
+            "the address of the service's own API",
+        ),
+        (
+            "the API's own address with another scheme",
+            json!({ "identity": with(json!({ "token_url": format!("{}/token", base.replace("http://", "https://")) })), "secret": SECRET }),
+            "the address of the service's own API",
         ),
         (
             "an issuer that is not trusted",
@@ -588,7 +635,7 @@ async fn the_setting_is_checked() {
         assert!(r.body.to_string().contains(says), "{name}: {}", r.body);
     }
     // The issuer is filled in where only one can be meant, and shown with the credential.
-    g.api("PUT", &put, json!({ "identity": exchange_at(&base), "secret": SECRET })).await.ok();
+    g.api("PUT", &put, json!({ "identity": exchange_at(&at), "secret": SECRET })).await.ok();
     let rev = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
     assert_eq!(rev["identity"]["issuer"], idp.url, "{rev}");
     assert_eq!(rev["auth"], json!({ "type": "none" }));
@@ -602,8 +649,8 @@ async fn the_setting_is_checked() {
     let plain = start().await;
     let there =
         plain.api("POST", "/services", json!({ "slug": "who", "name": "Who", "spec": spec().to_string(), "base_url": base })).await.ok();
-    let at = format!("/services/{}/credential", there["id"].as_str().unwrap());
-    let r = plain.api("PUT", &at, json!({ "identity": exchange_at(&base), "secret": SECRET })).await;
+    let put_there = format!("/services/{}/credential", there["id"].as_str().unwrap());
+    let r = plain.api("PUT", &put_there, json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
     assert!(r.status == 400 && r.body.to_string().contains("no issuer is trusted"), "{}", r.body);
 
     // An upstream MCP server is called with the service's credential.
@@ -616,7 +663,7 @@ async fn the_setting_is_checked() {
         .await
         .unwrap();
     g.app.commit().await.unwrap();
-    let r = g.api("PUT", &put, json!({ "identity": exchange_at(&base), "secret": SECRET })).await;
+    let r = g.api("PUT", &put, json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
     assert!(r.status == 400 && r.body.to_string().contains("HTTP API"), "{}", r.body);
 }
 
@@ -624,7 +671,7 @@ async fn the_setting_is_checked() {
 async fn the_mode_is_part_of_what_a_reviewer_approves() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url, "--two-person-review"]).await;
-    let (_seen, base) = stand_ins().await;
+    let (_seen, base, at) = stand_ins().await;
     let publisher = g.operator("pat", &["publisher", "reviewer"]).await;
     let reviewer = g.operator("rae", &["reviewer"]).await;
     let new = json!({ "slug": "who", "name": "Who", "spec": spec().to_string(), "base_url": base });
@@ -636,7 +683,7 @@ async fn the_mode_is_part_of_what_a_reviewer_approves() {
     let before = g.api_as(&reviewer, "GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
     assert!(before["credential"].get("identity").is_none(), "{before}");
     // Then the publisher makes the API see each caller as themselves.
-    g.api_as(&publisher, "PUT", &put, json!({ "identity": exchange_at(&base), "secret": SECRET })).await.ok();
+    g.api_as(&publisher, "PUT", &put, json!({ "identity": exchange_at(&at), "secret": SECRET })).await.ok();
     let r = g.api_as(&reviewer, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": before["content_hash"] })).await;
     assert_eq!(r.status, 409, "an approval given before the change went through: {}", r.body);
     let after = g.api_as(&reviewer, "GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
@@ -649,7 +696,7 @@ async fn the_mode_is_part_of_what_a_reviewer_approves() {
     // change of the credential. What the reviewer saw is then no longer what calls would do, and the
     // approval does not go through.
     let keep = |on: bool| {
-        let (app, svc, identity) = (g.app.clone(), svc.clone(), exchange_at(&base));
+        let (app, svc, identity) = (g.app.clone(), svc.clone(), exchange_at(&at));
         async move {
             let with = on.then(|| {
                 let mut i = identity;
@@ -675,7 +722,7 @@ async fn the_mode_is_part_of_what_a_reviewer_approves() {
     let mine = g.api_as(&publisher, "GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
     let r = g.api_as(&publisher, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": mine["content_hash"] })).await;
     assert_eq!(r.status, 403, "{}", r.body);
-    let mut wider = exchange_at(&base);
+    let mut wider = exchange_at(&at);
     wider["scope"] = "things.read things.write".into();
     g.api_as(&publisher, "PUT", &put, json!({ "identity": wider, "secret": SECRET })).await.ok();
     let r = g.api_as(&reviewer, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": after["content_hash"] })).await;
@@ -684,7 +731,7 @@ async fn the_mode_is_part_of_what_a_reviewer_approves() {
     g.api_as(&reviewer, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": now["content_hash"] })).await.ok();
 
     // On a live service only an admin changes it, also back to a shared credential.
-    for body in [json!({ "identity": exchange_at(&base), "secret": SECRET }), json!({ "auth": { "type": "none" } })] {
+    for body in [json!({ "identity": exchange_at(&at), "secret": SECRET }), json!({ "auth": { "type": "none" } })] {
         let r = g.api_as(&publisher, "PUT", &put, body).await;
         assert_eq!(r.status, 403, "{}", r.body);
     }
@@ -721,8 +768,8 @@ fn a_shared_credential_keeps_its_hash() {
 async fn a_mode_this_version_does_not_know_is_not_called() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
-    let (seen, base) = stand_ins().await;
-    let (svc, _, _) = ready(&g, &base, json!({})).await;
+    let (seen, base, at) = stand_ins().await;
+    let (svc, _, _) = ready(&g, &base, &at, json!({})).await;
     // Written by a later version into the same database.
     g.app
         .db
@@ -746,7 +793,7 @@ async fn a_mode_this_version_does_not_know_is_not_called() {
 async fn nothing_is_undone_as_somebody_else() {
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
-    let (seen, base) = stand_ins().await;
+    let (seen, base, at) = stand_ins().await;
     // First a service where every caller shares no credential at all, on a server that keeps arguments for undo.
     let new = json!({ "slug": "who", "name": "Who", "spec": spec().to_string(), "base_url": base });
     let v = g.api("POST", "/services", new).await.ok();
@@ -773,7 +820,7 @@ async fn nothing_is_undone_as_somebody_else() {
     assert_eq!(page["offered"], true, "{page}");
 
     // Then the API is to see each caller as themselves.
-    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": exchange_at(&base), "secret": SECRET })).await.ok();
+    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": exchange_at(&at), "secret": SECRET })).await.ok();
     let page = g.api_as(&dana, "GET", &format!("/undo/{id}"), Value::Null).await.ok();
     assert_eq!(page["offered"], false, "{page}");
     assert!(page["why_not"].as_str().unwrap_or_default().contains("sees each caller as themselves"), "{page}");
@@ -790,4 +837,113 @@ async fn nothing_is_undone_as_somebody_else() {
     let calls = g.audit("kind=call&limit=50").await;
     assert_eq!(calls[0]["detail"]["identity"]["subject"], "alice", "{}", calls[0]);
     assert!(calls[0]["detail"].get("undo").is_none(), "{}", calls[0]);
+}
+
+/// Every caller's sign-in token goes to the token address. So it is encrypted unless it is inside
+/// the networks the operator opened, it is never the API's own address, and a reviewer is shown it.
+#[tokio::test]
+async fn where_callers_tokens_go_is_checked_and_shown() {
+    let idp = issuer().await;
+    let g = start_with(&["--oidc-issuers", &idp.url]).await;
+    let (_seen, _base, at) = stand_ins().await;
+    // An API at a name, so that the spellings of a name can be tried.
+    let new = json!({ "slug": "named", "name": "Named", "spec": spec().to_string(), "base_url": "https://api.example.com/v1" });
+    let v = g.api("POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    let put = format!("/services/{svc}/credential");
+    let set = |token_url: &str| {
+        let mut i = exchange_at(&at);
+        i["token_url"] = token_url.into();
+        json!({ "identity": i, "secret": SECRET })
+    };
+    for own in [
+        "https://api.example.com/oauth/token",
+        "https://API.Example.COM/oauth/token",
+        "https://api.example.com:443/oauth/token",
+        "https://api.example.com./oauth/token",
+        "https://api.example.com/v1/../token",
+    ] {
+        let r = g.api("PUT", &put, set(own)).await;
+        assert!(r.status == 400 && r.body.to_string().contains("the address of the service's own API"), "{own}: {} {}", r.status, r.body);
+    }
+    assert!(g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok()["identity"].is_null(), "a refused setting was stored");
+
+    // Another host of the same company is fine, and the reviewer reads where the tokens go and that the way is encrypted.
+    g.api("PUT", &put, set("https://login.example.com/oauth/token")).await.ok();
+    let seen = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+    assert_eq!(
+        seen["credential"]["tokens_sent_to"],
+        json!({ "address": "https://login.example.com/oauth/token", "published": false, "encrypted": true }),
+        "{seen}"
+    );
+    // Inside the networks that the operator opened, plain http is taken, and the reviewer is told that it is not encrypted.
+    g.api("PUT", &put, set(&format!("{at}/token"))).await.ok();
+    let seen = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+    assert_eq!(
+        seen["credential"]["tokens_sent_to"],
+        json!({ "address": format!("{at}/token"), "published": false, "encrypted": false }),
+        "{seen}"
+    );
+    // A service that shares its credential has no such line.
+    g.api("PUT", &put, json!({ "auth": { "type": "none" } })).await.ok();
+    let seen = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+    assert!(seen["credential"]["tokens_sent_to"].is_null(), "{seen}");
+}
+
+/// With no token address written, the one that the issuer publishes is used, under the same rules.
+#[tokio::test]
+async fn the_token_address_comes_from_the_issuer_where_none_is_set() {
+    let idp = issuer().await;
+    let (seen, base, at) = stand_ins().await;
+    idp.published.lock().unwrap()["token_endpoint"] = format!("{at}/token").into();
+    let g = start_with(&["--oidc-issuers", &idp.url]).await;
+    let (svc, _, _) = ready(&g, &base, &at, json!({})).await;
+    let put = format!("/services/{svc}/credential");
+    let mut unset = exchange_at(&at);
+    unset.as_object_mut().unwrap().remove("token_url");
+    g.api("PUT", &put, json!({ "identity": unset, "secret": SECRET })).await.ok();
+    let service = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
+    assert_eq!(service["identity"]["token_url"], "", "{service}");
+    let live = service["revisions"].as_array().and_then(|r| r.first()).map(|r| r["id"].as_str().unwrap().to_string());
+    if let Some(rev) = live {
+        let shown = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+        assert_eq!(
+            shown["credential"]["tokens_sent_to"],
+            json!({ "address": format!("{at}/token"), "published": true, "encrypted": false }),
+            "{shown}"
+        );
+    }
+    let alice = person(&idp, &g, "alice", json!({}));
+    let r = tool(&g, &alice, "who_whoami", json!({})).await;
+    assert_eq!(r["structuredContent"]["you_are"], "up-alice", "{r}");
+    assert_eq!(seen.exchanges.lock().unwrap().len(), 1);
+
+    // The issuer later publishes the API's own address. A replica that reads that sends no caller's token there.
+    idp.published.lock().unwrap()["token_endpoint"] = format!("{base}/token").into();
+    let (_app, second) = g.second(&["--oidc-issuers", &idp.url]).await;
+    let bob = person(&idp, &g, "bob", json!({}));
+    let r = g.rpc_to(&second, &bob, "tools/call", json!({ "name": "who_whoami", "arguments": {} })).await.ok()["result"].clone();
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text(&r).contains("its token address is the address of its own API"), "{r}");
+    assert_eq!(g.audit("kind=call").await[0]["outcome"], "misconfigured");
+    assert_eq!(seen.exchanges.lock().unwrap().len(), 1, "a caller's token was sent to the API's own address");
+    assert_eq!(seen.api.lock().unwrap().len(), 1);
+
+    // And a setting without an address is refused while what the issuer publishes would not pass.
+    let (_app, third) = g.second(&["--oidc-issuers", &idp.url]).await;
+    let r = reqwest::Client::new()
+        .put(format!("{third}/api{put}"))
+        .bearer_auth(ADMIN)
+        .json(&json!({ "identity": unset_again(&at), "secret": SECRET }))
+        .send()
+        .await
+        .unwrap();
+    let (status, body) = (r.status().as_u16(), r.text().await.unwrap());
+    assert!(status == 400 && body.contains("the address of the service's own API"), "{status} {body}");
+}
+
+fn unset_again(at: &str) -> Value {
+    let mut i = exchange_at(at);
+    i.as_object_mut().unwrap().remove("token_url");
+    i
 }

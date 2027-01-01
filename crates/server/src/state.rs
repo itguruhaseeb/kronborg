@@ -411,6 +411,8 @@ pub struct Caller {
     pub key: Option<String>,
     /// The person who signed in, with the token they came with. An agent's key has none.
     pub person: Option<Person>,
+    /// The id of the agent whose key the request came with. A person who signed in is no agent.
+    pub agent: Option<String>,
 }
 
 /// A person who signed in at an issuer, and the token of this request.
