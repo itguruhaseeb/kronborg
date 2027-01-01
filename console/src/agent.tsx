@@ -2,7 +2,14 @@ import { useState } from "react";
 import { PauseButton, StatusOf, may, useFresh } from "./agents";
 import { type Agent, type Inbox, type Me, api } from "./api";
 import { RunTable, type RunRow } from "./runs";
-import { Badge, Confirm, Field, Modal, Page, Panel, Problem, RiskBadge, Secret, num, useAction, useApi, when } from "./ui";
+import { Badge, Confirm, Field, Modal, Page, Panel, Problem, RiskBadge, Secret, count, num, useAction, useApi, when } from "./ui";
+
+/** Who says yes before a call that needs a person, by the server's setting. */
+const ASKS = {
+  client: "The person at the client confirms",
+  inbox: "An approver decides",
+  client_or_inbox: "The person at the client confirms, or an approver decides",
+};
 
 interface Uses {
   caller: string;
@@ -12,6 +19,7 @@ interface Uses {
     enabled: boolean;
     of: number;
     through: string[];
+    asks: keyof typeof ASKS;
     tools: { name: string; title: string; risk: "read" | "write" | "destructive"; effect: string | null; service: string; asks_first: boolean }[];
   }[];
   routes: { slug: string; name: string; enabled: boolean; models: { model: string; provider: string; format: string; priced: boolean; usable: boolean }[] }[];
@@ -150,13 +158,13 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
             <tbody>
               {waits.slice(0, 5).map((r) => (
                 <tr key={r.id}>
-                  <td>
+                  <td className="named">
                     <a href={`#/approvals/${r.id}`}>{r.title || r.tool}</a>
                     <small className="mono">{r.tool}</small>
                   </td>
                   <td>{r.server.name}</td>
                   <td>{r.effect.text}</td>
-                  <td>{when(r.requested_at)}</td>
+                  <td className="nowrap">{when(r.requested_at)}</td>
                 </tr>
               ))}
             </tbody>
@@ -187,7 +195,7 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
         <div>
           <span>Tokens today</span>
           <b>{b ? num(b.used.tokens) : "…"}</b>
-          <small>{b?.used.cost ? `${money(b.used.cost)} by the prices entered` : b?.used.requests ? `in ${num(b.used.requests)} requests to models` : "no request to a model today"}</small>
+          <small>{b?.used.cost ? `${money(b.used.cost)} by the prices entered` : b?.used.requests ? `in ${count(b.used.requests, "request")} to models` : "no request to a model today"}</small>
         </div>
       </div>
 
@@ -303,7 +311,7 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
                       <RiskBadge risk={t.risk} />
                     </td>
                     <td>{t.effect && t.effect !== "read" ? <Badge tone={t.effect === "irreversible" ? "bad" : "warn"}>{t.effect}</Badge> : (t.effect ?? "not declared")}</td>
-                    <td>{t.asks_first ? "Asks for confirmation" : "Nothing"}</td>
+                    <td>{t.asks_first ? ASKS[s.asks] : "Nothing"}</td>
                   </tr>
                 ))}
               </tbody>
@@ -350,7 +358,7 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
       ))}
 
       {b && (
-        <Panel title="Budget for models, today" note={`For the day in UTC, over all routes. The day ends in ${Math.max(1, Math.round(b.resets_in_seconds / 3600))} h. Budgets are set on the Models page.`}>
+        <Panel title="Budget for models, today" note={`For the day in UTC, over all routes. The day ends in ${Math.max(1, Math.round(b.resets_in_seconds / 3600))}\u00a0h. Budgets are set on the Models page.`}>
           <div className="pad shares">
             <Share used={b.used.tokens} of={b.budget.daily_tokens} unit={(n) => `${num(n)} tokens`} />
             <Share used={b.used.cost} of={b.budget.daily_cost ?? 0} unit={money} />
@@ -367,7 +375,7 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
               {u.runs.more > 0 && `${num(u.runs.more)} more among its newest calls. `}
               {u.runs.outside > 0 && (
                 <>
-                  <a href={`#/runs/${encodeURIComponent(u.caller)}`}>{num(u.runs.outside)} calls outside any run</a>.{" "}
+                  <a href={`#/runs/${encodeURIComponent(u.caller)}`}>{count(u.runs.outside, "call")} outside any run</a>.{" "}
                 </>
               )}
               <a href="#/runs">All runs</a>

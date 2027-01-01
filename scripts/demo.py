@@ -115,7 +115,8 @@ def named(run):
 
 def call(who, name, arguments, run=None):
     version = "2026-07-28"
-    meta = {"io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}}}
+    meta = {"io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
+            "io.modelcontextprotocol/clientInfo": {"name": "sample-agent", "version": "1"}}
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments, "_meta": meta}}
     headers = {"MCP-Protocol-Version": version, "Mcp-Method": "tools/call", "Mcp-Name": name, "Accept": "application/json, text/event-stream", **named(run)}
     r = urllib.request.Request(f"{args.url}/mcp/support", json.dumps(body).encode(), {"Content-Type": "application/json", "Authorization": f"Bearer {keys[who][1]}", **headers})

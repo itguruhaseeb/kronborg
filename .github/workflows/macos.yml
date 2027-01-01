@@ -36,3 +36,6 @@ jobs:
       - name: End to end, with the sample API, with the tools of macOS
         run: PATH=/usr/bin:/bin:/usr/sbin:/sbin scripts/local.sh e2e
         env: { BIN: target/debug/kronborg }
+      - name: The demo from a fresh start, with its agent, an approval and a pause, with the tools of macOS
+        run: PATH=/usr/bin:/bin:/usr/sbin:/sbin scripts/local.sh story
+        env: { BIN: target/debug/kronborg }

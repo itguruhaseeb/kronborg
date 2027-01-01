@@ -98,6 +98,11 @@ const tooWide = (page) =>
     for (const t of document.querySelectorAll("table")) {
       const over = Math.round(t.getBoundingClientRect().right - innerWidth);
       if (over > 0) out.push(`a table ends ${over} px beyond the screen`);
+      const beyond = Math.round(t.getBoundingClientRect().width - t.parentElement.clientWidth);
+      if (beyond > 1) out.push(`a table is ${beyond} px wider than its place`);
+      for (const cell of t.querySelectorAll("td, th")) {
+        if (cell.scrollWidth > cell.clientWidth + 1) out.push(`"${cell.textContent.slice(0, 30)}" is cut off in its cell`);
+      }
     }
     return out.join("; ");
   });
@@ -186,18 +191,30 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   check("on a phone the page is not wider than the screen", await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await shot(page, "settings-phone");
-  for (const [width, name] of [[390, "a phone"], [1100, "a laptop window"]]) {
-    await page.setViewportSize({ width, height: 844 });
-    await wider(page, true);
-    check(`with a wider typeface and larger text it fits ${name} too`, (await tooWide(page)) === "", await tooWide(page));
-    await shot(page, `settings-${width}-wider`);
+  // A person can be an issuer's whole address and a long identifier, with every role. Shown in place of this one, the table
+  // must take a form that fits, at every width between a phone and a desktop.
+  const cells = page.locator("main table tbody tr").first().locator("td");
+  const shown = [await cells.nth(0).locator("b").innerText(), await cells.nth(1).innerText()];
+  const put = ([person, roles]) => {
+    const cells = document.querySelectorAll("main table tbody tr:first-child td");
+    cells[0].querySelector("b").textContent = person;
+    cells[1].textContent = roles;
+  };
+  const long = [`user:https://login.example.com/realms/a-company-with-a-long-name#${"0123456789abcdef-".repeat(4)}`, "admin, publisher, reviewer, approver, auditor"];
+  await wider(page, true);
+  for (const [people, what] of [[shown, "with the person as the provider names them"], [long, "with a long person and five roles"]]) {
+    await page.evaluate(put, people);
+    const over = [];
+    for (const width of [390, 600, 820, 1001, 1100, 1280, 1440]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.waitForTimeout(150);
+      const found = await tooWide(page);
+      if (found) over.push(`${width} px: ${found}`);
+      if (people === long && [820, 1001, 1100].includes(width)) await shot(page, `settings-${width}-long`);
+    }
+    check(`with a wider typeface and larger text the page fits every width, ${what}`, over.length === 0, over.join("; "));
   }
-  // A person can be an issuer's whole address and a long identifier. Shown in place of this one, it must break and not widen the table.
-  const shown = await page.locator("main table tbody td b").first().innerText();
-  await page.evaluate(() => (document.querySelector("main table tbody td b").textContent = `user:https://login.example.com/realms/a-company-with-a-long-name#${"0123456789abcdef-".repeat(5)}`));
-  check("a long person's name breaks instead of widening the table", (await tooWide(page)) === "", await tooWide(page));
-  await shot(page, "settings-1100-long-name");
-  await page.evaluate((shown) => (document.querySelector("main table tbody td b").textContent = shown), shown);
+  await page.evaluate(put, shown);
   await wider(page, false);
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.getByRole("button", { name: "Switch operator tokens off" }).click();

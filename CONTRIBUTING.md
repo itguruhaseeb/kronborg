@@ -32,8 +32,8 @@ For work on the console, run `kronborg serve` and, in `console`, `npm run dev`. 
 make lint          # formatting, clippy and the licences of dependencies
 make test          # unit and integration tests on SQLite
 make standards     # the test vectors, against both implementations
-make e2e           # 60 checks against a local gateway and the sample API
-make console-check # if you touched the console: every page in a browser, on a phone and a desktop size and by keyboard (needs Node.js with Playwright)
+make e2e           # the whole job of an agent against a local gateway and the sample API
+make console-check # if you touched the console: every page in a browser, from a phone to a desktop, with long names and larger text, and by keyboard (needs Node.js with Playwright)
 TEST_POSTGRES_URL=postgres://user:password@127.0.0.1:5432 cargo test -p kronborg   # creates its own databases
 tests/conformance/run.sh        # if you touched the MCP endpoint
 ```

@@ -1407,7 +1407,7 @@ async fn get_consumer(State(app): State<App>, _op: Operator, Path(id): Path<Stri
 
 fn check_consumer(c: &Consumer) -> Result<(), ApiError> {
     if !valid_slug(&c.slug) || c.name.trim().is_empty() {
-        return Err(bad("An agent needs a name and an identifier of lowercase letters, digits and hyphens."));
+        return Err(bad("An agent needs a name, and an identifier of lowercase letters, digits and hyphens, up to 40 characters."));
     }
     Ok(())
 }
@@ -1804,6 +1804,11 @@ impl Default for AuditQuery {
 
 async fn read_audit(State(app): State<App>, op: Operator, Query(q): Query<AuditQuery>) -> Api {
     need(&op, Role::Auditor)?;
+    // A filter that cannot be read is an error, never "no filter": the answer would be every record.
+    let named = |o: &str| !o.is_empty() && o.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !q.outcome.trim().is_empty() && !q.outcome.split(',').all(|o| named(o.trim())) {
+        return Err(bad("`outcome` takes the name of an outcome, such as `denied`, or several with commas between them."));
+    }
     Ok(Json(json!(app.db.audit(&q.kind, &q.outcome, &q.q, &q.before, q.limit.clamp(1, 1000)).await?)))
 }
 
