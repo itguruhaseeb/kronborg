@@ -23,7 +23,7 @@ Every setting is an environment variable and a flag of `kronborg serve`. For exa
 | `KRONBORG_DRIFT_INTERVAL` | `900` | Seconds between checks of registered sources. `0` turns them off |
 | `KRONBORG_MAX_CONFIG_AGE` | `60` | Seconds for which a replica serves agents without having read the database. After that it refuses agent traffic and reports not ready, because a [pause or a stop](governance.md#pause-and-stop) may not have reached it. `0` turns this off. [What to choose](deployment.md#when-things-fail) |
 | `KRONBORG_APPROVAL_EXPIRY` | `3600` | Seconds a call waits in the [approvals inbox](governance.md#approvals-inbox) before its request expires. From 60 to 86400 |
-| `KRONBORG_APPROVAL_WEBHOOK_URL` | none | Where a notice goes when a call starts to wait for an approver. The address must be one the gateway may call, so a private one needs `KRONBORG_EGRESS_ALLOW`. A Slack webhook address is a secret |
+| `KRONBORG_APPROVAL_WEBHOOK_URL` | none | Where a notice goes when a call starts to wait for an approver. The address must be one the gateway may call, so a private one needs `KRONBORG_EGRESS_ALLOW`. A Slack webhook address is a secret: the gateway writes it into no log line and no answer, and does not start when it is not an absolute http or https URL |
 | `KRONBORG_APPROVAL_WEBHOOK_FORMAT` | `generic` | `generic` sends JSON, signed with the secret. `slack` sends one line of text for a Slack incoming webhook |
 | `KRONBORG_APPROVAL_WEBHOOK_SECRET` | none | Signs notices in the format `generic`. Required there, at least 16 characters |
 | `KRONBORG_AUDIT_SYNC` | `false` | Return a result only once its audit record is committed |

@@ -404,7 +404,7 @@ fn notify(app: &App, row: &ApprovalRow, doc: &Request) {
     .to_string();
     // An address that the egress rules refuse stays refused, so it is not tried again.
     if let Err(e) = app.egress.check(&url) {
-        tracing::warn!(error = %e, "the notice about a waiting approval was not sent: KRONBORG_APPROVAL_WEBHOOK_URL is not an address the gateway may call");
+        tracing::warn!(error = %unaddressed(&e), "the notice about a waiting approval was not sent: KRONBORG_APPROVAL_WEBHOOK_URL is not an address the gateway may call");
         return app.metrics.approval_notices.with_label_values(&["refused"]).inc();
     }
     let app = app.clone();
@@ -424,8 +424,22 @@ fn notify(app: &App, row: &ApprovalRow, doc: &Request) {
     });
 }
 
+/// Why the egress rules refuse the address of the receiver, without the address. A Slack address is
+/// itself the secret, so it goes into no log line and no answer.
+fn unaddressed(e: &crate::egress::EgressError) -> String {
+    match e {
+        crate::egress::EgressError::BadUrl(_) => "it is not an absolute http or https URL".into(),
+        blocked => blocked.to_string(),
+    }
+}
+
+/// Why a notice was not delivered, without the address it went to.
+fn undelivered(e: reqwest::Error) -> anyhow::Error {
+    anyhow::anyhow!(crate::egress::explain(&e.without_url()))
+}
+
 async fn send(app: &App, url: &str, body: &str) -> anyhow::Result<()> {
-    let to = app.egress.check(url)?;
+    let to = app.egress.check(url).map_err(|e| anyhow::anyhow!(unaddressed(&e)))?;
     let mut rq = app.egress.client.post(to).timeout(Duration::from_secs(5)).header("content-type", "application/json");
     if let Some(secret) = app.config.approval_webhook_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         // The time is signed with the body, so that a copy of an old notice cannot be sent again later.
@@ -433,7 +447,7 @@ async fn send(app: &App, url: &str, body: &str) -> anyhow::Result<()> {
         let signature = crate::crypto::sign(secret, format!("{time}.{body}").as_bytes());
         rq = rq.header("x-kronborg-timestamp", time).header("x-kronborg-signature", format!("sha256={signature}"));
     }
-    let status = rq.body(body.to_string()).send().await.map_err(|e| anyhow::anyhow!(crate::egress::explain(&e)))?.status();
+    let status = rq.body(body.to_string()).send().await.map_err(undelivered)?.status();
     anyhow::ensure!(status.is_success(), "the receiver answered {status}");
     Ok(())
 }
@@ -628,4 +642,25 @@ async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, b
 
 async fn refuse(State(app): State<App>, op: Operator, Path(id): Path<String>, body: Option<Json<Decision>>) -> Api {
     decide(&app, &op, &id, false, body.map(|b| b.0).unwrap_or_default()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With Slack the address of the receiver is the secret. Whatever goes wrong, it is not repeated.
+    #[tokio::test]
+    async fn what_is_said_about_a_failed_notice_never_names_its_address() {
+        // Nothing listens on port 1 of this machine.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let failed = client.post("http://127.0.0.1:1/services/T0/B0/s3cret").send().await.expect_err("nothing listens there");
+        assert!(failed.to_string().contains("s3cret"), "the test needs an error that names the address: {failed}");
+        let said = undelivered(failed).to_string();
+        assert!(!said.contains("s3cret") && !said.contains("127.0.0.1"), "{said}");
+
+        let mistyped = crate::egress::EgressError::BadUrl("hooks.example/services/T0/B0/s3cret".into());
+        assert!(!unaddressed(&mistyped).contains("s3cret"));
+        let private = crate::egress::EgressError::Blocked("10.0.0.8".into());
+        assert!(unaddressed(&private).contains("10.0.0.8") && unaddressed(&private).contains("KRONBORG_EGRESS_ALLOW"));
+    }
 }

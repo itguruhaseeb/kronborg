@@ -197,7 +197,11 @@ impl Config {
         if !(60..=86_400).contains(&self.approval_expiry) {
             return Err("KRONBORG_APPROVAL_EXPIRY must be between 60 and 86400 seconds".into());
         }
-        if self.approval_webhook().is_some() {
+        if let Some(url) = self.approval_webhook() {
+            // The value is not repeated: with Slack the address is the secret.
+            if !reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()) {
+                return Err("KRONBORG_APPROVAL_WEBHOOK_URL is not an absolute http or https URL".into());
+            }
             let secret = self.approval_webhook_secret.as_deref().map(str::trim).unwrap_or_default();
             match self.approval_webhook_format.trim() {
                 "slack" => {}
@@ -273,5 +277,9 @@ mod tests {
         assert_eq!(with(&[&hook[..], &["--approval-webhook-format", "slack"]].concat()).check(), Ok(()));
         assert!(with(&[&hook[..], &["--approval-webhook-format", "teams"]].concat()).check().is_err());
         assert_eq!(with(&["--approval-webhook-url", " "]).approval_webhook(), None);
+        // A mistyped address stops the start, and the message does not repeat it: it can be a secret.
+        let mistyped =
+            with(&["--approval-webhook-url", "hooks.example/services/T0/B0/s3cret", "--approval-webhook-format", "slack"]).check();
+        assert!(mistyped.as_ref().is_err_and(|m| m.contains("KRONBORG_APPROVAL_WEBHOOK_URL") && !m.contains("s3cret")), "{mistyped:?}");
     }
 }
