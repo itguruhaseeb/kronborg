@@ -160,6 +160,7 @@ Kronborg is young. Version 0.1 has automated tests and no production users yet. 
 | [Deployment](docs/deployment.md) | Docker, Compose, Kubernetes, scaling, backup, monitoring |
 | [Configuration](docs/configuration.md) | Every setting |
 | [Sign-in and OAuth](docs/authentication.md) | API keys, OpenID Connect, roles |
+| [Sign-in to the console](docs/sign-in.md) | People sign in with their company account: Keycloak, Microsoft Entra ID, Okta |
 | [Management API](docs/api.md) | Automate everything the console does |
 | [Architecture](docs/architecture.md) | How it works and why |
 | [Security](docs/security.md) | Threat model and known limits |

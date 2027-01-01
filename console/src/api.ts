@@ -92,7 +92,7 @@ export interface Service {
   /** Present while the source differs from the live revision and no reviewer has decided about it. */
   drift?: { catalog: string; tools: string[]; since: string };
   /** A reviewer's last decision to keep the live revision over what the source said then. */
-  kept_over?: { catalog: string; live: string; by: string; at: string; note: string };
+  kept_over?: { catalog: string; live: string; by: string; at: string; note: string; how?: string; carried_to?: string };
   live: null | {
     id: string;
     number: number;

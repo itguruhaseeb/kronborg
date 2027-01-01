@@ -2350,3 +2350,209 @@ async fn a_credential_is_never_seen_half_changed() {
     assert!(stored > 10 && pages > 10, "the readers kept up with the changes: {stored} and {pages}");
     assert_eq!(g.app.db.credential_seen(&svc).await.unwrap().unwrap().version, 80);
 }
+
+// ---------- A decision goes over to a revision that is the same, and to no other ----------
+
+/// A service whose source says version 2, and a reviewer who decided against that while the first
+/// revision was live: by rejecting the revision that held it, or by keeping the live one.
+async fn decided_against_version_2(g: &Gateway, keep: bool) -> (String, String, Value) {
+    let (svc, key) = quarantined(g).await;
+    if keep {
+        g.api("POST", &format!("/services/{svc}/revisions"), json!({ "spec": v1_plus() })).await.ok();
+        let c = shown(g, &svc).await["drift"]["catalog"].clone();
+        g.api("POST", &format!("/services/{svc}/keep-live"), json!({ "catalog": c, "note": "not before the audit" })).await.ok();
+        let id = waiting(g).await["id"].as_str().unwrap().to_string();
+        g.api("POST", &format!("/revisions/{id}/reject"), json!({})).await.ok();
+    } else {
+        let id = waiting(g).await["id"].as_str().unwrap().to_string();
+        g.api("POST", &format!("/revisions/{id}/reject"), json!({ "note": "not before the audit" })).await.ok();
+    }
+    let s = shown(g, &svc).await;
+    assert!(s["drift"].is_null() && g.tools(&key).await.contains(&"shop_getOrder".to_string()), "{s}");
+    let k = s["kept_over"].clone();
+    assert_eq!(
+        (k["by"].clone(), k["live"].clone(), k["carried_to"].clone()),
+        (json!("operator:bootstrap"), s["live_revision"].clone(), Value::Null),
+        "{s}"
+    );
+    assert_eq!(k["how"], if keep { Value::Null } else { json!("rejected") }, "{s}");
+    (svc, key, k)
+}
+
+/// A copy of the live revision, made by another operator, waiting for review.
+async fn copy_of_live(g: &Gateway, svc: &str, by: &str) -> String {
+    let r = g.api_as(by, "POST", &format!("/services/{svc}/edit"), json!({})).await.ok();
+    r["revision"].as_str().or(r["id"].as_str()).unwrap_or_else(|| panic!("{r}")).to_string()
+}
+
+/// Whether the source's version 2 counts as decided now: nothing is recorded after a check, and the tool is served.
+async fn still_decided(g: &Gateway, svc: &str, key: &str) -> bool {
+    g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+    shown(g, svc).await["drift"].is_null() && g.tools(key).await.contains(&"shop_getOrder".to_string())
+}
+
+async fn a_decision_goes_over_to_the_same_revision(keep: bool) {
+    let g = start().await;
+    let (svc, key, k) = decided_against_version_2(&g, keep).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let copy = copy_of_live(&g, &svc, &pat).await;
+    g.approve(&copy).await.ok();
+    let s = shown(&g, &svc).await;
+    assert_eq!(s["live_revision"], json!(copy), "{s}");
+    let over = s["kept_over"].clone();
+    // It is the same decision: the same person, the same time, made against the same revision. Only where it holds is new.
+    assert_eq!(over["carried_to"], json!(copy), "{s}");
+    assert_eq!(
+        (&over["by"], &over["at"], &over["live"], &over["catalog"], &over["note"]),
+        (&k["by"], &k["at"], &k["live"], &k["catalog"], &k["note"]),
+        "{s}"
+    );
+    assert!(still_decided(&g, &svc, &key).await);
+    // The record of the approval says that an earlier decision was taken over, and whose it was.
+    let approvals = g.api("GET", "/audit?action=revision.approve", Value::Null).await.ok();
+    let taken = approvals
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["detail"]["decision_taken_over"].is_object())
+        .unwrap_or_else(|| panic!("{approvals}"));
+    let d = &taken["detail"]["decision_taken_over"];
+    assert_eq!((&d["by"], &d["at"], &d["made_against"], &d["catalog"]), (&k["by"], &k["at"], &k["live"], &k["catalog"]), "{taken}");
+    assert_eq!(d["how"], if keep { "kept" } else { "rejected" });
+    // A second copy takes it over again, and a change at the source that nobody decided about is still found.
+    let again = copy_of_live(&g, &svc, &pat).await;
+    g.approve(&again).await.ok();
+    assert_eq!(shown(&g, &svc).await["kept_over"]["carried_to"], json!(again));
+    assert!(still_decided(&g, &svc, &key).await);
+    // The decision names the content it was about. Had the source said something else then, what it says now would be found.
+    g.app.db.modify_watch(&svc, |w| w.kept_over.as_mut().map(|k| k.catalog = "sha256:another".into()).is_some()).await.unwrap();
+    assert!(!still_decided(&g, &svc, &key).await, "the decision was about one change and no other");
+}
+
+#[tokio::test]
+async fn a_rejection_goes_over_to_the_same_revision() {
+    a_decision_goes_over_to_the_same_revision(false).await;
+}
+
+#[tokio::test]
+async fn a_decision_to_keep_goes_over_to_the_same_revision() {
+    a_decision_goes_over_to_the_same_revision(true).await;
+}
+
+/// What makes the next live revision another one, so that the decision ends and the change is found again.
+async fn a_decision_ends_with(what: &str) {
+    let g = start().await;
+    let (svc, key, _) = decided_against_version_2(&g, what == "kept and other tools").await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let next = match what {
+        "other tools" | "kept and other tools" => {
+            let mut s = demo::spec(1);
+            s["paths"]["/orders"]["get"]["summary"] = "List the orders, said another way".into();
+            g.api_as(&pat, "POST", &format!("/services/{svc}/revisions"), json!({ "spec": s.to_string() })).await.ok()["revision"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+        "a reviewer's setting" => {
+            let copy = copy_of_live(&g, &svc, &pat).await;
+            g.api_as(&pat, "PATCH", &format!("/revisions/{copy}"), json!({ "overrides": { "getOrder": { "risk": "write" } } })).await.ok();
+            copy
+        }
+        "another address" => {
+            let other = g.demo_url.replace("127.0.0.1", "localhost");
+            assert_ne!(other, g.demo_url);
+            let body = json!({ "spec": demo::spec(1).to_string(), "base_url": other });
+            g.api_as(&pat, "POST", &format!("/services/{svc}/revisions"), body).await.ok()["revision"].as_str().unwrap().to_string()
+        }
+        "the credential sent another way" => {
+            g.api(
+                "PUT",
+                &format!("/services/{svc}/credential"),
+                json!({ "auth": { "type": "header", "name": "X-Other-Key" }, "secret": demo::API_KEY }),
+            )
+            .await
+            .ok();
+            copy_of_live(&g, &svc, &pat).await
+        }
+        "the decider's own copy" => {
+            let me = g.api("POST", &format!("/services/{svc}/edit"), json!({})).await.ok();
+            let id = me["revision"].as_str().or(me["id"].as_str()).unwrap().to_string();
+            let ben = operator(&g, "ben", &["reviewer"]).await;
+            assert_eq!(approve_as(&g, &ben, &id).await, 200);
+            id
+        }
+        "a decision that 0.1 stored" => {
+            g.app.db.modify_watch(&svc, |w| w.kept_over.as_mut().map(|k| (k.content.clear(), k.auth = None)).is_some()).await.unwrap();
+            copy_of_live(&g, &svc, &pat).await
+        }
+        _ => unreachable!(),
+    };
+    if what != "the decider's own copy" {
+        g.approve(&next).await.ok();
+    }
+    let s = shown(&g, &svc).await;
+    assert_eq!(s["live_revision"], json!(next), "{s}");
+    assert!(s["kept_over"].is_null(), "{what}: {s}");
+    let approvals = g.api("GET", "/audit?action=revision.approve", Value::Null).await.ok();
+    assert!(!approvals.to_string().contains("decision_taken_over"), "{what}: {approvals}");
+    // Nothing is decided about the change against what is live now, so it is found again and the tool is withheld.
+    if what != "the credential sent another way" {
+        assert!(!still_decided(&g, &svc, &key).await, "{what}");
+        assert!(shown(&g, &svc).await["drift"].is_object(), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_decision_ends_with_other_tools() {
+    a_decision_ends_with("other tools").await;
+    a_decision_ends_with("kept and other tools").await;
+}
+
+#[tokio::test]
+async fn a_decision_ends_with_a_reviewers_setting() {
+    a_decision_ends_with("a reviewer's setting").await;
+}
+
+#[tokio::test]
+async fn a_decision_ends_with_another_address() {
+    a_decision_ends_with("another address").await;
+}
+
+#[tokio::test]
+async fn a_decision_ends_when_the_credential_is_sent_another_way() {
+    a_decision_ends_with("the credential sent another way").await;
+}
+
+#[tokio::test]
+async fn a_decision_does_not_go_over_to_the_deciders_own_revision() {
+    a_decision_ends_with("the decider's own copy").await;
+}
+
+#[tokio::test]
+async fn a_decision_that_0_1_stored_holds_for_its_revision_only() {
+    a_decision_ends_with("a decision that 0.1 stored").await;
+}
+
+/// Back to the first content by way of another: the decision ended with the revision in between and does not return.
+#[tokio::test]
+async fn a_decision_does_not_return_after_another_revision_was_live() {
+    let g = start().await;
+    let (svc, key, _) = decided_against_version_2(&g, false).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let upload = |spec: Value| {
+        let (g, svc, pat) = (&g, svc.clone(), pat.clone());
+        async move {
+            g.api_as(&pat, "POST", &format!("/services/{svc}/revisions"), json!({ "spec": spec.to_string() })).await.ok()["revision"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let mut b = demo::spec(1);
+    b["paths"]["/orders"]["get"]["summary"] = "List the orders, said another way".into();
+    g.approve(&upload(b).await).await.ok();
+    assert!(shown(&g, &svc).await["kept_over"].is_null());
+    g.approve(&upload(demo::spec(1)).await).await.ok();
+    assert!(shown(&g, &svc).await["kept_over"].is_null());
+    assert!(!still_decided(&g, &svc, &key).await);
+}
