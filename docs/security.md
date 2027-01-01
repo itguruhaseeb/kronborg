@@ -52,3 +52,28 @@ Version 0.1 does not have:
 - An independent security audit.
 
 Rate limits use fixed windows, so a caller can briefly reach twice the limit across a boundary. All callers of a public server without a credential share one limit.
+
+## Security releases
+
+What a security release fixed is written up here once the fixed version is published. Only the latest release gets fixes, so the advice is always to upgrade.
+
+### 0.1.1, 1 January 2027
+
+Fixes four ways in which version 0.1.0 let a person's decision be avoided or misled, and two smaller gaps. A review that the project runs on its own work found them, not a report from outside. We know of no case where any was used. If you run 0.1.0, upgrade: there is nothing to run, and [the changelog](../CHANGELOG.md) says what the first start does with a 0.1.0 database.
+
+| In 0.1.0 | Since 0.1.1 |
+|---|---|
+| **Confirmation.** The question for a person showed a long or large call shortened and did not say so. A person could confirm a call without having seen all of its arguments, and text in an argument could imitate the lines of the question. | Every argument is on a line of its own under the name of its field, with control and invisible characters written out. When a call is too large to show whole, the first line says so and the question names what is shortened or left out. |
+| **Declared previews.** A definition could declare a preview form of an operation with `x-effect`, and calls in that form were then not confirmed, though no reviewer had accepted the preview. | A preview counts only after a reviewer accepted it by name. Until then a call in preview form is confirmed like any other. |
+| **Two-person review.** Whoever chose the address that a definition is read from, or the address of an MCP server, was not counted as an author of what was read there. One person could point a service at content of their own and approve it. | Whoever chose the address, and whoever asked for the check that found a change, count as authors and cannot approve it. |
+| **Quarantine.** With quarantine on, changed tools came back into service when someone uploaded, approved or rejected another definition, without a reviewer having decided about the change. | Quarantine ends only when a reviewer decides about the change at the source. While tools are withheld, the setting cannot be switched off and the source cannot be pointed elsewhere. |
+| A live MCP server was not checked for changes while a revision with another address waited for review. | The check always compares the source with the live revision at its address. |
+| Some kinds of invisible text in descriptions were not reported. | Variation selectors, filler and blank characters and further format marks are found. |
+
+If you relied on two-person review under 0.1.0, look in the audit log for the three ways in which one person could choose an address and later approve what a check found there:
+
+- a `service.create` record that registered a service with a source address,
+- a `service.update` record that changed a source address,
+- a `revision.create` record that submitted a revision with the address of an MCP server,
+
+each followed by a `revision.approve` record by the same person, for a revision of that service that a check raised (its origin is `drift`). Such a pair is what the rule should have refused.

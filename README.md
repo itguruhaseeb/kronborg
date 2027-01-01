@@ -178,15 +178,15 @@ Kronborg is free to use, and one person maintains it. If it is useful to you, yo
 
 ## Citing
 
-Use GitHub's "Cite this repository" button or [CITATION.cff](CITATION.cff). Every release is archived at Zenodo: [10.5281/zenodo.25641310](https://doi.org/10.5281/zenodo.25641310) is version 0.1.0, and [10.5281/zenodo.25641309](https://doi.org/10.5281/zenodo.25641309) always leads to the latest version. Each [specification](standards/README.md) has its own citation at its end.
+Use GitHub's "Cite this repository" button or [CITATION.cff](CITATION.cff). Every release is archived at Zenodo: [10.5281/zenodo.25859665](https://doi.org/10.5281/zenodo.25859665) is version 0.1.1, and [10.5281/zenodo.25641309](https://doi.org/10.5281/zenodo.25641309) always leads to the latest version. `CITATION.cff` lists the DOI of each version. Each [specification](standards/README.md) has its own citation at its end.
 
 ```bibtex
 @software{kronborg,
   author  = {Mohammed Afsar, Haseeb},
   title   = {Kronborg: a governed gateway from organizational APIs to Model Context Protocol servers},
-  year    = {2026},
-  version = {0.1.0},
-  doi     = {10.5281/zenodo.25641310},
+  year    = {2027},
+  version = {0.1.1},
+  doi     = {10.5281/zenodo.25859665},
   url     = {https://github.com/itguruhaseeb/kronborg}
 }
 ```
