@@ -15,6 +15,24 @@ export interface Me {
   two_person_review: boolean;
   issuers: string[];
   operator_issuer?: string | null;
+  /** True where the person signed in through the company's provider and not with a token. */
+  through_provider?: boolean;
+  /** What the console repeats in a header of each changing request of such a session. */
+  console?: string | null;
+}
+/** What the sign-in page offers. */
+export interface SignInOptions {
+  provider: boolean;
+  issuer: string | null;
+  tokens: boolean;
+}
+export interface OpenSession {
+  person: string;
+  issuer: string;
+  subject: string;
+  roles: Role[];
+  since: string;
+  until: string;
 }
 export interface Finding {
   severity: "info" | "warning" | "high";
@@ -379,8 +397,14 @@ export class ApiError extends Error {
   }
 }
 
+/** What shows the gateway that a request comes from this console. A session from the company's sign-in has a value of its own. */
+let fromConsole = "1";
+export function sentFromConsole(value: string | null | undefined) {
+  fromConsole = value || "1";
+}
+
 export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = { "X-Kronborg-Console": "1" };
+  const headers: Record<string, string> = { "X-Kronborg-Console": fromConsole };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let r: Response;
   try {

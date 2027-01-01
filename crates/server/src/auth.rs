@@ -50,13 +50,39 @@ pub struct Oidc {
     cache: Mutex<HashMap<String, IssuerKeys>>,
     /// One reading of an issuer's keys at a time. Whoever else needs one waits for its result.
     reading: HashMap<String, tokio::sync::Mutex<()>>,
+    /// Discovery documents, each with the time it was read.
+    documents: Mutex<HashMap<String, (Instant, Value)>>,
 }
 
 impl Oidc {
     pub fn new(config: &Config, egress: Egress) -> Self {
         let issuers: Vec<String> = config.issuers().map(String::from).collect();
         let reading = issuers.iter().map(|i| (i.clone(), tokio::sync::Mutex::new(()))).collect();
-        Self { issuers, egress, cache: Mutex::new(HashMap::new()), reading }
+        Self { issuers, egress, cache: Mutex::new(HashMap::new()), reading, documents: Mutex::new(HashMap::new()) }
+    }
+
+    /// A trusted issuer's discovery document. One that was read in the last ten minutes is used again.
+    /// When the issuer does not answer, the last one read is used however old it is, and `None` says
+    /// that there is none.
+    pub async fn metadata(&self, issuer: &str) -> Option<Value> {
+        if !self.issuers.iter().any(|i| i == issuer) {
+            return None;
+        }
+        let kept = |fresh: bool| {
+            let d = self.documents.lock().expect("no code panics while holding this lock");
+            d.get(issuer).filter(|(at, _)| !fresh || at.elapsed() < Duration::from_secs(600)).map(|(_, v)| v.clone())
+        };
+        if let Some(v) = kept(true) {
+            return Some(v);
+        }
+        let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
+        match tokio::time::timeout(Duration::from_secs(10), self.get_json(&url)).await {
+            Ok(Ok(v)) if v["issuer"].as_str() == Some(issuer) => {
+                self.documents.lock().expect("no code panics while holding this lock").insert(issuer.into(), (Instant::now(), v.clone()));
+                Some(v)
+            }
+            _ => kept(false),
+        }
     }
 
     async fn get_json(&self, url: &str) -> anyhow::Result<Value> {
@@ -330,6 +356,8 @@ fn groups(v: &Value) -> Vec<String> {
 pub struct Operator {
     pub label: String,
     pub roles: Vec<Role>,
+    /// True where this request came with a console session that the person got by signing in through the provider.
+    pub through_provider: bool,
 }
 
 impl Operator {
@@ -343,7 +371,7 @@ pub async fn operator(cfg: &Config, oidc: &Oidc, snap: &Snapshot, token: &str) -
     if token.starts_with("kbo_") {
         return match snap.credentials.get(&token_hash(token)).filter(|c| c.active()) {
             Some(Credential { name, holder: Holder::Operator { roles }, .. }) => {
-                Ok(Operator { label: format!("operator:{name}"), roles: roles.clone() })
+                Ok(Operator { label: format!("operator:{name}"), roles: roles.clone(), through_provider: false })
             }
             _ => Err(AuthError::Invalid("the operator token is unknown, expired or revoked".into())),
         };
@@ -360,8 +388,40 @@ pub async fn operator(cfg: &Config, oidc: &Oidc, snap: &Snapshot, token: &str) -
             ));
         }
     }
+    let roles = roles_of(cfg, &claims);
+    if roles.is_empty() {
+        return Err(AuthError::Invalid("the token carries no Kronborg role".into()));
+    }
+    Ok(Operator { label: self::names(cfg, "user", issuer, sub).swap_remove(0), roles, through_provider: false })
+}
+
+/// The name a person of an issuer is known by in rules and records.
+pub fn user_label(cfg: &Config, issuer: &str, subject: &str) -> String {
+    names(cfg, "user", issuer, subject).swap_remove(0)
+}
+
+/// The console roles that a person's groups give, as the claims of a token of the operator issuer name them.
+///
+/// Where `KRONBORG_ROLE_GROUPS` names the group of each role, only those groups count, each by its
+/// exact name, and a group that is merely called `<prefix><role>` gives nothing.
+pub fn roles_of(cfg: &Config, claims: &Value) -> Vec<Role> {
     let names = groups(&claims[&cfg.oidc_groups_claim]);
-    let roles: Vec<Role> = [
+    // The settings were checked at start. Should they not be readable here, nobody gets a role.
+    let named = match cfg.role_groups() {
+        Ok(n) if n.is_empty() => None,
+        Ok(n) => Some(n),
+        Err(_) => Some(Vec::new()),
+    };
+    if let Some(named) = named {
+        let mut roles: Vec<Role> = Vec::new();
+        for (role, group) in named {
+            if names.contains(&group) && !roles.contains(&role) {
+                roles.push(role);
+            }
+        }
+        return roles;
+    }
+    [
         (Role::Admin, "admin"),
         (Role::Approver, "approver"),
         (Role::Publisher, "publisher"),
@@ -371,11 +431,7 @@ pub async fn operator(cfg: &Config, oidc: &Oidc, snap: &Snapshot, token: &str) -
     .into_iter()
     .filter(|(_, n)| names.contains(&format!("{}{n}", cfg.role_group_prefix)))
     .map(|(r, _)| r)
-    .collect();
-    if roles.is_empty() {
-        return Err(AuthError::Invalid("the token carries no Kronborg role".into()));
-    }
-    Ok(Operator { label: self::names(cfg, "user", issuer, sub).swap_remove(0), roles })
+    .collect()
 }
 
 #[cfg(test)]

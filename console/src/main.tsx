@@ -6,19 +6,47 @@ import { Agents, StopBanner, useStop } from "./agents";
 import { ApprovalPage, Approvals } from "./approvals";
 import { UndoPage } from "./undo";
 import { Models } from "./models";
-import { type Me, api } from "./api";
+import { type Me, type SignInOptions, api, sentFromConsole } from "./api";
 import { Home } from "./overview";
 import { RevisionPage, Reviews } from "./review";
 import { Runs } from "./runs";
 import { ServerPage, Servers } from "./servers";
 import { ServicePage, Services } from "./services";
-import { Notifications } from "./settings";
+import { Notifications, SignInSettings } from "./settings";
 import "./style.css";
 import { Field, Problem, useAction, useTables } from "./ui";
 
+/** Why a sign-in through the company's provider brought the person back here without a session. */
+const NOT_SIGNED_IN: Record<string, string> = {
+  "no-role": "Your company's sign-in knows you, but your account has no role in this console. Ask an administrator of the gateway to add you to a group that gives one.",
+  refused: "The sign-in was not accepted. Try again. If it happens again, the gateway's log says why.",
+  expired: "The sign-in took longer than ten minutes, or was started in another browser. Try again.",
+  provider: "Your company's sign-in did not let you in.",
+  unreachable: "Your company's sign-in could not be reached. Try again in a moment.",
+};
+
 function SignIn({ onDone }: { onDone: () => void }) {
   const [token, setToken] = useState("");
+  const [options, setOptions] = useState<SignInOptions | null>(null);
+  const [came] = useState(() => new URLSearchParams(location.search).get("signin") ?? "");
   const { busy, error, run } = useAction();
+  useEffect(() => {
+    api<SignInOptions>("GET", "/session/options").then(setOptions, () => setOptions({ provider: false, issuer: null, tokens: true }));
+    // The word in the address has been read. A reload does not show its sentence again.
+    if (came) history.replaceState(null, "", `/${location.hash}`);
+  }, [came]);
+  if (!options) return null;
+  const form = (
+    <>
+      <Field label="Operator token">
+        <input type="password" autoComplete="current-password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="kbo_…" required autoFocus={!options.provider} />
+      </Field>
+      <Problem text={error} />
+      <button type="submit" className={options.provider ? "" : "primary"} disabled={busy}>
+        Sign in{options.provider ? " with the token" : ""}
+      </button>
+    </>
+  );
   return (
     <div className="signin">
       <form
@@ -30,14 +58,31 @@ function SignIn({ onDone }: { onDone: () => void }) {
         <img src="/logo.svg" alt="" width="52" height="52" />
         <h1>Kronborg</h1>
         <p className="motto">Nothing passes undeclared.</p>
-        <p className="note">Sign in with an operator token. The first one is printed in the gateway's log when it starts with an empty database.</p>
-        <Field label="Operator token">
-          <input type="password" autoComplete="current-password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="kbo_…" required autoFocus />
-        </Field>
-        <Problem text={error} />
-        <button type="submit" className="primary" disabled={busy}>
-          Sign in
-        </button>
+        {NOT_SIGNED_IN[came] && (
+          <p className="notice bad" role="alert">
+            {NOT_SIGNED_IN[came]}
+          </p>
+        )}
+        {options.provider ? (
+          <>
+            <a className="button primary" href={`/api/session/start?return_to=${encodeURIComponent(`/${location.hash || "#/"}`)}`}>
+              Sign in with your company account
+            </a>
+            <p className="note">
+              You sign in at <span className="mono">{options.issuer}</span> and come back here.
+            </p>
+            <details>
+              <summary>{options.tokens ? "Sign in with an operator token" : "Operator tokens are switched off"}</summary>
+              {!options.tokens && <p className="note">Only the emergency token is still taken, for the day the company's sign-in does not work. Each use of it is in the audit log.</p>}
+              {form}
+            </details>
+          </>
+        ) : (
+          <>
+            <p className="note">Sign in with an operator token. The first one is printed in the gateway's log when it starts with an empty database.</p>
+            {form}
+          </>
+        )}
       </form>
     </div>
   );
@@ -78,6 +123,7 @@ const MENU: { group?: string; entries: [path: string, label: string, roles?: str
     group: "Settings",
     entries: [
       ["operators", "Operators", ["none"]],
+      ["sign-in", "Sign-in", ["none"]],
       ["notifications", "Notifications"],
     ],
   },
@@ -92,7 +138,13 @@ function App() {
   // On a phone the menu is folded away under a button, so that a page begins at the top of the screen.
   const [menu, setMenu] = useState(false);
   const load = useCallback(() => {
-    api<Me>("GET", "/me").then(setMe, () => setMe(null));
+    api<Me>("GET", "/me").then(
+      (m) => {
+        sentFromConsole(m.console);
+        setMe(m);
+      },
+      () => setMe(null),
+    );
   }, []);
   useEffect(() => {
     load();
@@ -138,6 +190,7 @@ function App() {
     if (section === "models") return <Models key={id ?? "routes"} me={me} view={id === "providers" ? "providers" : "routes"} />;
     if (section === "operators") return <Operators />;
     if (section === "notifications") return <Notifications me={me} />;
+    if (section === "sign-in") return <SignInSettings me={me} />;
     // A link can carry the words to search for, as in #/audit/service.credential.
     if (section === "audit") return <Audit key={id ?? ""} search={decodeURIComponent(id ?? "")} />;
     return <Home me={me} />;
@@ -194,8 +247,11 @@ function App() {
               type="button"
               className="quiet"
               onClick={async () => {
-                await api("DELETE", "/session");
-                setMe(null);
+                const out = await api<{ provider: string | null } | null>("DELETE", "/session");
+                sentFromConsole(null);
+                // The company's sign-in ends its own session too, where it has an address for that, and sends the browser back.
+                if (out?.provider) location.assign(out.provider);
+                else setMe(null);
               }}
             >
               Sign out

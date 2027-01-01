@@ -68,6 +68,8 @@ key=$(scripts/demo.py --token "$(sed -n 's/^KRONBORG_BOOTSTRAP_TOKEN=//p' .env)"
 echo "Agent key: $key"
 ```
 
+Keep the bootstrap token: if your team later signs in through the company's provider and switches operator tokens off, it is the [emergency token](docs/sign-in.md#the-emergency-token), the one that still works when the provider does not.
+
 The sample API has two addresses here. The gateway reaches it inside Docker's network at the first one, and the script reaches it from your machine at the second. The same program also answers as a mock model provider, so nothing here calls a real model.
 
 The console now shows two agents, two MCP servers, a model route and six runs of the agents, and four of their calls already wait under **Approvals**.
@@ -190,6 +192,7 @@ Where Kronborg stands today, and what it does not promise, is said [above](#why-
 | [Deployment](docs/deployment.md) | Docker, Compose, Kubernetes, scaling, backup, monitoring |
 | [Configuration](docs/configuration.md) | Every setting |
 | [Sign-in and OAuth](docs/authentication.md) | API keys, OpenID Connect, roles |
+| [Sign-in to the console](docs/sign-in.md) | People sign in with their company account: Keycloak, Microsoft Entra ID, Okta |
 | [Management API](docs/api.md) | Automate everything the console does |
 | [Architecture](docs/architecture.md) | How it works and why |
 | [Security](docs/security.md) | Threat model and known limits |

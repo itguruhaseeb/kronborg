@@ -10,7 +10,16 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/me` | any | Who the token belongs to, and which issuers are trusted (`issuers`, `operator_issuer`) |
+| `GET /api/me` | any | Who the token belongs to, and which issuers are trusted (`issuers`, `operator_issuer`). `through_provider` says whether the request came with a console session from [your provider](sign-in.md) |
+| `GET /api/session/options` | none | What the console's sign-in page offers: `provider`, `issuer`, and `tokens`, which is false while operator tokens are switched off |
+| `GET /api/session/start?return_to=` | none | Sends the browser to the provider. `return_to` is a console address such as `/#/approvals`; anything else leads to the first page |
+| `GET /api/session/callback` | none | Where the provider sends the browser back. Gives the session cookie, or leads to the sign-in page with the reason |
+| `DELETE /api/session` | none | Signs the browser out. Answers `provider` with the provider's own sign-out address, where it publishes one |
+| `GET /api/sessions` | admin | The open console sessions from the provider: `person`, `issuer`, `subject`, `roles`, `since`, `until` |
+| `POST /api/sessions/end` | admin | Ends every session of `person`, such as `user:alice`. Answers `ended` with their number |
+| `GET /api/settings/operator-tokens` | admin | Whether operator tokens are taken (`allowed`), the `emergency` token that works now (name, first characters, when it was made; never the token), and `kept_on_at_start` |
+| `PUT /api/settings/operator-tokens` | admin | `{"allowed": false}` [switches operator tokens off](sign-in.md#switching-operator-tokens-off), except the emergency token. 403 unless the request comes with a console session from the provider. 409 while there is no emergency token that works, or while the gateway runs with `KRONBORG_OPERATOR_TOKENS_ON`. `{"allowed": true}` takes them again |
+| `POST /api/settings/operator-tokens/emergency` | admin | Issues a new [emergency token](sign-in.md#the-emergency-token) and revokes the one before it. The answer has the `token`, once, its `name`, and the names it `replaces` |
 | `GET /api/overview` | any | The figures of the console's first page. Under `waiting`, what waits for a person: `approvals` and `reviews`. Under `active`, who called a tool or a model in the last 24 hours: `callers`, `agents`, and `busiest`, the five who called most. Under `stopped`, what the gateway itself stopped in that time, [by reason](#shapes), the most frequent first. Under `today`, what the UTC day cost so far: `tokens`, `cost_micro`, `requests` and `resets_in_seconds`. Under `hours`, the tool calls of the last 24 hours by hour and `outcome`, each with `stopped`, which is true where the gateway stopped the call. Beside them the totals of what is in service |
 | `POST /api/compile` | publisher | Compiles a definition without storing it |
 | `GET /api/services` | any | Lists services |
@@ -50,7 +59,7 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `GET /api/notifications` | any | Where notices about waiting calls go. `approvals.configured` says whether an address is set, and if so `format` (`generic` or `slack`), `host`, `signed`, and `refused` with the reason where the network rules do not let the gateway call that address. The address itself is never shown, because it can be a secret |
 | `POST /api/notifications/test` | admin | Sends one test notice there and answers `delivered`, and `problem` where it failed. Nothing is retried. 400 when no address is set |
 | `GET /api/operators`, `POST /api/operators` | admin | Operators, each with its `roles`. The response to creating one shows its token once |
-| `DELETE /api/credentials/{id}` | admin | Revokes a key or operator token |
+| `DELETE /api/credentials/{id}` | admin | Revokes a key or operator token. 409 for the last administrator token, and for the emergency token while operator tokens are switched off |
 | `GET /api/audit` | auditor | Audit records, newest first. Filters: `kind`, `outcome`, `q`, `before`, `limit`. `outcome` takes one outcome, or several with commas between them, and anything else there is a 400 and never read as no filter. For the next page, pass the `at` of the last record as `before`. A page never ends between records of the same time, so it can be a little longer than `limit` |
 | `GET /api/audit/verify` | auditor | Checks every signature |
 | `GET /api/agents/{id}/uses` | any | What the agent may use, by the rules that serve its requests: under `servers` the tools on each MCP server that admits it, each with `risk`, `effect` and whether a person is asked first (`asks_first`), and for the server who that person is (`asks`: `client`, `inbox` or `client_or_inbox`); under `routes` the models on each model route; under `turned_off` the servers and routes that have a rule for it and are turned off. For auditors and approvers also `runs`, its newest five [runs](governance.md#runs) |

@@ -104,6 +104,7 @@ pub async fn build(cfg: Config) -> anyhow::Result<(App, tokio::task::JoinHandle<
     let egress =
         Egress::with_proxy(cfg.egress_allow.iter().flatten().copied().collect(), cfg.egress_proxy.as_deref().filter(|p| !p.is_empty()))?;
     let app = App::new(cfg, db, keys, audit, egress).await?;
+    crate::signin::at_start(&app).await?;
     tokio::spawn(registry::background(app.clone()));
     Ok((app, writer))
 }
@@ -161,7 +162,10 @@ async fn ready(State(app): State<App>) -> Response {
 async fn metrics(State(app): State<App>, req: axum::extract::Request) -> Response {
     if !app.config.public_metrics {
         let ok = match crate::auth::bearer(req.headers()) {
-            Some(t) => crate::auth::operator(&app.config, &app.oidc, &app.snap(), t).await.is_ok(),
+            Some(t) => {
+                crate::signin::token_allowed(&app, t, req.method(), "/metrics").await.is_ok()
+                    && crate::auth::operator(&app.config, &app.oidc, &app.snap(), t).await.is_ok()
+            }
             None => false,
         };
         if !ok {
