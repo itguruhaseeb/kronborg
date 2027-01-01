@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::crypto::token_hash;
 use crate::domain::*;
 use crate::egress::{Egress, read_capped};
-use crate::state::{Caller, Snapshot};
+use crate::state::{Caller, Person, Snapshot};
 use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde_json::Value;
@@ -299,6 +299,7 @@ pub async fn caller_at(
             subjects: vec![format!("agent:{}", consumer.id), format!("consumer:{}", consumer.id), "authenticated".into(), "public".into()],
             daily_quota: consumer.daily_quota,
             key: Some(key.clone()),
+            person: None,
         });
     }
     let base = cfg.public_url();
@@ -315,7 +316,8 @@ pub async fn caller_at(
     let label = subjects[0].clone();
     subjects.extend(["authenticated".into(), "public".into()]);
     subjects.extend(groups(&claims[&cfg.oidc_groups_claim]).iter().flat_map(|g| names(cfg, "group", issuer, g)));
-    Ok(Caller { label, subjects, daily_quota: 0, key: None })
+    let person = Person::new(issuer, sub, claims["exp"].as_i64().unwrap_or_default(), token);
+    Ok(Caller { label, subjects, daily_quota: 0, key: None, person: Some(person) })
 }
 
 /// Group names may contain spaces, so a lone string is one group.

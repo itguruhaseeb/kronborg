@@ -2,6 +2,7 @@
 
 use kronborg_compiler::{Catalog, CatalogDiff, DataClass, Risk, Severity, Tool};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub fn now() -> String {
@@ -43,6 +44,52 @@ pub enum UpstreamAuth {
     },
 }
 
+/// Whose identity the upstream sees. A service without one calls with the stored credential for
+/// every caller.
+///
+/// It is a field of its own beside `auth`, and not one more way of `auth`, because a service is
+/// stored as one document: a replica of an older version could not read a way it does not know and
+/// would stop serving at all, while a field it does not know it only leaves out. Such a replica
+/// then calls without a credential, because `auth` is `none` wherever this is set, and the API
+/// refuses it. It never falls back to an identity that every caller shares.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UpstreamIdentity {
+    Known(PerCaller),
+    /// A mode, or a setting of a mode, that this version does not know. It is kept as it is
+    /// written, and a service that has it is not called by this version.
+    Later(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PerCaller {
+    /// OAuth 2.0 Token Exchange, RFC 8693. The caller's own token is exchanged at the identity
+    /// provider for one that the API takes. The stored secret is the client secret.
+    TokenExchange {
+        token_url: String,
+        client_id: String,
+        /// The issuer whose tokens are exchanged. A token of any other issuer is not sent anywhere.
+        /// It may be left out when it is set: the gateway fills in the one issuer it trusts.
+        #[serde(default)]
+        issuer: String,
+        #[serde(default)]
+        audience: String,
+        #[serde(default)]
+        scope: String,
+    },
+}
+
+impl UpstreamIdentity {
+    /// The name of the mode, for pages and records.
+    pub fn mode(&self) -> &str {
+        match self {
+            Self::Known(PerCaller::TokenExchange { .. }) => "token_exchange",
+            Self::Later(v) => v["mode"].as_str().unwrap_or("unknown"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServiceSettings {
@@ -73,6 +120,9 @@ pub struct Service {
     pub source_url: String,
     #[serde(default)]
     pub auth: UpstreamAuth,
+    /// Set where each caller is seen by the API as themselves. `auth` is `none` then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<UpstreamIdentity>,
     #[serde(default)]
     pub settings: ServiceSettings,
     #[serde(default)]
@@ -344,6 +394,8 @@ pub struct CredentialSeen {
     pub version: i64,
     /// How the secret is sent, with the settings that are no secret.
     pub auth: UpstreamAuth,
+    /// Whose identity the API sees, where that is each caller's own.
+    pub identity: Option<UpstreamIdentity>,
     /// The host the stored secret is bound to and the time in its row, where one is stored. A
     /// replica of version 0.1 changes the credential without raising the number, and the time
     /// shows that.
@@ -354,8 +406,13 @@ pub struct CredentialSeen {
 }
 
 impl CredentialSeen {
+    /// A service where every caller shares the credential has the hash it had before there was a
+    /// choice, so an approval given by an older version still names it.
     pub fn hash(&self) -> String {
-        let v = serde_json::json!([self.version, self.auth, self.stored]);
+        let v = match &self.identity {
+            None => serde_json::json!([self.version, self.auth, self.stored]),
+            Some(i) => serde_json::json!([self.version, self.auth, self.stored, i]),
+        };
         crate::crypto::token_hash(&kronborg_compiler::canonical(&v))
     }
 

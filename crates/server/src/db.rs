@@ -13,6 +13,8 @@ pub struct CredentialWrite<'a> {
     pub secret: Option<(&'a str, &'a str)>,
     /// How the secret is sent from now on.
     pub auth: &'a UpstreamAuth,
+    /// Whose identity the API sees from now on. `None` is the shared credential.
+    pub identity: Option<&'a UpstreamIdentity>,
     /// Who makes the change.
     pub by: &'a str,
     /// Change nothing if the service has a live revision at the moment of the write.
@@ -625,6 +627,7 @@ impl Db {
             let before: String = row.context("the service is gone")?.try_get("doc")?;
             let mut svc: Service = serde_json::from_str(&before).context("a stored document cannot be read")?;
             svc.auth = w.auth.clone();
+            svc.identity = w.identity.cloned();
             let after = text(&svc);
             if after != before {
                 let q = "UPDATE services SET doc = $1 WHERE id = $2 AND doc = $3";
@@ -668,6 +671,7 @@ impl Db {
         Ok(Some(CredentialSeen {
             version: row.try_get::<Option<i64>, _>("n")?.unwrap_or(0),
             auth: service.auth,
+            identity: service.identity,
             stored,
             noted: watch.and_then(|w| w.credential),
         }))

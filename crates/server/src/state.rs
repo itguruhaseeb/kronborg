@@ -409,6 +409,39 @@ pub struct Caller {
     pub daily_quota: u64,
     /// The id of the agent's key that the request came with. A person who signed in has none.
     pub key: Option<String>,
+    /// The person who signed in, with the token they came with. An agent's key has none.
+    pub person: Option<Person>,
+}
+
+/// A person who signed in at an issuer, and the token of this request.
+///
+/// The token is here for one purpose: a service where the API sees each caller as themselves
+/// exchanges it at the identity provider. It lives as long as the request, it is never stored, and
+/// printing a `Person` does not show it.
+#[derive(Clone)]
+pub struct Person {
+    pub issuer: String,
+    pub subject: String,
+    /// When the token ends, in seconds since 1970.
+    pub expires: i64,
+    token: Arc<str>,
+}
+
+impl Person {
+    pub fn new(issuer: &str, subject: &str, expires: i64, token: &str) -> Self {
+        Self { issuer: issuer.into(), subject: subject.into(), expires, token: token.into() }
+    }
+
+    /// The token itself. Only the exchange at the identity provider may ask for it.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+impl std::fmt::Debug for Person {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Person").field("issuer", &self.issuer).field("subject", &self.subject).finish_non_exhaustive()
+    }
 }
 
 impl LiveServer {

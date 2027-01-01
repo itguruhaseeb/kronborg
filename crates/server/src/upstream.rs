@@ -2,13 +2,15 @@
 
 use crate::domain::*;
 use crate::egress::{Egress, explain, origin, read_capped};
-use crate::state::{App, LiveService};
+use crate::state::{App, LiveService, Person};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use kronborg_compiler::{Binding, Location, ParamBinding, Tool};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, RequestBuilder};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -25,8 +27,24 @@ pub struct ServiceRuntime {
     failures: AtomicU32,
     open_until: AtomicI64,
     token: Mutex<Option<(String, String, Instant)>>,
+    /// Tokens that callers' own tokens were exchanged for, each until shortly before it ends. They
+    /// are kept here and nowhere else: not in the database, and not longer than this process.
+    exchanged: std::sync::Mutex<HashMap<String, (Exchanged, Instant)>>,
     session: Mutex<Option<McpSession>>,
 }
+
+/// A token that the identity provider issued for one caller and this service.
+#[derive(Clone)]
+struct Exchanged {
+    /// The key it is kept under, so that it can be dropped when the API refuses it.
+    key: String,
+    token: Arc<str>,
+    /// The `sub` of the token where it is a JWT. It is read for the record only and proves nothing.
+    subject: Option<String>,
+}
+
+/// How many exchanged tokens one service keeps at most. Past that, those that ended go first.
+const EXCHANGED_MOST: usize = 10_000;
 
 #[derive(Debug, Clone)]
 struct McpSession {
@@ -75,6 +93,20 @@ pub enum UpstreamError {
     TooLarge(usize),
     #[error("The upstream MCP server returned an error: {0}")]
     Rpc(String),
+    /// The API sees each caller as themselves, and this caller is no person.
+    #[error(
+        "This service is called as the person who signed in, so that the API applies that person's own permissions. \
+         This call came with an agent's key or without a sign-in, and there is no person behind it. \
+         It was not sent. A person has to sign in to use this tool."
+    )]
+    NoPerson,
+    /// The identity provider, or the service's settings, do not let this person through.
+    #[error("The call was not sent, because you could not be signed in at this service as yourself: {0}")]
+    Identity(String),
+    #[error(
+        "The call was not sent, because the identity provider that signs you in at this service could not be asked ({0}). Try again shortly."
+    )]
+    IdentityUnavailable(String),
 }
 
 impl UpstreamError {
@@ -87,6 +119,9 @@ impl UpstreamError {
             Self::Unreachable(_) => "unreachable",
             Self::TooLarge(_) => "too_large",
             Self::Rpc(_) => "upstream_error",
+            Self::NoPerson => "no_person",
+            Self::Identity(_) => "identity_refused",
+            Self::IdentityUnavailable(_) => "identity_unavailable",
         }
     }
 }
@@ -99,6 +134,9 @@ pub struct Reply {
     pub is_error: bool,
     pub status: Option<u16>,
     pub bytes: usize,
+    /// Who the call was made as, where the API saw the caller as themselves: the subject of the
+    /// token that was sent, if that token says one.
+    pub acted_as: Option<String>,
 }
 
 impl Reply {
@@ -107,7 +145,16 @@ impl Reply {
     }
 }
 
-pub async fn call(app: &App, svc: &LiveService, tool: &Tool, args: &Map<String, Value>, traceparent: &str) -> Result<Reply, UpstreamError> {
+/// Calls a tool at its service. `person` is who the call is for, where a person signed in: a
+/// service where the API sees each caller as themselves is called as that person and as nobody else.
+pub async fn call(
+    app: &App,
+    svc: &LiveService,
+    tool: &Tool,
+    args: &Map<String, Value>,
+    traceparent: &str,
+    person: Option<&Person>,
+) -> Result<Reply, UpstreamError> {
     let rt = app.runtime(&svc.service.id);
     if rt.breaker() == "open" {
         return Err(UpstreamError::BreakerOpen);
@@ -120,11 +167,17 @@ pub async fn call(app: &App, svc: &LiveService, tool: &Tool, args: &Map<String, 
     if svc.secret.is_none() && svc.service.auth != UpstreamAuth::None {
         return Err(UpstreamError::Config("its credential has not been stored yet.".into()));
     }
+    // Before anything is sent to the API. The identity provider has its own time limit, and what
+    // it refuses is no failure of the service.
+    let as_caller = match &svc.service.identity {
+        None => None,
+        Some(identity) => Some(exchange(app, &rt, svc, tool, identity, person).await?),
+    };
     let start = Instant::now();
     let limit = Duration::from_millis(svc.service.settings.timeout_ms);
     let work = async {
         match &tool.binding {
-            Binding::Http { .. } => http_call(app, &rt, svc, tool, args, traceparent).await,
+            Binding::Http { .. } => http_call(app, &rt, svc, tool, args, traceparent, as_caller.as_ref()).await,
             Binding::Mcp { tool: name } => mcp_call(app, &rt, svc, tool, name, args, traceparent).await,
         }
     };
@@ -262,6 +315,144 @@ async fn authorize(
     Ok(req)
 }
 
+/// Whether a service that gives each caller their own identity can be called for `person`, in
+/// words for the caller where it cannot. Asked before a call is held for a person's approval, so
+/// that nobody is asked to approve what cannot be sent.
+pub fn callable_as(identity: &UpstreamIdentity, person: Option<&Person>) -> Result<(), UpstreamError> {
+    let UpstreamIdentity::Known(PerCaller::TokenExchange { issuer, .. }) = identity else {
+        return Err(UpstreamError::Config(
+            "it gives each caller their own identity in a way that this version of the gateway does not know.".into(),
+        ));
+    };
+    let person = person.ok_or(UpstreamError::NoPerson)?;
+    if person.issuer != *issuer {
+        // Said without the other issuer's address: the caller knows where they signed in.
+        return Err(UpstreamError::Identity(
+            "this service takes people who signed in at another identity provider than the one you signed in at.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Exchanges the caller's own token at the identity provider for one that the API takes: OAuth 2.0
+/// Token Exchange, RFC 8693.
+///
+/// The caller's token goes to the token endpoint of the service's settings and nowhere else, and
+/// only when it is from the issuer that those settings name. What comes back is kept in memory for
+/// this caller and this service until shortly before it ends. The key it is kept under covers the
+/// caller's token itself and every setting, so one caller's token is never found by another caller's
+/// request, and a changed setting never finds an old token.
+async fn exchange(
+    app: &App,
+    rt: &ServiceRuntime,
+    svc: &LiveService,
+    tool: &Tool,
+    identity: &UpstreamIdentity,
+    person: Option<&Person>,
+) -> Result<Exchanged, UpstreamError> {
+    callable_as(identity, person)?;
+    let (UpstreamIdentity::Known(PerCaller::TokenExchange { token_url, client_id, issuer, audience, scope }), Some(person)) =
+        (identity, person)
+    else {
+        unreachable!("checked above")
+    };
+    if !matches!(tool.binding, Binding::Http { .. }) {
+        return Err(UpstreamError::Config(
+            "each caller's own identity is for an HTTP API, and this tool is at an upstream MCP server.".into(),
+        ));
+    }
+    let Some(secret) = svc.secret.as_deref() else {
+        return Err(UpstreamError::Config("its client secret has not been stored yet.".into()));
+    };
+    let key = crate::crypto::token_hash(&format!(
+        "{token_url}\n{client_id}\n{audience}\n{scope}\n{secret}\n{issuer}\n{}\n{}",
+        person.subject,
+        person.token()
+    ));
+    {
+        let mut kept = rt.exchanged.lock().expect("no code panics while holding this lock");
+        match kept.get(&key) {
+            Some((t, until)) if Instant::now() < *until => return Ok(t.clone()),
+            Some(_) => _ = kept.remove(&key),
+            None => {}
+        }
+    }
+    let down = |m: String| UpstreamError::IdentityUnavailable(m);
+    app.egress.check(token_url).map_err(|e| UpstreamError::Config(format!("the token endpoint cannot be used ({e}).")))?;
+    let mut form = vec![
+        ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+        ("subject_token", person.token()),
+        ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+        ("requested_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+    ];
+    if !audience.is_empty() {
+        form.push(("audience", audience));
+    }
+    if !scope.is_empty() {
+        form.push(("scope", scope));
+    }
+    let res = app
+        .egress
+        .client
+        .post(token_url)
+        .basic_auth(encode(client_id), Some(encode(secret)))
+        .form(&form)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| down(explain(&e.without_url())))?;
+    let status = res.status();
+    let (body, _) = read_capped(res, 65_536).await.map_err(|e| down(explain(&e.without_url())))?;
+    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+    if status.is_server_error() || status.as_u16() == 429 {
+        return Err(down(format!("HTTP {}", status.as_u16())));
+    }
+    let said = v["error"].as_str().unwrap_or_default();
+    // What the provider says is quoted in part. It can name a policy, and the call's error is masked like a result.
+    let why: String = v["error_description"].as_str().unwrap_or_default().chars().take(200).collect();
+    if said == "invalid_client" || said == "unauthorized_client" {
+        // The provider refused the gateway itself, not the caller: that is for an operator. Keycloak answers this
+        // for a wrong secret and also for an audience it does not know, so its own words are passed on.
+        let said = if why.is_empty() { said.to_string() } else { format!("{said}: {why}") };
+        return Err(UpstreamError::Config(format!(
+            "the identity provider refused the gateway as a client ({said}). Check the client ID, the client secret and the audience of this service."
+        )));
+    }
+    let Some(token) = v["access_token"].as_str().filter(|t| status.is_success() && !t.is_empty()) else {
+        let why = match (said, why.as_str()) {
+            ("", _) => format!("the identity provider answered HTTP {}.", status.as_u16()),
+            (e, "") => format!("the identity provider said {e}."),
+            (e, d) => format!("the identity provider said {e}: {d}"),
+        };
+        return Err(UpstreamError::Identity(why));
+    };
+    if v["token_type"].as_str().is_some_and(|t| !t.eq_ignore_ascii_case("bearer")) {
+        return Err(UpstreamError::Identity("the identity provider issued a token that is not a bearer token.".into()));
+    }
+    let ttl = v["expires_in"].as_u64().unwrap_or(300);
+    let got = Exchanged { key: key.clone(), token: token.into(), subject: subject_of(token) };
+    let mut kept = rt.exchanged.lock().expect("no code panics while holding this lock");
+    if kept.len() >= EXCHANGED_MOST {
+        let now = Instant::now();
+        kept.retain(|_, (_, until)| now < *until);
+        if kept.len() >= EXCHANGED_MOST {
+            kept.clear();
+        }
+    }
+    // Kept until 30 seconds before it runs out, for 5 seconds at least, and never longer than it is good for.
+    kept.insert(key, (got.clone(), Instant::now() + Duration::from_secs(ttl.saturating_sub(30).max(5).min(ttl))));
+    Ok(got)
+}
+
+/// The `sub` that a token names, where the token is a JWT. Nothing is verified: the API verifies
+/// the token, and this is read for the record.
+fn subject_of(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    v["sub"].as_str().map(|s| s.chars().take(200).collect())
+}
+
 async fn client_token(
     egress: &Egress,
     rt: &ServiceRuntime,
@@ -310,6 +501,7 @@ async fn http_call(
     tool: &Tool,
     args: &Map<String, Value>,
     traceparent: &str,
+    as_caller: Option<&Exchanged>,
 ) -> Result<Reply, UpstreamError> {
     let Binding::Http { method, path, params, body } = &tool.binding else { unreachable!("checked by the caller") };
     let url = build_url(&svc.base_url, path, params, args)?;
@@ -354,11 +546,28 @@ async fn http_call(
                 ct => req.header("content-type", ct).body(b.to_string()),
             };
         }
-        req = authorize(&app.egress, rt, &svc.service.auth, svc.secret.as_deref(), req).await?;
+        req = match as_caller {
+            // The caller's exchanged token and nothing else: the stored secret is the client secret, which the API never sees.
+            Some(t) => {
+                let mut v = HeaderValue::from_str(&format!("Bearer {}", t.token))
+                    .map_err(|_| UpstreamError::Identity("the identity provider issued a token that a header cannot carry.".into()))?;
+                v.set_sensitive(true);
+                req.header("authorization", v)
+            }
+            None => authorize(&app.egress, rt, &svc.service.auth, svc.secret.as_deref(), req).await?,
+        };
         let again = attempt < attempts;
         match req.send().await {
             Ok(res) if again && matches!(res.status().as_u16(), 429 | 502 | 503 | 504) => {}
-            Ok(res) => return reply(res, svc.service.settings.max_response_bytes).await,
+            Ok(res) => {
+                if let Some(t) = as_caller.filter(|_| res.status().as_u16() == 401) {
+                    // The API no longer takes this token. The next call asks the identity provider again.
+                    rt.exchanged.lock().expect("no code panics while holding this lock").remove(&t.key);
+                }
+                let mut r = reply(res, svc.service.settings.max_response_bytes).await?;
+                r.acted_as = as_caller.and_then(|t| t.subject.clone());
+                return Ok(r);
+            }
             Err(_) if again => {}
             Err(e) => return Err(UpstreamError::Unreachable(explain(&e.without_url()))),
         }
@@ -667,6 +876,7 @@ async fn mcp_call(
         is_error: r["isError"].as_bool().unwrap_or(false),
         status: None,
         bytes,
+        acted_as: None,
     })
 }
 

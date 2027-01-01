@@ -142,7 +142,10 @@ pub async fn keep(
         return None;
     }
     let (undo_tool, by, within) = declared(tool)?;
-    server.tools.get(&undo_tool)?;
+    // With token exchange nothing is kept: the undo could only be made as the caller, and the caller's sign-in ends with the call.
+    if tool.service.service.identity.is_some() || server.tools.get(&undo_tool)?.service.service.identity.is_some() {
+        return None;
+    }
     let plain = canonical(&Value::Object(args.clone()));
     if plain.len() > MAX_ARGUMENT_BYTES {
         return None;
@@ -261,6 +264,12 @@ pub async fn mark(app: &App, op: &Operator, steps: &mut [Value]) {
     }
 }
 
+/// Why a call on a service with token exchange cannot be undone from here. The undo would have to
+/// be made as the caller, and nothing of the caller's sign-in is kept past the call. It is never
+/// made as the operator who asks for it.
+const ONLY_AS_CALLER: &str = "The API of this service sees each caller as themselves, by token exchange. \
+     The gateway keeps nothing of a caller's sign-in, so it cannot undo this call as the caller, and it does not undo it as anybody else.";
+
 /// Whether the call can be undone as things are now: the server, the tool as it was at the call
 /// and the undo it declares. The answer is the server and the undo tool, or why not.
 fn standing(app: &App, row: &UndoRow, doc: &Kept) -> Result<(Arc<LiveServer>, Arc<Exposed>), String> {
@@ -283,6 +292,9 @@ fn standing(app: &App, row: &UndoRow, doc: &Kept) -> Result<(Arc<LiveServer>, Ar
     let Some(undo) = server.tools.get(&doc.undo_tool) else {
         return Err("The tool that undoes this call is not served on this server any more.".into());
     };
+    if undo.service.service.identity.is_some() {
+        return Err(ONLY_AS_CALLER.into());
+    }
     Ok((server.clone(), undo.clone()))
 }
 
@@ -578,7 +590,8 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
         let began = Instant::now();
         let span = hex(&crate::crypto::random_bytes::<8>());
         let traceparent = format!("00-{}-{span}-01", hex(&crate::crypto::random_bytes::<16>()));
-        let sent = upstream::call(&app, &undo.service, &undo.tool, &filled, &traceparent).await;
+        // No person: an undo is never made with the sign-in of the operator who asks for it.
+        let sent = upstream::call(&app, &undo.service, &undo.tool, &filled, &traceparent, None).await;
         let ms = (began.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
         // What the API said, masked like any result. An undo that did not surely fail or surely
         // work is one with no known end.
