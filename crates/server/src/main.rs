@@ -87,7 +87,12 @@ async fn main() -> anyhow::Result<()> {
         Command::DemoApi { listen, .. } => {
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             println!("Sample API on http://{listen}, definition at /openapi.json, header X-Api-Key: {}", demo::API_KEY);
-            axum::serve(listener, demo::router(demo::Demo::default())).with_graceful_shutdown(signal()).await?;
+            // The mock model provider is served beside the sample API: /mock/openai and /mock/anthropic.
+            let mock = kronborg::mock_models::Mock::default();
+            // A pause between the pieces of a streamed answer, so that a person or a script can see it arrive.
+            mock.with(|d| d.delay_ms = std::env::var("KRONBORG_MOCK_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(20));
+            let mock = kronborg::mock_models::router(mock);
+            axum::serve(listener, demo::router(demo::Demo::default()).merge(mock)).with_graceful_shutdown(signal()).await?;
             Ok(())
         }
         Command::Healthcheck { listen } => {

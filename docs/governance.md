@@ -196,6 +196,7 @@ In the console, **Pause…** stands beside each agent on the Overview and under 
 - A call that is at an upstream API when the stop arrives cannot be recalled. The upstream may have acted on it, or may yet. The gateway stops waiting for it, does not pass its answer on, and records the call as `paused` with `sent: true`. The dialogs that pause and stop say how many such calls there are at that moment, and the audit record of the stop keeps the number.
 - A [confirmation](#confirmation) that a person gave before the stop cannot be used while it holds.
 - A stream that a client holds open to hear about changes is closed.
+- All three controls cover [model routes](models.md) as well. A new request to a model is refused, and an answer that is streaming is ended with an error event that says why.
 
 **How long.** A stop holds until an administrator lifts it. It is stored in the database, it is read before a starting gateway serves its first request, and a replica that loses the database afterwards keeps it. Pausing what is already paused changes nothing: the first operator, time and reason stay on record. Removing an agent ends its pause, because its keys are gone with it.
 

@@ -270,6 +270,21 @@ pub fn unmatched(cfg: &Config, subject: &str) -> Option<String> {
 
 /// Authenticates a caller of `/mcp/<slug>`.
 pub async fn caller(cfg: &Config, oidc: &Oidc, snap: &Snapshot, slug: &str, token: Option<&str>) -> Result<Caller, AuthError> {
+    caller_at(cfg, oidc, snap, &format!("/mcp/{slug}"), &cfg.oidc_scope, token).await
+}
+
+/// Authenticates a caller of the endpoint at `path`, such as `/mcp/<slug>` or `/models/<slug>`.
+///
+/// An agent key is good for every endpoint. A token from an issuer has to be for this endpoint or
+/// for the gateway as a whole, and has to carry `scope`.
+pub async fn caller_at(
+    cfg: &Config,
+    oidc: &Oidc,
+    snap: &Snapshot,
+    path: &str,
+    scope: &str,
+    token: Option<&str>,
+) -> Result<Caller, AuthError> {
     let Some(token) = token else { return Err(AuthError::Missing) };
     if token.starts_with("kbk_") {
         let c = snap.credentials.get(&token_hash(token)).filter(|c| c.active());
@@ -285,13 +300,13 @@ pub async fn caller(cfg: &Config, oidc: &Oidc, snap: &Snapshot, slug: &str, toke
         });
     }
     let base = cfg.public_url();
-    let mut audiences = vec![format!("{base}/mcp/{slug}"), base.to_string()];
+    let mut audiences = vec![format!("{base}{path}"), base.to_string()];
     audiences.extend(cfg.oidc_audiences.iter().filter(|a| !a.is_empty()).cloned());
     let claims = oidc.verify(token, &audiences).await?;
     let mut scopes = strings(&claims["scope"]);
     scopes.extend(strings(&claims["scp"]));
-    if !cfg.oidc_scope.is_empty() && !scopes.contains(&cfg.oidc_scope) {
-        return Err(AuthError::Scope(cfg.oidc_scope.clone()));
+    if !scope.is_empty() && !scopes.iter().any(|s| s == scope) {
+        return Err(AuthError::Scope(scope.to_string()));
     }
     let (issuer, sub) = (claims["iss"].as_str().unwrap_or_default(), claims["sub"].as_str().unwrap_or_default());
     let mut subjects = names(cfg, "user", issuer, sub);

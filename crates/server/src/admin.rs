@@ -111,6 +111,7 @@ async fn log(app: &App, op: &Operator, action: &str, target: &str, detail: Value
 
 pub fn router() -> Router<App> {
     Router::new()
+        .merge(crate::models::admin_router())
         .route("/session", post(sign_in).delete(sign_out))
         .route("/me", get(me))
         .route("/overview", get(overview))

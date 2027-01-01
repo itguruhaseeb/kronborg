@@ -44,6 +44,13 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `DELETE /api/credentials/{id}` | admin | Revokes a key or operator token |
 | `GET /api/audit` | auditor | Audit records, newest first. Filters: `kind`, `outcome`, `q`, `before`, `limit`. For the next page, pass the `at` of the last record as `before`. A page never ends between records of the same time, so it can be a little longer than `limit` |
 | `GET /api/audit/verify` | auditor | Checks every signature |
+| `GET /api/model-providers`, `POST /api/model-providers` | any, admin | [Model providers](models.md#providers). `POST` takes `slug`, `name`, `format`, `base_url`, `models`, `prices`, `usage_in_stream` and, once, `secret`. The key is never returned: `credential` says whether one is stored, for which host, by whom, and whether it is `usable` |
+| `GET`, `PUT`, `DELETE /api/model-providers/{id}` | any, admin, admin | One provider. A provider that a route uses cannot be deleted (409) |
+| `PUT /api/model-providers/{id}/credential` | admin | Stores the provider's key from `{"secret": "..."}`. An empty `secret` removes it |
+| `GET /api/model-routes`, `POST /api/model-routes` | any, admin | [Model routes](models.md#routes). `POST` takes `slug`, `name`, `enabled`, `providers`, `access` and `default_max_output`. The answer adds `provider_list`, `endpoints` (the base URL for each SDK) and `attention` (rules that match nobody or no model, each with the reason) |
+| `GET`, `PUT`, `DELETE /api/model-routes/{id}` | any, admin, admin | One route |
+| `GET /api/model-budgets` | any | Every agent with its daily budget and what it used today, and everyone else who called a model today |
+| `GET /api/agents/{id}/budget`, `PUT /api/agents/{id}/budget` | any, admin | An agent's [daily budget](models.md#usage-budgets-and-money): `daily_tokens` and `daily_cost` in US dollars. `0` or no value is no limit. `GET` adds `used` |
 
 A role in the table means that role or `admin`. `/api/consumers` is the earlier name of `/api/agents`. Every path under it still answers, in the same way.
 

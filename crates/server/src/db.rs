@@ -645,11 +645,11 @@ impl Db {
         built
     }
 
-    /// When each agent last made a call, by its identifier. Agents that never called are left out.
+    /// When each agent last called a tool or a model, by its identifier. Agents that never called are left out.
     ///
     /// Read from the audit log through the index by caller, one step for each agent.
     pub async fn last_calls(&self) -> anyhow::Result<std::collections::HashMap<String, String>> {
-        let q = "SELECT c.slug, (SELECT MAX(a.at) FROM audit a WHERE a.actor = 'consumer:' || c.slug AND a.kind = 'call') FROM consumers c";
+        let q = "SELECT c.slug, (SELECT MAX(a.at) FROM audit a WHERE a.actor = 'consumer:' || c.slug AND a.kind IN ('call', 'model')) FROM consumers c";
         let rows = sqlx::query(q).fetch_all(&self.pool).await?;
         Ok(rows.iter().filter_map(|r| Some((r.try_get::<String, _>(0).ok()?, r.try_get::<Option<String>, _>(1).ok()??))).collect())
     }

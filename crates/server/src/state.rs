@@ -51,6 +51,8 @@ pub struct Inner {
     refused: DashMap<(String, String, &'static str, i64), Refused>,
     /// Names this process among the replicas, for as long as it runs.
     pub replica: String,
+    /// Model providers, routes and budgets. Reloaded with the rest of the configuration.
+    pub models: crate::models::Models,
 }
 
 #[derive(Clone)]
@@ -474,6 +476,7 @@ impl App {
             in_flight: DashMap::new(),
             refused: DashMap::new(),
             replica: new_id("rep"),
+            models: crate::models::Models::start(&db, &keys).await?,
             config,
             db,
             keys,
@@ -533,6 +536,7 @@ impl App {
             // A replica that runs an earlier version may be what changed the configuration.
             crate::registry::reconcile(&self.db).await?;
             let next = Snapshot::load(&self.db, &self.keys).await?;
+            self.models.reload(&self.db, &self.keys).await?;
             let epoch = next.epoch;
             self.metrics.config_epoch.set(epoch);
             self.snapshot.store(Arc::new(next));
