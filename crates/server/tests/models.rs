@@ -1410,7 +1410,7 @@ async fn a_body_that_names_a_field_twice_is_refused_and_never_sent() {
     }
     assert_eq!(m.seen(), 0, "none of them reached the provider");
     // A name that comes twice further inside decides nothing here and is passed on as it came.
-    let inside = format!(r#"{{"model": "mock-small", "messages": [{{"role": "user", "role": "user", "content": "hello"}}]}}"#);
+    let inside = r#"{"model": "mock-small", "messages": [{"role": "user", "role": "user", "content": "hello"}]}"#.to_string();
     let r =
         m.g.http.post(format!("{}/models/llm/v1/chat/completions", m.g.url)).bearer_auth(&m.key).body(inside.clone()).send().await.unwrap();
     assert_eq!(r.status(), 200);
