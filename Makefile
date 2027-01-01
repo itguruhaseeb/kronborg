@@ -1,5 +1,5 @@
 # Shortcuts. Each target is one or two plain commands you can also run by hand.
-.PHONY: help build console test standards e2e story console-check screenshots demo lint site
+.PHONY: help build console test standards e2e story console-check screenshots brand demo lint site
 
 help:
 	@echo "make demo        run the gateway with a sample API and sample data, and print how to sign in"
@@ -40,6 +40,10 @@ console-check:
 # Takes the pictures in docs/images again, from the sample data and the demo's story. Build the console first.
 screenshots:
 	scripts/local.sh shots
+
+# Draws the banner of the README and the picture for link cards from their sources in docs/brand.
+brand:
+	node scripts/brand.mjs
 
 demo:
 	scripts/local.sh demo

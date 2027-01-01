@@ -1,0 +1,54 @@
+<!doctype html>
+<!--
+  The banner at the top of the README, 2400 by 780.
+  `make brand` draws this page into a picture of the same name. The text typeface is the machine's
+  interface typeface, so draw it where Inter and JetBrains Mono are installed, or the picture changes its look.
+-->
+<html lang="en">
+<meta charset="utf-8">
+<title>Kronborg. Nothing passes undeclared.</title>
+<link rel="stylesheet" href="pictures.css">
+<style>
+  body { width: 1200px; height: 390px; }
+  .say { left: 54px; top: 46px; width: 500px; }
+  h1 { margin-top: 34px; }
+  h1 em { display: block; }
+  .say p { margin-top: 20px; font-size: 15.5px; line-height: 1.45; width: 470px; }
+  .register { left: 596px; top: 52px; width: 550px; }
+</style>
+
+<svg class="water" viewBox="0 0 1200 390" fill="none" stroke="#fff" stroke-opacity="0.035">
+  <path d="M0 44 C 300 30, 700 60, 1200 36"/>
+  <path d="M0 98 C 260 112, 520 84, 1200 106"/>
+  <path d="M0 300 C 340 286, 820 312, 1200 292"/>
+  <path d="M0 352 C 420 340, 760 362, 1200 344"/>
+</svg>
+
+<div class="say">
+  <div class="name">
+    <svg viewBox="0 0 64 64" width="40" height="40" aria-hidden="true">
+      <rect width="64" height="64" rx="14" fill="#0a121d"/>
+      <path d="M12 30.5 14.6 15.5 23.2 23.6 32 10 40.8 23.6 49.4 15.5 52 30.5Z" fill="#eadfc8" stroke="#eadfc8" stroke-width="1.6" stroke-linejoin="round"/>
+      <path d="M12 34.5H52V52H38.2V45.2A6.2 6.2 0 0 0 25.8 45.2V52H12Z" fill="#5fcab6" stroke="#5fcab6" stroke-width="1.6" stroke-linejoin="round"/>
+    </svg>
+    Kronborg
+  </div>
+  <h1>Nothing passes <em>undeclared.</em></h1>
+  <p>One open source gateway for what AI agents think with and what they act on. A person can approve or stop any of it, and one record shows what happened.</p>
+  <div class="method"><span><b>1</b>Declare</span><span><b>2</b>Pin</span><span><b>3</b>Prove</span></div>
+</div>
+
+<div class="register">
+  <header><b>Register of passages</b><span>RUN refund-1004 · AGENT support-copilot</span></header>
+  <table>
+    <tr><th>STEP</th><th>EFFECT</th><th>OUTCOME</th><th>AFTER</th></tr>
+    <tr><td>model</td><td></td><td class="good">ok, 42 tokens</td><td>+0 ms</td></tr>
+    <tr><td>getOrder</td><td>read</td><td class="good">ok</td><td>+8 ms</td></tr>
+    <tr><td>refundOrder</td><td class="warm">irreversible</td><td class="person">waits for a person</td><td>+57 ms</td></tr>
+    <tr><td>approval</td><td></td><td class="good">approved by dana</td><td>+3.9 s</td></tr>
+    <tr><td>refundOrder</td><td class="warm">irreversible</td><td class="good">ok</td><td>+4.0 s</td></tr>
+    <tr><td>pause</td><td></td><td class="person">agent paused by dana</td><td>+11.7 s</td></tr>
+    <tr><td>listOrders</td><td>read</td><td class="warm">refused, agent is paused</td><td>+13.0 s</td></tr>
+  </table>
+</div>
+</html>

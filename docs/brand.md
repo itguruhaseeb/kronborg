@@ -8,9 +8,9 @@ Kronborg Castle stands at Helsingør in Denmark, at the narrowest point of the S
 
 | At the Sound | In the gateway |
 |---|---|
-| Every ship passed one narrow point. | Every tool call passes one endpoint. |
+| Every ship passed one narrow point. | Every call an agent makes, to a tool or to a model, passes one gate. |
 | The captain declared the value of his own cargo, and the Crown kept the right to buy the cargo at that price. A declaration was a claim the captain could be held to. | An API declares what each operation does with [`x-effect`](../standards/operation-effects.md). A declaration can make the gateway more careful at once, and less careful only after a reviewer accepts it. |
-| The registers recorded each passage. About 1.8 million entries from 1497 to 1857 survive. | The audit log records each call with the [digest](../standards/tool-definition-digest.md) of the definition the agent had read. |
+| The registers recorded each passage. About 1.8 million entries from 1497 to 1857 survive. | The audit log records each call, a tool call with the [digest](../standards/tool-definition-digest.md) of the definition the agent had read, and shows what one agent did in one piece of work as one run. |
 
 Kronborg is also the Elsinore of *Hamlet*. That is a coincidence we do not use.
 
@@ -19,9 +19,12 @@ Kronborg is also the Elsinore of *Hamlet*. That is a coincidence we do not use.
 | | |
 |---|---|
 | Motto | Nothing passes undeclared. |
-| In one line | Turn your organization's APIs into governed MCP servers. |
-| In one paragraph | Kronborg is the open source gateway between AI agents and your organization's APIs. Every tool is declared, reviewed and pinned before an agent sees it, and every call is on the record. |
+| In one line | One gateway for what AI agents think with and what they act on. |
+| In one paragraph | Kronborg is the open source gateway between AI agents and what they use: your organization's APIs and the models the agents call. Each agent has one identity. Its model calls and its tool calls pass the same gate, a person can approve or stop any of it, and one record shows what happened. |
+| For tools, in one line | Turn your organization's APIs into governed MCP servers. |
 | The method | Declare, pin, prove. |
+
+We do not say that Kronborg carries agent-to-agent traffic, that it stops prompt injection, or that it makes anyone compliant. It does none of these.
 
 ## How we write
 
@@ -42,6 +45,8 @@ The mark is a crown over a gate. The gap between them is the Sound: the one plac
 | [`brand/lockup-light.svg`](brand/lockup-light.svg), [`brand/lockup-dark.svg`](brand/lockup-dark.svg) | Mark and name together. The name is drawn as outlines, so no font is needed. |
 | [`brand/hero.png`](brand/hero.png) | Banner at the top of the README. |
 | [`brand/social-preview.png`](brand/social-preview.png) | 1280 by 640, for the repository's social preview and link cards. |
+
+Both pictures are drawn from a page beside them, [`brand/hero.html`](brand/hero.html) and [`brand/social-preview.html`](brand/social-preview.html), with `make brand`. Change the page, not the picture.
 
 Keep clear space of half the mark's height around the mark or the lockup. Do not show the mark smaller than 16 pixels. Do not redraw it, recolour it outside the palette, tilt it, or set the name in another typeface next to it.
 
