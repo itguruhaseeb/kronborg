@@ -22,7 +22,9 @@ fn elicits() -> Value {
 /// Registers the demo API, lets the reviewer accept the declarations in `accept`, approves, and returns the service id.
 async fn reviewed(g: &Gateway, accept: &[&str]) -> String {
     let (svc, rev) = g.register().await;
-    let overrides: serde_json::Map<String, Value> = accept.iter().map(|n| (n.to_string(), json!({ "accept_effect": true }))).collect();
+    // The refund is the one operation of the sample API that declares a preview, which is accepted by name.
+    let decision = |n: &&str| json!({ "accept_effect": true, "accept_preview": *n == "refundOrder" });
+    let overrides: serde_json::Map<String, Value> = accept.iter().map(|n| (n.to_string(), decision(n))).collect();
     if !overrides.is_empty() {
         g.api("PATCH", &format!("/revisions/{rev}"), json!({ "overrides": overrides })).await.ok();
     }
@@ -250,9 +252,13 @@ async fn a_declared_preview_counts_once_a_reviewer_accepted_the_declaration() {
         .map(|f| f["code"].as_str().unwrap())
         .collect();
     assert!(codes.contains(&"effect_preview_claim"), "{codes:?}");
+    // Accepting the declared class alone leaves the preview waiting. It is accepted by name.
     let view =
         g.api("PATCH", &format!("/revisions/{rev}"), json!({ "overrides": { "refundOrder": { "accept_effect": true } } })).await.ok();
-    assert_eq!(refund(&view)["accepted"], true);
+    assert_eq!((refund(&view)["accepted"].clone(), refund(&view)["preview_accepted"].clone()), (json!(true), json!(false)));
+    let both = json!({ "overrides": { "refundOrder": { "accept_effect": true, "accept_preview": true } } });
+    let view = g.api("PATCH", &format!("/revisions/{rev}"), both).await.ok();
+    assert_eq!(refund(&view)["preview_accepted"], true);
     g.approve(&rev).await.ok();
 
     // Now clients are told, and the preview form runs without a question and changes nothing.

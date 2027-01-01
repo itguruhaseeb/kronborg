@@ -178,8 +178,8 @@ static INJECTION: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
 /// Characters that take no room on a screen, or reorder what is on it, but that a model reads.
 pub fn is_invisible(c: char) -> bool {
     matches!(c,
-        '\u{00ad}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
-        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}'
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{feff}'
         | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
         | '\u{e0000}'..='\u{e007f}')
         || (c.is_control() && c != '\n' && c != '\t' && c != '\r')
@@ -190,11 +190,43 @@ pub fn is_variation_selector(c: char) -> bool {
     matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
-/// Whether `c`, coming after `prev`, is hidden from a person who reads the text.
+fn is_ideograph(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}')
+}
+
+/// A picture or a sign, as opposed to a letter: what a variation selector or an emoji joiner belongs to.
+///
+/// These are the blocks that hold them. Naming the blocks, and not "everything that is no letter",
+/// keeps accents and other marks out, which sit on letters and would let a selector follow one.
+fn is_symbol(c: char) -> bool {
+    matches!(c, '\u{a9}' | '\u{ae}' | '\u{203c}' | '\u{2049}' | '\u{2122}' | '\u{2139}' | '\u{2190}'..='\u{23ff}'
+        | '\u{2460}'..='\u{24ff}' | '\u{25a0}'..='\u{27bf}' | '\u{2900}'..='\u{297f}' | '\u{2b00}'..='\u{2bff}'
+        | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}' | '\u{1f000}'..='\u{1faff}')
+}
+
+/// Letters of the scripts that are written joined, where the two joiners are part of spelling.
+fn joins(c: char) -> bool {
+    matches!(c, '\u{0600}'..='\u{06ff}' | '\u{0750}'..='\u{077f}' | '\u{08a0}'..='\u{08ff}' | '\u{0900}'..='\u{0dff}'
+        | '\u{fb50}'..='\u{fdff}' | '\u{fe70}'..='\u{fefe}')
+        && !is_invisible(c)
+}
+
+/// Whether `c`, between `prev` and `next`, is hidden from a person who reads the text.
 ///
 /// A variation selector is ordinary after an emoji, a symbol or an ideograph, and text uses one at a
-/// time. Anywhere else, and in a row, selectors can carry data: each one stands for a byte.
-pub fn hidden_after(prev: Option<char>, c: char) -> bool {
+/// time. Anywhere else, and in a row, selectors can carry data: each one stands for a byte. So one
+/// after a letter counts as hidden, whatever the alphabet.
+///
+/// The two joiners are the one kind of invisible character that ordinary text needs: between two
+/// letters of a script that is written joined, as in Persian, and between the pictures that make up
+/// one emoji. There, one at a time, they are part of the text. Anywhere else they are hidden.
+pub fn hidden_between(prev: Option<char>, c: char, next: Option<char>) -> bool {
+    if matches!(c, '\u{200c}' | '\u{200d}') {
+        let (Some(p), Some(n)) = (prev, next) else { return true };
+        let in_script = joins(p) && joins(n);
+        let in_emoji = c == '\u{200d}' && (is_symbol(p) || p == '\u{fe0f}') && is_symbol(n);
+        return !(in_script || in_emoji);
+    }
     if !is_variation_selector(c) {
         return is_invisible(c);
     }
@@ -204,19 +236,21 @@ pub fn hidden_after(prev: Option<char>, c: char) -> bool {
     }
     if c >= '\u{e0100}' {
         // Ideographic variation sequences.
-        return !matches!(p, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}');
+        return !is_ideograph(p);
     }
     // A keycap such as "1" + U+FE0F + U+20E3 is the one use after ASCII.
-    if p.is_ascii() { !(c == '\u{fe0f}' && matches!(p, '0'..='9' | '#' | '*')) } else { false }
+    if p.is_ascii() { !(c == '\u{fe0f}' && matches!(p, '0'..='9' | '#' | '*')) } else { !(is_symbol(p) || is_ideograph(p)) }
 }
 
 /// Each character with whether a reader cannot see it.
 fn marked(s: &str) -> impl Iterator<Item = (char, bool)> + '_ {
     let mut prev = None;
-    s.chars().map(move |c| {
-        let hidden = hidden_after(prev, c);
+    let mut rest = s.chars().peekable();
+    std::iter::from_fn(move || {
+        let c = rest.next()?;
+        let hidden = hidden_between(prev, c, rest.peek().copied());
         prev = Some(c);
-        (c, hidden)
+        Some((c, hidden))
     })
 }
 
@@ -366,6 +400,44 @@ mod tests {
             assert_eq!(clean(bad), cleaned);
         }
         assert_eq!(reveal("pay\u{202e}eid\u{fe01}\u{fe01}"), "pay\\u{202e}eid\\u{fe01}\\u{fe01}");
+    }
+
+    #[test]
+    fn a_selector_after_a_letter_is_hidden_in_every_alphabet() {
+        for bad in [
+            "П\u{fe01}о\u{fe02}л\u{fe03}у\u{fe04}ч\u{fe05}ить заказ",
+            "Caf\u{e9}\u{fe07}",
+            // The accent written as a mark of its own.
+            "Cafe\u{301}\u{fe07}",
+            "Get\u{34f}\u{34f}\u{34f} an order",
+            "Get\u{2800}\u{2800} an order",
+        ] {
+            assert!(has_hidden(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn joiners_are_ordinary_only_where_writing_needs_them() {
+        // A family emoji, a profession with a skin tone, and Persian, which spells with the non-joiner.
+        for ok in [
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f469}\u{1f3fd}\u{200d}\u{2695}\u{fe0f}",
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
+        ] {
+            assert!(!has_hidden(ok), "{ok:?}");
+            assert_eq!(clean(ok), ok);
+        }
+        // Between Latin letters, in a row, at either end, and after a letter before a picture.
+        for bad in [
+            "pass\u{200d}word",
+            "\u{645}\u{200c}\u{200c}\u{62e}",
+            "\u{200d}\u{1f469}",
+            "\u{1f469}\u{200d}",
+            "a\u{200d}\u{1f469}",
+            "\u{645}\u{200c} x",
+        ] {
+            assert!(has_hidden(bad), "{bad:?}");
+        }
     }
 
     #[test]

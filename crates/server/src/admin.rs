@@ -121,6 +121,7 @@ pub fn router() -> Router<App> {
         .route("/services/{id}/revisions", post(create_revision))
         .route("/services/{id}/edit", post(edit_live))
         .route("/services/{id}/check", post(check_now))
+        .route("/services/{id}/keep-live", post(keep_live))
         .route("/revisions", get(list_revisions))
         .route("/revisions/{id}", get(get_revision).patch(patch_revision))
         .route("/revisions/{id}/approve", post(approve))
@@ -229,7 +230,8 @@ fn summary(app: &App, s: &Service, revisions: &[Revision], bound: Option<&String
     };
     let mut v = serde_json::to_value(s).unwrap_or_default();
     v["live"] = live.map(|r| json!({ "id": r.id, "number": r.number, "base_url": r.base_url, "tools": tools(r) })).unwrap_or_default();
-    v["pending"] = pending.map(|r| json!({ "id": r.id, "number": r.number, "origin": r.origin })).unwrap_or_default();
+    v["pending"] =
+        pending.map(|r| json!({ "id": r.id, "number": r.number, "origin": r.origin, "catalog": r.catalog_hash })).unwrap_or_default();
     v["credential_origin"] = json!(bound);
     v["breaker"] = app.runtime(&s.id).breaker().into();
     v
@@ -367,8 +369,9 @@ async fn create_service(State(app): State<App>, op: Operator, Json(b): Json<NewS
         settings: b.settings,
         live_revision: None,
         last_check: None,
-        source_set_by: Some(op.label.clone()),
+        source_set_by: Some(vec![op.label.clone()]),
         drift: None,
+        kept_over: None,
         created_at: now(),
     };
     // Compile first, so a bad definition leaves nothing behind.
@@ -452,6 +455,8 @@ async fn patch_service(State(app): State<App>, op: Operator, Path(id): Path<Stri
     if let Some(x) = &b.settings {
         check_settings(x)?;
     }
+    // A revision that a check raised stands for a difference too, also where the service has no record of it.
+    let revisions = app.db.revisions(&id).await?;
     let mut held = false;
     let change = |s: &mut Service| {
         // While changed tools are withheld, only a reviewer's decision about the change brings them
@@ -459,7 +464,7 @@ async fn patch_service(State(app): State<App>, op: Operator, Path(id): Path<Stri
         // the address that the live revision is compared with.
         let lifts =
             b.settings.as_ref().is_some_and(|x| !x.quarantine_on_drift) || b.source_url.as_ref().is_some_and(|u| *u != s.source_url);
-        held = s.drift.is_some() && s.settings.quarantine_on_drift && lifts;
+        held = registry::difference_waits(s, &revisions) && s.settings.quarantine_on_drift && lifts;
         if held {
             return false;
         }
@@ -471,7 +476,7 @@ async fn patch_service(State(app): State<App>, op: Operator, Path(id): Path<Stri
         }
         if let Some(u) = &b.source_url {
             if *u != s.source_url {
-                s.source_set_by = Some(op.label.clone());
+                s.source_set_by = Some(vec![op.label.clone()]);
             }
             s.source_url = u.clone();
         }
@@ -484,7 +489,8 @@ async fn patch_service(State(app): State<App>, op: Operator, Path(id): Path<Stri
     if held {
         return Err(conflict(
             "The source of this service differs from its live revision, and the changed tools are withheld until a reviewer \
-             approves or rejects that change. Until then the source address and the quarantine setting stay as they are.",
+             decides about that change: by approving or rejecting the revision that holds it, or, where no revision holds it \
+             any more, by keeping the live revision. Until then the source address and the quarantine setting stay as they are.",
         ));
     }
     app.commit().await?;
@@ -536,6 +542,44 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     // The secret itself is never logged.
     log(&app, &op, "service.credential", &s.slug, json!({ "auth": s.auth, "origin": origin(&target.base_url) })).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepLive {
+    /// The `drift.catalog` that the decision is about.
+    catalog: String,
+    #[serde(default)]
+    note: String,
+}
+
+/// A reviewer decides that the live revision stays, and that what the source says is not taken.
+///
+/// This is the way out when the source differs from the live revision and no revision holds that
+/// difference any more, for instance because another one replaced it and the source has gone away
+/// since. Where a revision holds it, that revision is the thing to decide about.
+async fn keep_live(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<KeepLive>) -> Api {
+    need(&op, Role::Reviewer)?;
+    let s = find_service(&app, &id).await?;
+    let revisions = app.db.revisions(&s.id).await?;
+    if let Some(p) = revisions.iter().find(|r| r.status == Status::Pending && (r.catalog_hash == b.catalog || r.origin == "drift")) {
+        return Err(conflict(format!("Revision {} holds the change. Approve or reject that revision.", p.number)));
+    }
+    let mut ended = None;
+    let keep = |x: &mut Service| {
+        ended = x.drift.take_if(|d| d.catalog == b.catalog);
+        if ended.is_some() {
+            x.kept_over = Some(Kept { catalog: b.catalog.clone(), by: op.label.clone(), at: now(), note: b.note.clone() });
+        }
+        ended.is_some()
+    };
+    let s = app.db.modify(Table::Services, &s.id, keep).await?.ok_or_else(|| missing("service"))?;
+    let Some(d) = ended else {
+        return Err(conflict("There is no such difference to decide about. The source may have changed again; load the service again."));
+    };
+    app.commit().await?;
+    log(&app, &op, "drift.keep_live", &s.slug, json!({ "catalog": d.catalog, "tools": d.tools, "since": d.since, "note": b.note })).await?;
+    Ok(Json(json!(s)))
 }
 
 async fn delete_service(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api<StatusCode> {
@@ -647,10 +691,12 @@ fn revision_view(r: &Revision, slug: &str) -> Value {
         .map(|t| {
             let e = r.effective(t);
             // The declaration as the definition makes it. The effective tool has a preview only once it is accepted.
-            let accepted = r.overrides.get(&t.name).is_some_and(|o| o.accept_effect);
+            let o = r.overrides.get(&t.name);
+            let accepted = o.is_some_and(|o| o.accept_effect);
             let declared = t.effect.as_ref().map(|x| {
                 json!({ "class": x.class(), "risk": x.risk(), "summary": x.summary(), "in_force": e.effect_in_force().is_some(),
-                        "accepted": accepted, "preview": x.preview })
+                        "accepted": accepted, "preview": x.preview,
+                        "preview_accepted": x.preview.is_some() && accepted && o.is_some_and(|o| o.accept_preview) })
             });
             json!({ "name": t.name, "exposed_name": exposed_name(slug, &t.name), "enabled": r.enabled(t), "risk": e.risk,
                     "description": e.description, "est_tokens": e.est_tokens, "declared": declared })
@@ -663,7 +709,7 @@ async fn get_revision(State(app): State<App>, _op: Operator, Path(id): Path<Stri
     let r = find_revision(&app, &id).await?;
     let s = find_service(&app, &r.service_id).await?;
     let mut v = revision_view(&r, &s.slug);
-    v["service"] = json!({ "id": s.id, "slug": s.slug, "name": s.name, "kind": s.kind });
+    v["service"] = json!({ "id": s.id, "slug": s.slug, "name": s.name, "kind": s.kind, "source_set_by": s.source_set_by });
     if let Some(live) = s.live_revision.as_ref().filter(|l| **l != r.id) {
         // The reviewer sees the old text next to the new.
         if let Some(l) = app.db.revision(live).await? {
@@ -702,6 +748,11 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
         };
         if o.accept_effect && tool.effect.is_none() {
             return Err(bad(format!("The API definition declares no effect for {name}, so there is nothing to accept.")));
+        }
+        if o.accept_preview && !(o.accept_effect && tool.effect.as_ref().is_some_and(|e| e.preview.is_some())) {
+            return Err(bad(format!(
+                "A preview can be accepted only where the definition declares one and its declared effect is accepted too. That is not so for {name}."
+            )));
         }
         if let Some(d) = &o.description
             && (d.chars().count() > 4_000 || kronborg_compiler::analyze::has_hidden(d))

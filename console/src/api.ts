@@ -65,17 +65,19 @@ export interface Service {
   auth: Auth;
   settings: Settings;
   last_check: { at: string; result: string; message: string } | null;
-  /** Who chose the source URL. They count as an author of what is read from it. */
-  source_set_by?: string;
+  /** Who chose the source URL. They count as authors of what is read from it. Empty if nobody is on record. */
+  source_set_by?: string[];
   /** Present while the source differs from the live revision and no reviewer has decided about it. */
   drift?: { catalog: string; tools: string[]; since: string };
+  /** A reviewer's last decision to keep the live revision over what the source said then. */
+  kept_over?: { catalog: string; by: string; at: string; note: string };
   live: null | {
     id: string;
     number: number;
     base_url: string;
     tools: { total: number; enabled: number; read: number; write: number; destructive: number; tokens: number; quality: number };
   };
-  pending: null | { id: string; number: number; origin: string };
+  pending: null | { id: string; number: number; origin: string; catalog: string };
   credential_origin: string | null;
   breaker: string;
   revisions?: RevisionRow[];
@@ -98,6 +100,8 @@ export interface Override {
   description?: string;
   /** The reviewer accepts what the API definition declares about this tool (x-effect), and the risk follows it. */
   accept_effect?: boolean;
+  /** The reviewer also accepts the declared preview, so that form of the call is not confirmed. */
+  accept_preview?: boolean;
 }
 export type EffectClass = "read" | "reversible" | "compensable" | "irreversible";
 /** What the API definition declares a tool does. It is published to agents only while it is in force. */
@@ -106,10 +110,11 @@ export interface Declared {
   risk: Risk;
   summary: string;
   in_force: boolean;
-  /** A reviewer accepted the declaration as it stands. */
+  /** A reviewer accepted the declared class. */
   accepted: boolean;
-  /** The form of the call that the definition says changes nothing. It counts only once accepted. */
+  /** The form of the call that the definition says changes nothing. It counts only once accepted by name. */
   preview: { parameter: string; value: unknown } | null;
+  preview_accepted: boolean;
 }
 export interface Revision extends Omit<RevisionRow, "tools"> {
   base_url: string;
@@ -123,7 +128,7 @@ export interface Revision extends Omit<RevisionRow, "tools"> {
   effective: { name: string; exposed_name: string; enabled: boolean; risk: Risk; description: string; est_tokens: number; declared?: Declared | null }[];
   previous?: Record<string, Tool>;
   previous_base_url?: string;
-  service: { id: string; slug: string; name: string; kind: string };
+  service: { id: string; slug: string; name: string; kind: string; source_set_by?: string[] | null };
 }
 export interface Member {
   service_id: string;

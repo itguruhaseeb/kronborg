@@ -208,7 +208,7 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
             Confirmed::Declined => stop!("declined", "The person declined this call. Do not retry it without asking them."),
             Confirmed::Rejected(why) => stop!("confirmation_rejected", why),
             Confirmed::Ask(state) if rq.modern && rq.can_elicit => {
-                let shown = show::arguments(&args);
+                let shown = show::arguments(&args, &tool.tool.input_schema);
                 if !shown.complete() {
                     // The record says when a person decided on less than the whole call.
                     rec.detail["shown"] = json!({ "values": shown.values, "shortened": shown.shortened, "left_out": shown.left_out });

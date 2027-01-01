@@ -180,13 +180,12 @@ impl Db {
     }
 
     /// Adds a pending revision and supersedes any earlier one, so a service has at most one to review.
-    pub async fn insert_revision(&self, r: &Revision) -> anyhow::Result<()> {
-        for mut old in self.revisions_with(Status::Pending).await?.into_iter().filter(|o| o.service_id == r.service_id) {
-            old.status = Status::Superseded;
-            old.note = format!("Replaced by revision {} before review.", r.number);
-            self.update_pending(&old).await?;
-        }
-        sqlx::query("INSERT INTO revisions (id, service_id, number, status, doc, created_at) VALUES ($1,$2,$3,$4,$5,$6)")
+    /// Stores a new pending revision, which replaces the ones that waited before it.
+    ///
+    /// `false` means its number was taken a moment ago, by another request or another replica, and
+    /// nothing was changed. The caller reads the service's revisions again and decides again.
+    pub async fn insert_revision(&self, r: &Revision) -> anyhow::Result<bool> {
+        let stored = sqlx::query("INSERT INTO revisions (id, service_id, number, status, doc, created_at) VALUES ($1,$2,$3,$4,$5,$6)")
             .bind(&r.id)
             .bind(&r.service_id)
             .bind(r.number)
@@ -194,8 +193,20 @@ impl Db {
             .bind(text(r))
             .bind(&r.created_at)
             .execute(&self.pool)
-            .await?;
-        Ok(())
+            .await;
+        match stored {
+            Ok(_) => {}
+            Err(e) if e.as_database_error().is_some_and(|d| d.is_unique_violation()) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        // Only earlier ones: of two revisions stored at the same moment, the later number stays.
+        let earlier = |o: &Revision| o.service_id == r.service_id && o.number < r.number;
+        for mut old in self.revisions_with(Status::Pending).await?.into_iter().filter(earlier) {
+            old.status = Status::Superseded;
+            old.note = format!("Replaced by revision {} before review.", r.number);
+            self.update_pending(&old).await?;
+        }
+        Ok(true)
     }
 
     /// Updates a revision only if it is still pending, so two reviewers cannot both decide.
@@ -382,6 +393,22 @@ impl Db {
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
+        rows.iter().map(audit_row).collect()
+    }
+
+    /// Whether this database has what the first start after 0.1.0 writes into it.
+    pub async fn has_records(&self) -> anyhow::Result<bool> {
+        Ok(sqlx::query("SELECT value FROM meta WHERE name = 'records'").fetch_optional(&self.pool).await?.is_some())
+    }
+
+    pub async fn note_records(&self) -> anyhow::Result<()> {
+        sqlx::query("INSERT INTO meta (name, value) VALUES ('records', 1) ON CONFLICT (name) DO NOTHING").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Every record of one action, oldest first.
+    pub async fn audit_of(&self, action: &str) -> anyhow::Result<Vec<AuditRow>> {
+        let rows = sqlx::query("SELECT * FROM audit WHERE action = $1 ORDER BY at, chain, seq").bind(action).fetch_all(&self.pool).await?;
         rows.iter().map(audit_row).collect()
     }
 

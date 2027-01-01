@@ -216,7 +216,7 @@ def main():
           declared["notifyCustomer"] == ("destructive", "irreversible", True), str(declared["notifyCustomer"]))
     refund = tools["refundOrder"].get("declared") or {}
     check("a refund declares a preview, and that is a claim that waits for the reviewer too",
-          refund.get("preview") == {"parameter": "dry_run", "value": True} and refund.get("accepted") is False, str(refund))
+          refund.get("preview") == {"parameter": "dry_run", "value": True} and refund.get("preview_accepted") is False, str(refund))
 
     seen = rev["content_hash"]
     edited = api("PATCH", f"/revisions/{rev['id']}", {"overrides": {"searchOrders": {"accept_effect": True}, "cancelOrder": {"accept_effect": True}}})
@@ -299,7 +299,7 @@ def main():
     check("a preview that no reviewer accepted is treated like the refund itself: it needs a person",
           error and error["code"] == NEEDS_PERSON and demo()["requests"] == before, str(error or result)[:300])
     copy = api("POST", f"/services/{svc['id']}/edit", {})["revision"]
-    accepted = api("PATCH", f"/revisions/{copy}", {"overrides": {**api("GET", f"/revisions/{copy}")["overrides"], "refundOrder": {"accept_effect": True}}})
+    accepted = api("PATCH", f"/revisions/{copy}", {"overrides": {**api("GET", f"/revisions/{copy}")["overrides"], "refundOrder": {"accept_effect": True, "accept_preview": True}}})
     api("POST", f"/revisions/{copy}/approve", {"content_hash": accepted["content_hash"], "note": "e2e: preview accepted"})
     settle()
     offered = agent.tools()[T("refundOrder")]["_meta"][EFFECT].get("preview")

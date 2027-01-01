@@ -307,6 +307,8 @@ export function ServicePage({ id }: { id: string }) {
   const [note, setNote] = useState("");
   if (!s) return <Page title="Service"><Problem text={error} /></Page>;
   const t = s.live?.tools;
+  // Whether the revision that waits is the one to decide about the difference from the source.
+  const held = !!s.pending && (s.pending.origin === "drift" || s.pending.catalog === s.drift?.catalog);
   return (
     <Page
       title={s.name}
@@ -326,7 +328,7 @@ export function ServicePage({ id }: { id: string }) {
                 const r = await api<{ result: string; message: string } | null>("POST", `/services/${s.id}/check`, {});
                 setNote(
                   r?.result === "changed"
-                    ? "The definition changed. The new version is waiting for review."
+                    ? `The source differs from the live revision. ${r.message || "Nothing new was put up for review: the difference already waits, or a reviewer decided against it."}`
                     : r?.result === "error"
                       ? `The check failed. ${r.message}`
                       : "No changes upstream.",
@@ -360,9 +362,32 @@ export function ServicePage({ id }: { id: string }) {
         <p className="notice">
           The source has differed from the live revision since {when(s.drift.since)}, and no reviewer has decided about it.{" "}
           {s.settings.quarantine_on_drift
-            ? `${num(s.drift.tools.length)} ${s.drift.tools.length === 1 ? "tool is" : "tools are"} withheld from agents until a reviewer approves or rejects the change. Until then the source address and the quarantine setting stay as they are.`
+            ? `${num(s.drift.tools.length)} ${s.drift.tools.length === 1 ? "tool is" : "tools are"} withheld from agents until a reviewer decides about the change. Until then the source address and the quarantine setting stay as they are.`
             : "Agents keep the approved version. Quarantine is off for this service."}
-          {!s.pending && " The next check puts the change up for review."}
+          {held
+            ? ` Revision ${s.pending?.number} holds the change and is waiting for review.`
+            : s.pending
+              ? ` Revision ${s.pending.number}, which is waiting for review, is about something else. A reviewer can also decide to keep the live revision as it is.`
+              : " No revision holds the change now. The next check that can read the source puts it up for review. A reviewer can also decide to keep the live revision as it is."}
+          {!held && (
+            <>
+              {" "}
+              <Confirm
+                label="Keep the live revision"
+                sure={`What the source says is not taken, and is not put up for review again unless it changes.${s.settings.quarantine_on_drift ? " The withheld tools go back into service as they were approved." : ""}`}
+                onYes={async () => {
+                  await api("POST", `/services/${s.id}/keep-live`, { catalog: s.drift?.catalog, note: "" });
+                  await reload();
+                }}
+              />
+            </>
+          )}
+        </p>
+      )}
+      {!s.drift && s.kept_over && s.last_check?.result === "changed" && (
+        <p className="note">
+          The source differs from the live revision. On {when(s.kept_over.at)}, {s.kept_over.by} decided to keep the live revision, so that content is not
+          put up for review again.
         </p>
       )}
       {t && (

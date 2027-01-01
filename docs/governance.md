@@ -27,6 +27,8 @@ Set `KRONBORG_TWO_PERSON_REVIEW=true` to stop people approving their own work. E
 
 A revision that the scheduled check raised has nobody who asked, and still has the person who chose the source. The review names all of them, and an approval by any of them is refused.
 
+Two limits of this rule are worth knowing. The gateway cannot tell who runs an upstream: someone who can change what an API's source or an MCP server says, and who is also a reviewer, can change the content there and approve it here, unless they also chose the address. And for a service that 0.1.0 registered, the person who chose the source is worked out from the audit log at the first start of a later version. Where that log cannot tell two people apart, both count. Where it names nobody, the review says so.
+
 A reviewer's changes carry over to the next revision only for tools whose definition stayed the same.
 
 ### Findings
@@ -79,7 +81,7 @@ An acceptance is tied to the content of the declaration. If a later revision dec
 Two parts of a declaration depend on the server that publishes the tool:
 
 - **Undo.** A tool counts as undoable only where the caller can reach the undo tool: it must be on the same server, and every rule that gives the tool must give the undo tool as well. Otherwise the tool counts as irreversible there, and its risk rises to match.
-- **Preview.** An operation can declare a preview argument, such as `dry_run`: a call with it is said to change nothing. Nothing checks that, and if it is wrong, a real change runs without anyone being asked. So the review shows the declaration as a finding, the comparison calls out a preview that is new or changed, and a reviewer has to **accept the declaration** before it counts. Until then a call with that argument is treated like any other call to the tool, with the same risk and the same confirmation, and agents are not told about it. Once it is accepted and the declaration is in force, such a call counts as a read, needs no confirmation and is logged as a preview.
+- **Preview.** An operation can declare a preview argument, such as `dry_run`: a call with it is said to change nothing. Nothing checks that, and if it is wrong, a real change runs without anyone being asked. So the review shows the declaration as a finding, the comparison calls out a preview that is new or changed, and a reviewer has to **accept the preview** by name before it counts: accepting the declared class does not cover it. Until then a call with that argument is treated like any other call to the tool, with the same risk and the same confirmation, and agents are not told about it. Once the class and the preview are both accepted, such a call counts as a read, needs no confirmation and is logged as a preview.
 
 `kronborg lint` prints the declared class next to the risk, with an asterisk on claims that are waiting.
 
@@ -100,7 +102,13 @@ The gateway checks registered URLs every `KRONBORG_DRIFT_INTERVAL` seconds. It c
 
 Turn on **quarantine** for a service to also withhold the changed tools until review. Use it where calling a tool with an outdated definition could do harm.
 
-A quarantine ends in two ways only: the source goes back to what is live, or a reviewer decides about the change. Approving the changed definition publishes it. Rejecting it brings the approved tools back, and the same change is not raised again. Uploading another definition, or approving or rejecting one, is not a decision about the change: the tools that still differ from the source stay withheld, and the next check puts the change up for review again. While tools are withheld, the quarantine cannot be switched off and the source address cannot be changed. The service page shows since when the source has differed and how many tools are withheld.
+A quarantine ends only when the source goes back to what is live, or a reviewer decides about the change. Approving the changed definition publishes it. Rejecting it brings the approved tools back, and the same change is not raised again. Uploading another definition, or approving or rejecting one, is not a decision about the change: the tools that still differ from the source stay withheld. While a difference is on record, a check leaves a revision that someone else put up for review in place, and raises the change again once nothing is waiting. While tools are withheld, the quarantine cannot be switched off and the source address cannot be changed, by anyone.
+
+Sometimes no revision holds the change any more, for instance because an upload replaced it and the source has gone away since, so that no check can read it. Then a reviewer can **keep the live revision** on the service page: what the source said is not taken, the withheld tools return as they were approved, the decision is in the audit log, and the same content is not raised again. A publisher cannot do this alone.
+
+For an MCP server, a recorded difference is about the tools at one address. It ends when a revision with another address goes live.
+
+The service page shows since when the source has differed and how many tools are withheld.
 
 ## Access rules
 
@@ -122,14 +130,15 @@ By default a destructive call needs a person's yes. The gateway answers the firs
 The question lists the arguments one per line, each under the name of the field it sits in, such as `body.subject`. Line breaks inside a value, invisible characters and characters that reorder text on a screen are written as escapes, so a value cannot pass for a second line or hide part of itself. A call too large to show whole, which is more than 4,000 characters or a value of more than 400, is still asked about, with three safeguards:
 
 - The first line says that not all of the call is shown, and how many values are shortened or left out.
-- The shortest values come first, so a long value cannot push a short one out of sight.
+- The values that the tool's definition names come first, so a call cannot bury them under fields of its own invention. Among the rest, the shortest come first, so a long value cannot push a short one out of sight.
 - A shortened value keeps its beginning and its end and says how many characters are missing between them.
+- The last lines name what has no line, place by place: `body.note (300 characters)`, `ids[...] (1,800 more values)`, `70 values in body: x330, x331 and 68 more`.
 
 The audit record of the question notes how much was shown. Decline such a call if you need to see all of it.
 
 Clients on a protocol older than 2026-07-28 cannot be asked this way. The gateway refuses the call and explains why, unless the caller's rule skips confirmation.
 
-A call that uses an operation's [declared preview](#declared-effects) is not confirmed once a reviewer has accepted that declaration. Until then it is confirmed like any other call.
+A call that uses an operation's [declared preview](#declared-effects) is not confirmed once a reviewer has accepted that preview. Until then it is confirmed like any other call.
 
 The client shows the question, so a malicious client could answer it by itself. Confirmation protects people from a mistaken or manipulated model, not from their own client. For that, use access rules.
 

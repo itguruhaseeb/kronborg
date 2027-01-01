@@ -80,11 +80,18 @@ pub struct Service {
     #[serde(default)]
     pub last_check: Option<DriftCheck>,
     /// Who chose `source_url`. Whoever chooses where a definition is read from is an author of what is read.
+    ///
+    /// Absent only in a database that 0.1.0 wrote, until the first start of a later version works it
+    /// out from the audit log. That can leave two names, where the log does not say which of them it
+    /// was, and none, where it says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_set_by: Option<String>,
+    pub source_set_by: Option<Vec<String>>,
     /// Present while the source differs from the live revision and no reviewer has decided about that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift: Option<Drift>,
+    /// A reviewer's last decision to keep the live revision, whatever the source said then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_over: Option<Kept>,
     pub created_at: String,
 }
 
@@ -99,6 +106,20 @@ pub struct Drift {
     /// Tools of the live revision that are different at the source, or gone from it.
     pub tools: Vec<String>,
     pub since: String,
+}
+
+/// A reviewer decided that the live revision stays in service, and that what the source said is not taken.
+///
+/// This is how a recorded difference ends when no revision holds it any more. The same content is
+/// not raised again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Kept {
+    /// Hash of the catalog that the source had, and that was not taken.
+    pub catalog: String,
+    pub by: String,
+    pub at: String,
+    #[serde(default)]
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +163,11 @@ pub struct Override {
     /// asks for less caution than the gateway inferred. An explicit `risk` still wins.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub accept_effect: bool,
+    /// Accepts the declared preview too: that one form of the call changes nothing, so that form
+    /// needs no confirmation. It is a decision of its own because 0.1.0 had `accept_effect` and did
+    /// not show a reviewer the preview, so an acceptance from then cannot cover it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub accept_preview: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
@@ -204,8 +230,8 @@ impl Revision {
         let mut changed = o.is_some();
         // A preview is the claim that one form of the call changes nothing, which lets that form skip
         // the confirmation. Like every claim that asks for less caution, it counts only once a
-        // reviewer has accepted the declaration. Until then the tool has no preview.
-        if !o.is_some_and(|o| o.accept_effect)
+        // reviewer has accepted it, by name. Until then the tool has no preview.
+        if !o.is_some_and(|o| o.accept_effect && o.accept_preview)
             && let Some(e) = &mut t.effect
             && e.preview.take().is_some()
         {

@@ -70,7 +70,7 @@ const rank = { read: 0, write: 1, destructive: 2 } as const;
 /** A declaration that asks for less caution than the gateway applies, and that no reviewer has accepted. */
 const claim = (d: Declared | null | undefined, risk: Risk) => !!d && !d.in_force && rank[d.risk] < rank[risk];
 /** A declared preview that no reviewer has accepted. It would let one form of the call skip the confirmation. */
-const previewClaim = (d: Declared | null | undefined) => !!d && !!d.preview && !d.accepted;
+const previewClaim = (d: Declared | null | undefined) => !!d && !!d.preview && !d.preview_accepted;
 /** Anything in a declaration that waits for a reviewer. */
 const waiting = (d: Declared | null | undefined, risk: Risk) => claim(d, risk) || previewClaim(d);
 
@@ -85,7 +85,7 @@ function Effect({
   risk: Risk;
   accepted: boolean;
   editable: boolean;
-  onAccept: (yes: boolean) => void;
+  onAccept: (what: "all" | "class" | "none") => void;
 }) {
   if (!declared)
     return (
@@ -107,29 +107,34 @@ function Effect({
         <p>
           <b>Preview</b>: the definition says that a call with <span className="mono">{declared.preview.parameter}</span> set to{" "}
           <span className="mono">{JSON.stringify(declared.preview.value)}</span> changes nothing.{" "}
-          {declared.accepted && declared.in_force
-            ? "A reviewer accepted that, so such a call is not confirmed. It is logged as a preview."
-            : "Nobody has accepted that, so such a call is confirmed like the real one, and agents are not told about it."}
+          {declared.preview_accepted
+            ? "A reviewer accepted the preview, so such a call is not confirmed. It is logged as a preview."
+            : "Nobody has accepted the preview, so such a call is confirmed like the real one, and agents are not told that there is a preview."}
         </p>
       )}
       <p className="note">
         {declared.in_force
           ? accepted
-            ? "A reviewer accepted this declaration. The risk follows it, and agents are told."
-            : "The risk on this page matches the declaration, so agents are told."
+            ? `A reviewer accepted the declared class, ${declared.class}. The risk follows it, and agents are told the class.`
+            : `The risk on this page matches the declared class, ${declared.class}, so agents are told the class.`
           : claim(declared, risk)
-            ? `The API's author asks for this to count as ${declared.risk}. It stays ${risk}, and agents are not told, until a reviewer accepts.`
-            : "The risk on this page was set by hand and differs from the declaration, so agents are not told."}
+            ? `The API's author asks for this to count as ${declared.risk}. It stays ${risk}, and agents are not told the class, until a reviewer accepts.`
+            : "The risk on this page was set by hand and differs from the declared class, so agents are not told the class."}
       </p>
       {editable && (waiting(declared, risk) || accepted) && (
         <p className="actions">
           {waiting(declared, risk) && (
-            <button type="button" onClick={() => onAccept(true)}>
-              Accept the declaration
+            <button type="button" onClick={() => onAccept("all")}>
+              {declared.preview ? "Accept the class and the preview" : "Accept the declaration"}
+            </button>
+          )}
+          {declared.preview && (claim(declared, risk) || declared.preview_accepted) && (
+            <button type="button" className="quiet" onClick={() => onAccept("class")}>
+              Accept the class only
             </button>
           )}
           {accepted && (
-            <button type="button" className="quiet" onClick={() => onAccept(false)}>
+            <button type="button" className="quiet" onClick={() => onAccept("none")}>
               Withdraw the acceptance
             </button>
           )}
@@ -269,6 +274,10 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
           {r.origin === "drift" ? "Found by the gateway" : `Submitted by ${r.created_by}`} on {when(r.created_at)}. Calls go to{" "}
           <span className="mono">{r.base_url}</span>.
           {!!r.contributors?.length && ` Its content was read from an address chosen by, or in a check asked for by: ${r.contributors.join(", ")}.`}
+          {r.origin === "drift" &&
+            r.service.kind === "http" &&
+            r.service.source_set_by?.length === 0 &&
+            " Nobody is on record as having chosen the source of this service, so two-person review cannot count that person."}
         </>
       }
     >
@@ -372,7 +381,7 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
                             value={e.risk}
                             disabled={act.busy}
                             onChange={(x) =>
-                              patch(t.name, { risk: x.target.value === t.risk ? undefined : (x.target.value as Risk), accept_effect: undefined })
+                              patch(t.name, { risk: x.target.value === t.risk ? undefined : (x.target.value as Risk), accept_effect: undefined, accept_preview: undefined })
                             }
                           >
                             <option value="read">read</option>
@@ -411,7 +420,14 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
                               risk={e.risk}
                               accepted={!!r.overrides[t.name]?.accept_effect}
                               editable={editable && !act.busy}
-                              onAccept={(yes) => patch(t.name, yes ? { accept_effect: true, risk: undefined } : { accept_effect: undefined })}
+                              onAccept={(what) =>
+                                patch(
+                                  t.name,
+                                  what === "none"
+                                    ? { accept_effect: undefined, accept_preview: undefined }
+                                    : { accept_effect: true, accept_preview: what === "all" && !!e.declared?.preview ? true : undefined, risk: undefined },
+                                )
+                              }
                             />
                           </Detail>
                         </td>

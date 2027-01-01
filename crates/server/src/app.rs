@@ -90,6 +90,7 @@ pub async fn build(cfg: Config) -> anyhow::Result<(App, tokio::task::JoinHandle<
             Err(e) => return Err(e),
         }
     }
+    registry::upgrade(&db).await.context("cannot bring the database up to this version")?;
     let (audit, writer) = Audit::start(db.clone(), keys.clone()).await?;
     let egress =
         Egress::with_proxy(cfg.egress_allow.iter().flatten().copied().collect(), cfg.egress_proxy.as_deref().filter(|p| !p.is_empty()))?;
