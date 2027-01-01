@@ -21,6 +21,11 @@ const PHONE = { width: 390, height: 844 };
 const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL });
 const problems = [];
 const api = async (path) => (await fetch(`${url}/api${path}`, { headers: { authorization: `Bearer ${token}` } })).json();
+const send = async (path, body, as = token) => {
+  const r = await fetch(`${url}/api${path}`, { method: "POST", headers: { authorization: `Bearer ${as}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error(`POST ${path} answered ${r.status}: ${await r.text()}`);
+  return r.json();
+};
 const until = async (what, seconds, why) => {
   for (const end = Date.now() + seconds * 1000; Date.now() < end; await new Promise((r) => setTimeout(r, 200))) {
     const found = await what();
@@ -30,7 +35,7 @@ const until = async (what, seconds, why) => {
 };
 
 /** A signed-in page of one size and colour scheme, with what the pictures need. */
-async function visitor(size, scheme, scale) {
+async function visitor(size, scheme, scale, as = token) {
   const context = await browser.newContext({ viewport: size, colorScheme: scheme, deviceScaleFactor: scale, isMobile: size === PHONE, hasTouch: size === PHONE });
   const page = await context.newPage();
   let asking = 0;
@@ -82,7 +87,7 @@ async function visitor(size, scheme, scale) {
     await page.waitForSelector("dialog[open]", { state: "detached" });
   };
   await page.goto(url);
-  await page.fill("input", token);
+  await page.fill("input", as);
   await page.click("button[type=submit]");
   await page.waitForSelector("nav");
   await settled();
@@ -108,7 +113,9 @@ if (key) {
   await shot("overview", true);
   await open("approvals", "article.request");
   await shot("approvals");
-  const phone = await visitor(PHONE, "light", 2);
+  // The one who decides is a person with a name and the approver role, and not whoever set the gateway up.
+  const dana = (await send("/operators", { name: "dana", roles: ["approver"] })).token;
+  const phone = await visitor(PHONE, "light", 2, dana);
   await phone.open(`approvals/${request.id}`, "article.request button:has-text('Approve')");
   await phone.shot("approval-phone", true, "article.request");
   await phone.page.click("article.request button:has-text('Approve')");
@@ -123,10 +130,16 @@ if (key) {
   await page.click("main a:has-text('Support copilot')");
   await page.waitForSelector("main h1:has-text('Support copilot')");
   await shot("agent", true);
-  await page.click("main button:has-text('Pause')");
-  await page.waitForSelector("dialog[open]");
-  await answer("Its refunds are being checked");
-  await page.waitForSelector("main .badge:has-text('paused')");
+  // The same person pauses the agent. The dialog is the console's, so she does it from her own page.
+  const desk2 = await visitor(WIDE, "light", 1, dana);
+  await desk2.open("agents", "main .panel table");
+  await desk2.page.click("main a:has-text('Support copilot')");
+  await desk2.page.waitForSelector("main h1:has-text('Support copilot')");
+  await desk2.page.click("main button:has-text('Pause')");
+  await desk2.page.waitForSelector("dialog[open]");
+  await desk2.answer("Its refunds are being checked");
+  await desk2.page.waitForSelector("main .badge:has-text('paused')");
+  await desk2.page.context().close();
   await Promise.race([ended, new Promise((_, no) => setTimeout(() => no(new Error(`the agent went on after it was paused:\n${said}`)), 20000))]);
   await open(`runs/${encodeURIComponent("consumer:support-copilot")}/run/${RUN}`, "main table");
   await page.waitForSelector("main td:has-text('Agent paused')");

@@ -4,44 +4,45 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25641309.svg)](https://doi.org/10.5281/zenodo.25641309)
 
-**One gateway for what AI agents think with and what they act on.**
+**One gateway for what your agents think with and what they act on.**
 
-Kronborg is a self-hosted gateway between AI agents and what they use: your organization's APIs, published as MCP tools once a person has reviewed them, and the models the agents call. Each agent has one identity. Its model calls and its tool calls pass the same gate, a person can approve or stop any of it, and one record shows what happened.
-
-It is built for the platform or security engineer who has to let a team's agents use an internal API and answer for it afterwards. It is one Rust binary with a built-in web console. It needs no other service for a single instance, and PostgreSQL for several.
-
-<p align="center"><img src="docs/images/approval-phone.png" alt="A refund that an agent asked for, on a phone: what it does, that it cannot be undone, who asked, the arguments, and the buttons Approve and Refuse" width="330"></p>
-
-*An agent asked for a refund. The API's definition says that a refund cannot be undone, so the call waits until a person approves or refuses it, here on a phone. The yes is for this call with these arguments and for no other.*
+Kronborg is a self-hosted gateway between AI agents and the systems they use: your organization's APIs, published as MCP tools once a person has reviewed them, and the models the agents call. Every model request and every tool call passes the same gate. Each agent has an owner, a person can approve or stop what it does, and one page shows what happened. It is one Rust binary with a built-in web console. It needs no other service for a single instance, and PostgreSQL for several.
 
 ![One run of an agent on one page: its model calls and tool calls in order, the refund that waited, who approved it, and the pause](docs/images/run.png)
 
-*The same run afterwards, in order: what the agent asked a model, which tools it called, who approved the refund, and the moment an operator paused the agent. The call after the pause was refused.*
+*One run of the demo agent, in order. It asked a model, read an order and asked for a refund, which waited until dana approved it. Then dana paused the agent, and its next call was refused.*
 
-**See this in five minutes.** The [quick start](#quick-start) plays the story above on your machine, with a sample API, a mock model provider and a scripted agent. It needs no account and no key of a model provider.
+<p align="center"><img src="docs/images/approval-phone.png" alt="A refund that an agent asked for, on a phone: what it does, that it cannot be undone, who asked, the arguments, and the buttons Approve and Refuse" width="330"></p>
+
+*The same refund while it waited, on dana's phone. The API's definition says that a refund cannot be undone, so it runs only with a person's yes. The yes is for this call with these arguments and for no other.*
+
+**See this in five minutes.** The [quick start](#quick-start) plays this story on your machine, with a sample API, a mock model provider and a scripted agent. It needs no account and no key of a model provider.
 
 **Try one part without installing anything.** [Paste an API definition into this page](https://itguruhaseeb.github.io/kronborg/) and see which of its operations an agent could not take back. The check runs in your browser and nothing is uploaded.
 
 ## Why another gateway
 
-Most gateways for agents route calls and count them. Kronborg is built around the decisions a person has to make: which tools an agent may see, which calls need a yes, when an agent has to stop, and what happened afterwards. It treats every tool definition as untrusted input, and every agent as something that has an owner.
+Most gateways for agents route calls and count them. Kronborg is built around the decisions a person has to make: which tools an agent may see, which calls need a yes, when an agent has to stop, and what happened afterwards. It is for the platform or security engineer who has to let a team's agents use an internal API and answer for it afterwards.
+
+- **Every agent has an owner and a stop button.** An operator pauses one agent, or stops all agent traffic, with a reason on record. It holds on every replica within two seconds, for tools and for models.
+- **A person approves what is risky.** A destructive call waits for a yes: from the person at the client through MCP elicitation, or from an approver in the console's [inbox](docs/governance.md#approvals-inbox) when the agent runs by itself. The approver sees every argument and whether the call can be undone, and one approval covers one call with exactly those arguments.
+- **Models pass the same gate.** An agent calls its [models](docs/models.md) through the gateway with the key it uses for tools, in the OpenAI or the Anthropic format. A route's rules say which agent may use which model, each agent can have a daily budget in tokens or in money, the provider's key stays in the gateway, and a pause cuts off an answer that is still being written.
+- **One page for each run.** What an agent did in one piece of work is on [one page](docs/governance.md#runs), in order: model calls, tool calls, who approved what, what was refused and why. The record holds names and digests, never a prompt, an answer or the value of an argument.
+- **A call can be taken back where its API declares how.** An approver [undoes it](docs/governance.md#undo) from the run's page, with the call's own arguments, once, and also while all agents are stopped. This is off until you turn it on for a server, because it means keeping those arguments: encrypted, for as long as the API says the call can be undone, and never more than 30 days.
+
+What an agent gets to see at all is decided earlier, when an API is registered. Kronborg treats every tool definition as untrusted input:
 
 - **Any API becomes tools.** Register OpenAPI 3.x, Swagger 2.0 or another MCP server. For an application with no definition, record its traffic in a browser and register the HAR file.
 - **Agents see only what a person approved.** An approval is tied to a hash of the exact definitions. When the source changes later, agents keep the approved version and the change waits for review.
-- **Risk is explicit.** Each tool is read, write or destructive. An API's author can [declare what an operation does](standards/operation-effects.md), and the gateway treats that as a claim: it can raise a risk at once, and lower one only after a reviewer accepts it.
-- **Definitions are pinned.** Every published tool carries a [digest](standards/tool-definition-digest.md) of exactly what the agent reads. Approvals, confirmations and audit records refer to it, and clients can check it themselves.
-- **A person says yes to what cannot be undone.** Destructive calls ask a person: the one at the client through MCP elicitation, or an approver in the console's [inbox](docs/governance.md#approvals-inbox) when the agent runs by itself. The call waits, the approver sees every argument, and one approval covers one call with exactly those arguments.
-- **What can be undone, a person can take back.** Where the API declares how a call is undone, an approver [takes it back](docs/governance.md#undo) from the run's page, with the call's own arguments, once, and also while all agents are stopped. This is off until you turn it on for a server, because it means keeping those arguments: encrypted, for as long as the API says the call can be undone, and never more than 30 days.
-- **Every agent has an owner and a stop button.** An operator pauses one agent, or stops all agent traffic, with a reason on record. It holds on every replica within two seconds, for tools and for models.
-- **Models pass the same gate.** An agent calls its [models](docs/models.md) through the gateway with the key it uses for tools, in the OpenAI or the Anthropic format. The provider's key stays in the gateway, each agent can have a daily budget in tokens or in money, and a pause cuts off an answer that is still being written.
-- **One page per run.** What an agent did in one piece of work is on [one page](docs/governance.md#runs), in order: model calls, tool calls, who approved what, what was refused and why. The record holds names and digests, never a prompt, an answer or the value of an argument.
+- **Risk is explicit, and definitions are pinned.** Each tool is read, write or destructive. An API's author can [declare what an operation does](standards/operation-effects.md), which the gateway takes as a claim until a reviewer accepts it. Every published tool carries a [digest](standards/tool-definition-digest.md) of exactly what the agent reads, and approvals and audit records refer to it.
 - **Credentials stay put.** Upstream secrets are encrypted and bound to the host they were stored for. Agents never see them.
-- **Large APIs fit.** Search mode replaces GitHub's 1,307 tools, about 565,000 tokens of definitions, with two tools of about 275 tokens.
-- **Current protocol.** It serves the stateless MCP 2026-07-28 and older clients (2025-03-26 to 2025-11-25) at the same URL.
+- **Large APIs fit, and current clients connect.** Search mode replaces GitHub's 1,307 tools, about 565,000 tokens of definitions, with two tools of about 275 tokens. The gateway serves the stateless MCP 2026-07-28 and older clients (2025-03-26 to 2025-11-25) at the same URL.
 
 ![Reviewing an API update that hides instructions for the model](docs/images/review.png)
 
 *An API changed its definition and slipped in instructions for the model. The gateway kept serving the approved version, left the changed tool off, and shows the reviewer what is different.*
+
+**Where it stands.** Kronborg is young. No team outside the project runs it yet, nobody outside has audited its security, and its model routes were tested against a mock provider only. It does not promise to stop prompt injection: it limits what an agent can reach and do, asks a person before what cannot be undone, and keeps the record. The [known limits](docs/security.md#known-limits) are written down.
 
 ## Quick start
 
@@ -168,11 +169,11 @@ The gateway works the same way. An API declares what each tool does and is held 
 ## When to use something else
 
 - You need agent-to-agent traffic: Kronborg does not carry it. [agentgateway](https://github.com/agentgateway/agentgateway) describes itself as a gateway for models, MCP and A2A.
-- You mainly need to reach many model providers, with fallback between them and caching: look at [LiteLLM](https://github.com/BerriAI/litellm) or [Bifrost](https://github.com/maximhq/bifrost). Kronborg's model routes speak the OpenAI and the Anthropic chat formats, have no fallback and no cache, and were tested against a mock provider only.
+- You mainly need to reach many model providers, with fallback, load balancing or caching between them: look at [LiteLLM](https://github.com/BerriAI/litellm) or [Bifrost](https://github.com/maximhq/bifrost). Kronborg's model routes speak the OpenAI and the Anthropic chat formats, have no fallback and no cache, and were tested against a mock provider only.
 - You need MCP resources and prompts, or a plugin ecosystem, today: look at [ContextForge](https://github.com/IBM/mcp-context-forge).
 - You already run [Kong](https://github.com/Kong/kong) or [Tyk](https://github.com/TykTechnologies/tyk) and want MCP there: check their MCP features first.
 
-Kronborg is young. Version 0.2 has automated tests and no production users yet, and nobody outside the project has audited it. It does not promise to stop prompt injection: it limits what an agent can reach and do, asks a person before what cannot be undone, and keeps the record. The [known limits](docs/security.md#known-limits) are written down.
+Where Kronborg stands today, and what it does not promise, is said [above](#why-another-gateway) and under [known limits](docs/security.md#known-limits).
 
 ## Documentation
 

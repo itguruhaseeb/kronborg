@@ -19,8 +19,8 @@ Kronborg is also the Elsinore of *Hamlet*. That is a coincidence we do not use.
 | | |
 |---|---|
 | Motto | Nothing passes undeclared. |
-| In one line | One gateway for what AI agents think with and what they act on. |
-| In one paragraph | Kronborg is the open source gateway between AI agents and what they use: your organization's APIs and the models the agents call. Each agent has one identity. Its model calls and its tool calls pass the same gate, a person can approve or stop any of it, and one record shows what happened. |
+| In one line | One gateway for what your agents think with and what they act on. Where the line stands by itself, as on the banner and the link card, it says "AI agents". |
+| In one paragraph | Kronborg is a self-hosted gateway between AI agents and the systems they use: your organization's APIs and the models the agents call. Every model request and every tool call passes the same gate. Each agent has an owner, a person can approve or stop what it does, and one page shows what happened. |
 | For tools, in one line | Turn your organization's APIs into governed MCP servers. |
 | The method | Declare, pin, prove. |
 
