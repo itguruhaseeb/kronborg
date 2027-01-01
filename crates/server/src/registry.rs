@@ -478,7 +478,7 @@ pub async fn check_drift(app: &App, svc: &Service, asked_by: Option<&str>) -> an
     // another revision was live was about another difference, and says nothing here.
     let since_live = |r: &&Revision| live.is_none_or(|l| r.number > l.number);
     let rejected = history.iter().filter(same).filter(since_live).any(|r| r.status == Status::Rejected);
-    let kept = watch.kept_over.as_ref().is_some_and(|k| k.catalog == hash && live.is_some_and(|l| l.id == k.live));
+    let kept = watch.kept_over.as_ref().is_some_and(|k| k.catalog == hash && live.is_some_and(|l| k.holds_for(l)));
     let decided = rejected || kept;
     if decided {
         record_difference(app, svc, live, None).await?;
@@ -564,13 +564,20 @@ async fn note_check(app: &App, svc: &Service, check: DriftCheck) -> anyhow::Resu
 
 /// Makes a watch be about the revision that has gone live.
 ///
-/// A decision to keep the revision that was live before says nothing about this one, so it ends.
+/// A reviewer's decision against a change was made while another revision was live. It goes over to
+/// this one only when the two are the same in everything a call depends on, and otherwise it ends:
+/// the same content at the source is then a difference again, which a reviewer decides about again.
+/// A decision that is taken over keeps its person and its time, and says which revision it was
+/// taken over for. It never ends the record of a difference that nobody has decided about.
 /// The record of an unreviewed difference ends if the reviewer approved what the source says. It
 /// ends too when an MCP server at another address goes live, because the record was about the
 /// tools at the address that is no longer read. Otherwise the source still differs from what is
 /// now live, and the tools it differs in stay withheld.
 fn settle_drift(w: &mut Watch, svc: &Service, approved: &Revision, history: &[Revision]) {
-    (w.kept_over, w.live) = (None, Some(approved.id.clone()));
+    let before = w.live.replace(approved.id.clone());
+    let held = |k: &Kept| before.as_deref().is_some_and(|b| k.live == b || k.carried_to.as_deref() == Some(b));
+    w.kept_over =
+        w.kept_over.take().filter(|k| held(k) && k.carries_to(approved, svc)).map(|k| Kept { carried_to: Some(approved.id.clone()), ..k });
     let Some(d) = &mut w.drift else { return };
     let found: Vec<&Revision> = history.iter().filter(|r| r.catalog_hash == d.catalog).collect();
     let here = found.iter().find(|r| r.base_url == approved.base_url);

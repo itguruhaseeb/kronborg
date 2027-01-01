@@ -189,17 +189,64 @@ pub struct Drift {
 ///
 /// This is how a recorded difference ends when no revision holds it any more. The same content is
 /// not raised again while that revision is live.
+///
+/// The decision goes over to the next live revision only when that one is the same in everything a
+/// call depends on, see `carries_to`. It is then still this person's decision of that time, and
+/// `carried_to` says which revision it was taken over for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Kept {
     /// Hash of the catalog that the source had, and that was not taken.
     pub catalog: String,
-    /// The revision that was live, and stayed. The decision says nothing about any other.
+    /// The revision that was live, and stayed. The decision was made against this one.
     #[serde(default)]
     pub live: String,
     pub by: String,
     pub at: String,
     #[serde(default)]
     pub note: String,
+    /// `rejected` where the reviewer rejected the revision that held the change. Empty where the
+    /// reviewer kept the live revision with no revision to reject.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub how: String,
+    /// What the live revision was then: its address, tools and reviewer's settings in one hash.
+    /// Empty in a decision that 0.1 stored, or after a replica of 0.1 wrote it: such a decision
+    /// holds for the revision it names and no other.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content: String,
+    /// How the credential was sent then, without the secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<serde_json::Value>,
+    /// The live revision that the decision was taken over for, where it is not the one it was made against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_to: Option<String>,
+}
+
+impl Kept {
+    /// A decision as it is stored when it is made, against the revision that is live.
+    pub fn against(live: &Revision, svc: &Service, catalog: String, by: String, at: String, note: String, how: &str) -> Kept {
+        let auth = serde_json::to_value(&svc.auth).ok();
+        Kept { catalog, live: live.id.clone(), by, at, note, how: how.into(), content: live.content_hash(), auth, carried_to: None }
+    }
+
+    /// Whether the decision is in force while this revision is live.
+    pub fn holds_for(&self, live: &Revision) -> bool {
+        self.live == live.id || self.carried_to.as_deref() == Some(live.id.as_str())
+    }
+
+    /// Whether the decision goes over to a revision that has just gone live in place of the one it holds for.
+    ///
+    /// Only when nothing that decides what a call does is different: the same address written the
+    /// same way, the same tools, the same settings of a reviewer on them, and the credential sent in
+    /// the same way. And not when the one who decided wrote or brought in the new revision, because
+    /// that would be one person deciding about their own work.
+    pub fn carries_to(&self, next: &Revision, svc: &Service) -> bool {
+        let authors = || std::iter::once(&next.created_by).chain(&next.edited_by).chain(&next.contributors);
+        !self.content.is_empty()
+            && self.content == next.content_hash()
+            && self.auth.is_some()
+            && self.auth == serde_json::to_value(&svc.auth).ok()
+            && !authors().any(|a| crate::auth::same_person(a, &self.by))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -404,8 +404,10 @@ export function ServicePage({ id, me }: { id: string; me: Me }) {
       )}
       {!s.drift && s.kept_over && s.last_check?.result === "changed" && (
         <p className="note">
-          The source differs from the live revision. On {when(s.kept_over.at)}, {s.kept_over.by} decided to keep the live revision, so that content is not
-          put up for review again while this revision is live.
+          The source differs from the live revision. On {when(s.kept_over.at)}, {s.kept_over.by}{" "}
+          {s.kept_over.how === "rejected" ? "rejected that change" : "decided to keep the live revision"}, so that content is not put up for review again
+          while this revision is live.
+          {s.kept_over.carried_to && " The decision was made for the revision before this one, which was the same in its address, its tools and its settings."}
         </p>
       )}
       {t && (
