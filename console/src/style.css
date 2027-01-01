@@ -35,6 +35,10 @@
 body { margin: 0; }
 h1, h2, h4, p, ul, ol, dl, dd, figure, fieldset { margin: 0; padding: 0; }
 h1 { font: 600 1.75rem/1.2 var(--display); letter-spacing: -0.01em; text-wrap: balance; }
+/* A page is named after what it shows, and that can be an id of 32 characters. It breaks before it widens the page. */
+h1 { overflow-wrap: break-word; }
+header.page { min-width: 0; }
+header.page > div:first-child { min-width: 0; max-width: 100%; }
 h2 { font-size: 1rem; }
 h4 { font-size: 0.85rem; color: var(--soft); }
 a { color: var(--accent); text-underline-offset: 3px; }
@@ -48,7 +52,9 @@ td > small, td > div > small, label small { display: block; }
 nav { position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 1.25rem; padding: 1.25rem 0.75rem; border-right: 1px solid var(--line); background: var(--surface); overflow-y: auto; }
 /* The menu: three pages of their own, then groups under a small heading. On a phone it is folded under a button. */
 nav .top :is(.waits, .menu) { display: none; }
-#menu { display: flex; flex-direction: column; gap: 1rem; flex: 1; }
+/* In a low window or with larger text the menu is taller than the window. It scrolls then, and nothing in it is squeezed. */
+nav > * { flex-shrink: 0; }
+#menu { display: flex; flex-direction: column; gap: 1rem; flex: 1 0 auto; }
 nav .group { padding: 0 0.7rem 0.2rem; font-size: 0.74rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--soft); }
 nav ul { list-style: none; display: grid; gap: 2px; }
 nav li a { display: block; padding: 0.42rem 0.7rem; border-radius: 6px; color: var(--ink); text-decoration: none; }
@@ -70,6 +76,9 @@ main > form { display: grid; gap: 1.25rem; }
 main > .danger, main > .confirm { justify-self: start; }
 header.page, .panel > header, dialog > header { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap; }
 .actions { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+/* A list shows its longest entry, and a long name would make it wider than the page. It may shrink instead. */
+.actions { min-width: 0; max-width: 100%; }
+.actions > select { min-width: 0; flex: 0 1 auto; }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
 .panel > header { padding: 0.9rem 1.1rem; }
 .pad { padding: 0.9rem 1.1rem; }
@@ -165,52 +174,63 @@ legend { margin-bottom: 0.4rem; }
 td.step { min-width: 13rem; }
 /* A cell that begins with a name keeps room for one of ordinary length, so that it does not break in the middle. */
 td.named { min-width: 14rem; }
-/* The steps of a run have seven columns. In a window of a small laptop they do not fit side by side:
-   "What" was squeezed to a word a line. There a step takes two lines, its facts in columns and under
-   them what it was. Every row has the same columns. Narrower than that, a table is a list of blocks. */
-@media (min-width: 1001px) and (max-width: 1300px) {
-  table:has(td.step) > * > tr { display: grid; grid-template-columns: 6.2rem minmax(0, 1.45fr) minmax(0, 1.1fr) minmax(0, 1.45fr) 4.6rem 8rem; }
-  table:has(td.step) :is(th, td) { min-width: 0; padding-left: 0.5rem; padding-right: 0.5rem; }
-  table:has(td.step) :is(th, td):first-child { padding-left: 1.1rem; }
-  table:has(td.step) :is(th, td):last-child { padding-right: 1.1rem; }
-  table:has(td.step) th:nth-child(3) { display: none; }
-  table:has(td.step) td.step + td { grid-column: 2 / -1; grid-row: 2; border-top: 0; padding-top: 0; }
-  table:has(td.step) td.step + td:empty { display: none; }
-}
-/* The list of runs has up to nine columns. On a wide screen they stand side by side, and a name or a date
-   is not broken. In a window of a laptop the columns get fixed shares of the width, and what a
-   run still waits for goes on a line of its own under them. */
-table.runs td:first-child { min-width: 8rem; }
-td.date { white-space: nowrap; }
-@media (min-width: 1001px) and (max-width: 1400px) {
-  table.runs > * > tr { display: grid; grid-template-columns: minmax(7.8rem, 1fr) minmax(6.6rem, 1.25fr) 4.6rem 5rem 5.6rem 4.6rem minmax(6rem, 1.05fr); }
-  table.runs.by-agent > * > tr { grid-template-columns: minmax(7.8rem, 1fr) minmax(8.4rem, 1fr) minmax(6.6rem, 1.25fr) 4.6rem 5rem 5.6rem 4.6rem minmax(6rem, 1.05fr); }
-  table.runs :is(th, td) { min-width: 0; padding-left: 0.5rem; padding-right: 0.5rem; overflow-wrap: break-word; }
-  table.runs :is(th, td):first-child { padding-left: 1.1rem; min-width: 0; }
-  table.runs :is(th, td):nth-last-child(2) { padding-right: 1.1rem; }
-  /* The shares suit the usual typeface. In a wider one a heading or a value takes two lines and stays in its column. */
-  table.runs :is(th, td.nowrap, td.date) { white-space: normal; }
-  table.runs th:last-child, table.runs td:last-child:empty { display: none; }
-  table.runs td:last-child { grid-column: 1 / -1; border-top: 0; padding: 0 1.1rem 0.6rem; }
+/* Which form a table has is chosen in ui.tsx by measuring: a table while it fits where it stands, then,
+   for the three tables below, rows on two lines, then a list of blocks. The width a table needs depends
+   on what is in it, on the typeface and on the size of the text, and a limit on the width of the window
+   knows none of them. */
 
-  /* The audit log has six columns, and two of them hold names that are not to be broken. Here a record
-     takes two lines: when, who, what and how it ended in columns, and under what was done, what it was done to. */
-  table.audit > * > tr:not(.open) { display: grid; grid-template-columns: 13rem minmax(0, 1fr) minmax(0, 1.2fr) 11rem 6.4rem; }
-  table.audit > tbody > tr.open, table.audit > tbody > tr.open > td { display: block; }
-  table.audit :is(th, td) { min-width: 0; padding-left: 0.5rem; padding-right: 0.5rem; }
-  table.audit :is(th, td):first-child { padding-left: 1.1rem; }
-  table.audit :is(th, td):last-child { padding-right: 1.1rem; }
-  table.audit td.nowrap { white-space: normal; }
-  table.audit th:nth-child(4), table.audit tr:not(.open) > td:nth-child(4):empty { display: none; }
-  table.audit tr:not(.open) > td:nth-child(4) { grid-column: 3 / -1; grid-row: 2; border-top: 0; padding-top: 0; color: var(--soft); }
-  table.audit tr:not(.open) > td:nth-child(4)::before { content: "To"; content: "To" / ""; margin-right: 0.5rem; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 0.82rem; font-weight: 550; }
-  table.audit tr.open pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-}
-/* Narrower than that, the time of a record stands under its date, which leaves the names their room. */
-@media (min-width: 1001px) and (max-width: 1179px) {
-  table.audit > * > tr:not(.open) { grid-template-columns: 8.4rem minmax(0, 1fr) minmax(0, 1.2fr) 11rem 6.4rem; }
-  table.audit > tbody > tr:not(.open) > td:first-child { grid-row: 1 / span 2; }
-}
+/* In a table a word or a name is kept whole. A column is then never narrower than its longest word, so
+   a table that has too little room is wider than its place, which is how ui.tsx sees that it does not
+   fit. An address or a digest may break anywhere, and ui.tsx marks those. */
+table:not(.fits, [data-form="blocks"]) > * > tr > :is(th, td):not([colspan]),
+table:not(.fits, [data-form="blocks"]) > * > tr > :is(th, td):not([colspan]) .mono { overflow-wrap: break-word; }
+[data-any] { overflow-wrap: anywhere !important; }
+/* While a form is measured no word breaks at all. */
+table[data-probe] > * > tr > :is(th, td):not([colspan], [data-any]),
+table[data-probe] > * > tr > :is(th, td):not([colspan]) :not([data-any], [data-any] *) { overflow-wrap: normal !important; }
+
+/* The steps of a run have seven columns. Where they do not fit side by side a step takes two lines,
+   its facts in columns and under them what it was. Every row has the same columns. */
+table.stepped[data-form="lines"] > * > tr { display: grid; grid-template-columns: 6.2rem minmax(0, 1.45fr) minmax(0, 1.1fr) minmax(0, 1.45fr) 4.6rem 8rem; }
+table.stepped[data-form="lines"] > * > tr > :is(th, td) { min-width: 0; padding-left: 0.5rem; padding-right: 0.5rem; }
+table.stepped[data-form="lines"] > * > tr > :is(th, td):first-child { padding-left: 1.1rem; }
+table.stepped[data-form="lines"] > * > tr > :is(th, td):last-child { padding-right: 1.1rem; }
+table.stepped[data-form="lines"] > thead > tr > th:nth-child(3) { display: none; }
+table.stepped[data-form="lines"] > tbody > tr > td.step + td { grid-column: 2 / -1; grid-row: 2; border-top: 0; padding-top: 0; }
+table.stepped[data-form="lines"] > tbody > tr > td.step + td:empty { display: none; }
+
+/* The list of runs has up to nine columns. As rows on two lines the columns get fixed shares of the
+   width, and what a run still waits for goes on a line of its own under them. */
+table.runs td:first-child { min-width: 8rem; }
+/* Side by side, a run's name gets a good share of the width before the figures do, so that a long name takes two lines and not eight. */
+table.runs[data-form="table"] > thead > tr > th:first-child { width: 26%; }
+table.runs.by-agent[data-form="table"] > thead > tr > th:nth-child(2) { width: 17%; }
+td.date { white-space: nowrap; }
+/* What is left after the figures goes to the name, which is the one thing here that can be long. */
+table.runs[data-form="lines"] > * > tr { display: grid; grid-template-columns: minmax(7.8rem, 1fr) minmax(6.6rem, 10.4rem) 5.4rem 5rem 5.6rem 4.6rem minmax(6rem, 8.8rem); }
+table.runs.by-agent[data-form="lines"] > * > tr { grid-template-columns: minmax(7.8rem, 1.6fr) minmax(8.4rem, 1fr) minmax(6.6rem, 10.4rem) 5.4rem 5rem 5.6rem 4.6rem minmax(6rem, 8.8rem); }
+table.runs[data-form="lines"] > * > tr > :is(th, td) { min-width: 0; padding-left: 0.5rem; padding-right: 0.5rem; }
+table.runs[data-form="lines"] > * > tr > :is(th, td):first-child { padding-left: 1.1rem; }
+table.runs[data-form="lines"] > * > tr > :is(th, td):nth-last-child(2) { padding-right: 1.1rem; }
+/* The shares suit the usual typeface. In a wider one a heading or a date takes two lines and stays in its column. */
+table.runs[data-form="lines"] > * > tr > :is(th, td.nowrap, td.date) { white-space: normal; }
+table.runs[data-form="lines"] > * > tr > :is(th:last-child, td:last-child:empty) { display: none; }
+table.runs[data-form="lines"] > tbody > tr > td:last-child { grid-column: 1 / -1; border-top: 0; padding: 0 1.1rem 0.6rem; }
+
+/* The audit log has six columns, and two of them hold names. As rows on two lines a record has when,
+   who, what and how it ended in columns, the time under its date, and under what was done, what it
+   was done to. */
+table.audit[data-form="lines"] > * > tr:not(.open) { display: grid; grid-template-columns: 8.4rem minmax(0, 1fr) minmax(0, 1.2fr) 11rem 6.4rem; }
+table.audit[data-form="lines"] > tbody > tr.open, table.audit[data-form="lines"] > tbody > tr.open > td { display: block; }
+table.audit[data-form="lines"] > * > tr > :is(th, td) { min-width: 0; padding-left: 0.5rem; padding-right: 0.5rem; }
+table.audit[data-form="lines"] > * > tr > :is(th, td):first-child { padding-left: 1.1rem; }
+table.audit[data-form="lines"] > * > tr > :is(th, td):last-child { padding-right: 1.1rem; }
+table.audit[data-form="lines"] > tbody > tr > td.nowrap { white-space: normal; }
+table.audit[data-form="lines"] > tbody > tr:not(.open) > td:first-child { grid-row: 1 / span 2; }
+table.audit[data-form="lines"] > thead > tr > th:nth-child(4), table.audit[data-form="lines"] > tbody > tr:not(.open) > td:nth-child(4):empty { display: none; }
+table.audit[data-form="lines"] > tbody > tr:not(.open) > td:nth-child(4) { grid-column: 3 / -1; grid-row: 2; border-top: 0; padding-top: 0; color: var(--soft); }
+table.audit[data-form="lines"] > tbody > tr:not(.open) > td:nth-child(4)::before { content: "To"; content: "To" / ""; margin-right: 0.5rem; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 0.82rem; font-weight: 550; }
+table:is([data-form="lines"], [data-form="blocks"]) tr.open pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .shares { gap: 0.9rem; }
 .share .bar { display: block; height: 6px; margin-top: 0.35rem; border-radius: 3px; background: var(--wash); max-width: 28rem; overflow: hidden; }
 .share .bar i { display: block; height: 100%; background: var(--accent); }
@@ -313,28 +333,46 @@ dialog footer .note { margin-right: auto; font-size: 0.88rem; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 
-/* Up to the width of a tablet held upright, with the menu at its side, a table of many columns does not fit. */
+/* A table that does not fit where it stands, and every table on a phone: scrolling it sideways would hide
+   its columns. Each row becomes a block of its own: the first cell across the top and the others side by
+   side, each under the heading of its column, which ui.tsx copies into data-label. */
+table[data-form="blocks"], table[data-form="blocks"] > tbody { display: block; }
+/* The headings stay for a screen reader and take no room: the row of them is set in no size at all, so that nothing of it reaches past the page. */
+table[data-form="blocks"] > thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+table[data-form="blocks"] > thead > tr > th { font-size: 0; padding: 0; border: 0; }
+table[data-form="blocks"] > tbody > tr { display: grid; grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr)); gap: 0.55rem 0.9rem; padding: 0.8rem 1.1rem; border-top: 1px solid var(--line); }
+table[data-form="blocks"] > tbody > tr > td { display: block; padding: 0; border: 0; min-width: 0; overflow-wrap: break-word; }
+/* Across the whole width: what names the row, what is typed into, and names and addresses, which are not to be broken in the middle. */
+table[data-form="blocks"] > tbody > tr > :is(td:first-child, td[colspan], td.wide, td.mono, td:has(input:not([type="checkbox"]), textarea, .clip, .mono)) { grid-column: 1 / -1; }
+/* Set by the script for a value that is wider than its share of the row. */
+table[data-form="blocks"] > tbody > tr > td[data-wide] { grid-column: 1 / -1; }
+table[data-form="blocks"] > tbody > tr > td[data-label]::before { content: attr(data-label); content: attr(data-label) / ""; display: block; font-size: 0.78rem; font-weight: 550; color: var(--soft); }
+table[data-form="blocks"] > tbody > tr > td:empty { display: none; }
+table[data-form="blocks"] > tbody > tr > .n { text-align: left; }
+table[data-form="blocks"] > tbody > tr > td.date { white-space: normal; }
+table[data-form="blocks"] > tbody > tr > td .clip { max-width: none; }
+table[data-form="blocks"] > tbody > tr > td :is(input:not([type="checkbox"]), select, textarea) { max-width: 100%; }
+.panel > table[data-form="blocks"]:first-child > tbody > tr:first-child, .panel > .scroll:first-child > table[data-form="blocks"] > tbody > tr:first-child { border-top: 0; }
+table[data-form="blocks"] > tbody > tr.open { background: var(--page); }
+
+/* What a change waits for and its date stand side by side while there is room, and one under the other when there is not. */
+table.waiting[data-form="blocks"] > tbody > tr { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 0.8rem; }
+table.waiting[data-form="blocks"] > tbody > tr > td:first-child { flex: 0 0 100%; }
+
+/* The switch of a tool stands beside its name, not above it. */
+table.tools[data-form="blocks"] > tbody > tr:not(.open) { position: relative; padding-left: 2.9rem; }
+table.tools[data-form="blocks"] > tbody > tr:not(.open) > td:first-child { grid-area: auto; position: absolute; left: 0.8rem; top: 0.85rem; }
+table.tools[data-form="blocks"] > tbody > tr:not(.open) > td:first-child::before { content: none; }
+table.tools[data-form="blocks"] > tbody > tr > td:nth-child(2) { grid-column: 1 / -1; }
+
+/* A name, and under it its bar and its number. */
+table.bars[data-form="blocks"] > tbody > tr { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+table.bars[data-form="blocks"] td:nth-child(2) { width: auto; }
+
 @media (max-width: 1000px) {
   th, td { padding: 0.55rem 0.8rem; }
   th { white-space: normal; }
-
-  /* A table does not fit a phone or a tablet, and scrolling it sideways hides its columns. Each row becomes a
-     block of its own: the first cell across the top and the others two in a row, each under the
-     heading of its column, which ui.tsx copies into data-label. A table of a few short columns
-     says that it fits, and stays a table. */
-  table:not(.fits), table:not(.fits) > tbody { display: block; }
-  table:not(.fits) > thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  table:not(.fits) > tbody > tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.55rem 0.9rem; padding: 0.8rem; border-top: 1px solid var(--line); }
-  table:not(.fits) > tbody > tr > td { display: block; padding: 0; border: 0; min-width: 0; overflow-wrap: break-word; }
-  /* Across the whole width: what names the row, what is typed into, and names and addresses, which are not to be broken in the middle. */
-  table:not(.fits) > tbody > tr > :is(td:first-child, td[colspan], td.wide, td.mono, td:has(input:not([type="checkbox"]), textarea, .clip, .mono)) { grid-column: 1 / -1; }
-  table:not(.fits) td[data-label]::before { content: attr(data-label); content: attr(data-label) / ""; display: block; font-size: 0.78rem; font-weight: 550; color: var(--soft); }
-  table:not(.fits) td:empty { display: none; }
-  table:not(.fits) .n { text-align: left; }
-  table:not(.fits) td.date { white-space: normal; }
-  table:not(.fits) .clip { max-width: none; }
-  table:not(.fits) :is(input:not([type="checkbox"]), select, textarea) { max-width: 100%; }
-  /* A table that stays a table is held to the width of the screen, whatever the typeface and the
+  /* A table that says that it fits is held to the width of the screen, whatever the typeface and the
      type size are: its columns share the width, and a word that is too long for its column breaks
      and does not widen the table. */
   table.fits { table-layout: fixed; }
@@ -343,22 +381,11 @@ dialog footer .note { margin-right: auto; font-size: 0.88rem; }
   table.fits :is(th, td):first-child { width: 21%; padding-left: 0.7rem; }
   table.fits :is(th, td):last-child { padding-right: 0.8rem; }
   table.fits .nowrap { white-space: normal; }
-  .panel > table:first-child > tbody > tr:first-child, .panel > .scroll:first-child > table > tbody > tr:first-child { border-top: 0; }
-  tr.open { background: var(--page); }
-
-  /* What a change waits for and its date stand side by side while there is room, and one under the other when there is not. */
-  table.waiting > tbody > tr { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 0.8rem; }
-  table.waiting > tbody > tr > td:first-child { flex: 0 0 100%; }
-
-  /* The switch of a tool stands beside its name, not above it. */
-  table.tools > tbody > tr:not(.open) { position: relative; padding-left: 2.9rem; }
-  table.tools > tbody > tr:not(.open) > td:first-child { grid-area: auto; position: absolute; left: 0.8rem; top: 0.85rem; }
-  table.tools > tbody > tr:not(.open) > td:first-child::before { content: none; }
-  table.tools > tbody > tr > td:nth-child(2) { grid-column: 1 / -1; }
-
-  /* A name, and under it its bar and its number. */
-  table.bars > tbody > tr { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
-  table.bars td:nth-child(2) { width: auto; }
+  /* A block has two values side by side, as on a phone. */
+  table[data-form="blocks"] > tbody > tr { padding: 0.8rem; }
+}
+@media (max-width: 760px) {
+  table[data-form="blocks"] > tbody > tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (prefers-reduced-motion: no-preference) {
   button, nav a { transition: background 0.12s, border-color 0.12s; }

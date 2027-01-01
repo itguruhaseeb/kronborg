@@ -271,7 +271,7 @@ function Steps({ steps, start }: { steps: Step[]; start?: string }) {
   const zero = start ? new Date(start).getTime() : 0;
   return (
     <div className="scroll">
-      <table>
+      <table className="stepped">
         <thead>
           <tr>
             <th>{start ? "After" : "Time"}</th>

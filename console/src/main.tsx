@@ -14,7 +14,7 @@ import { ServerPage, Servers } from "./servers";
 import { ServicePage, Services } from "./services";
 import { Notifications } from "./settings";
 import "./style.css";
-import { Field, Problem, useAction, useTableLabels } from "./ui";
+import { Field, Problem, useAction, useTables } from "./ui";
 
 function SignIn({ onDone }: { onDone: () => void }) {
   const [token, setToken] = useState("");
@@ -109,7 +109,7 @@ function App() {
       removeEventListener("signed-out", out);
     };
   }, [load]);
-  useTableLabels();
+  useTables();
   const waiting = useStop()?.approvals_waiting ?? 0;
   const [section = "", id] = path.split("/");
   const moved = id ? undefined : MOVED[section];

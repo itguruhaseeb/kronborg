@@ -1,17 +1,21 @@
-// Walks through the console on a phone, on a phone with larger text, on a desktop, and in the two sizes
-// between them (a tablet held upright, a window on a small laptop), and on the desktop by keyboard alone.
+// Walks through the console on a phone, on a phone with larger text, on a desktop, and in the sizes
+// between them (a tablet held upright, a window on a small laptop), each of those also with larger
+// text, and on the desktop by keyboard alone.
 // Usage: node scripts/console_check.mjs <operator token> [gateway URL]
 // It expects a gateway filled by scripts/demo.py. `scripts/local.sh console` starts one and runs this.
 //
-// First, by the API: no server of the sample data needs attention. Then, on every page, at every
-// size: no script errors, no warning about the sample data, and the page is not wider than the
+// First, by the API: no server of the sample data needs attention. Then it adds what the sample data
+// does not have and a real gateway will: long names. An agent with a name of 97 characters, a server
+// with one of 73, runs named in 60 characters and one named by a trace id. Then, on every page, at
+// every size: no script errors, no warning about the sample data, and the page is not wider than the
 // screen. On the way it pauses an agent from the Overview in at most three clicks, stops all agent
 // traffic and resumes both, so that those pages are looked at as well and nothing is left stopped. The
 // Overview opens with its four answers, the menu of a phone opens and closes, and the addresses that
-// pages had before the menu was grouped still lead to them. A bar that holds a decision is on the screen without scrolling. On the phone, nothing has
-// to be scrolled sideways to be read, a table included, and no name is broken in the middle of a
-// word while there is room for it. On the desktop, the Tab key reaches every control, each shows
-// where the focus is, and nothing can be clicked that the keyboard cannot reach.
+// pages had before the menu was grouped still lead to them. A bar that holds a decision is on the
+// screen without scrolling. Nothing has to be scrolled sideways to be read, a table included, no cell
+// holds more than it shows, and no name is broken in the middle of a word. On the desktop, the Tab
+// key reaches every control, each shows where the focus is, and nothing can be clicked that the
+// keyboard cannot reach.
 import { createRequire } from "node:module";
 
 const { chromium, devices } = createRequire(import.meta.url)("playwright");
@@ -62,6 +66,8 @@ async function look(page, where, kind, stopped = false) {
         for (let n = walker.nextNode(); n; n = walker.nextNode()) {
           if (n.parentElement.closest("pre") || n.data.includes("://")) continue;
           for (const m of n.data.matchAll(/[^\s\-/]+/g)) {
+            // An id or a digest is no word, and the console lets it break where it has to (ui.tsx).
+            if (m[0].length > 40 || /[0-9a-f]{16}/i.test(m[0])) continue;
             const r = document.createRange();
             r.setStart(n, m.index);
             r.setEnd(n, m.index + m[0].length);
@@ -71,6 +77,13 @@ async function look(page, where, kind, stopped = false) {
         }
       }
       if (broken.size) out.push(`in a table, broken in the middle of a word: ${[...broken].slice(0, 4).join(", ")}`);
+    }
+    // A cell whose content runs over its edge: the page stays as wide as the screen, and the text lies on its neighbour.
+    for (const cell of document.querySelectorAll("main :is(td, th):not([colspan])")) {
+      if (cell.getClientRects().length > 0 && cell.scrollWidth > cell.clientWidth + 1 && getComputedStyle(cell).fontSize !== "0px") {
+        out.push(`a cell of a table holds more than it shows (${cell.scrollWidth}px in ${cell.clientWidth}px): ${(cell.textContent ?? "").trim().slice(0, 40)}`);
+        break;
+      }
     }
     // A phone's browser widens its window to fit a page that is too wide, so the screen is the measure.
     const width = Math.min(innerWidth, screen.width);
@@ -163,6 +176,44 @@ else {
 const stops = async () => (await (await fetch(`${url}/api/pauses`, { headers: { authorization: `Bearer ${token}` } })).json()).map((p) => p.subject);
 if ((await stops()).length) problems.push(`the sample data has something paused or stopped before the walk: ${(await stops()).join(", ")}`);
 
+// Long names. The sample data has short ones, and a table that fits them says nothing about a real
+// gateway. All of this is allowed input. The server answers a call that waits at once, so that this
+// takes seconds.
+const long = { agent: "Quarterly-reconciliation-and-chargeback-dispute-assistant-for-the-European-finance-operations-team", server: "finance-operations-reconciliation-eu-01", run: "reconciliation-run-for-invoice-batch-2027-01-00-with-a-long-name", trace: "4bf92f3577b34da6a3ce929d0e0e4736" };
+{
+  const api = async (method, path, body) => {
+    const r = await fetch(`${url}/api${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+    if (!r.ok) throw new Error(`${method} ${path}: ${r.status} ${(await r.text()).slice(0, 200)}`);
+    return r.json();
+  };
+  try {
+    const agent = await api("POST", "/agents", { slug: "quarterly-reconciliation-dispute-assist", name: long.agent, owner: "Finance operations, shared services centre Kraków and Hyderabad" });
+    long.id = agent.id;
+    long.slug = agent.slug;
+    const key = (await api("POST", `/agents/${agent.id}/keys`, { name: "console-check" })).token;
+    const service = (await api("GET", "/services")).find((x) => x.slug === "orders");
+    await api("POST", "/servers", { slug: long.server, name: "Finance operations tools for reconciliation, disputes and chargebacks (EU)", members: [{ service_id: service.id }], access: [{ subject: `agent:${agent.id}`, max_risk: "destructive" }], keep_for_undo: true, approval_wait_seconds: 0 });
+    // The server is served once the replica has read it.
+    await new Promise((r) => setTimeout(r, 1500));
+    const call = (name, args, run) => fetch(`${url}/mcp/${long.server}`, {
+      method: "POST",
+      signal: AbortSignal.timeout(20000),
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18", "x-kronborg-run": run },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    }).then((r) => r.status);
+    const answers = new Set();
+    for (let i = 0; i < 45; i += 1) {
+      const run = i % 9 === 8 ? long.trace : long.run.replace("-00-", `-0${i % 9}-`);
+      answers.add(await call("orders_getOrder", { id: 1001 + (i % 4) }, run));
+      if (i % 5 === 0) answers.add(await call("orders_cancelOrder", { id: 1002 }, run)).add(await call("orders_deleteOrder", { id: 99999 }, run));
+      if (i % 7 === 0) answers.add(await call("orders_getOrder", { id: "x" }, run));
+    }
+    if ([...answers].join() !== "200") problems.push(`the calls that make the long names were answered with ${[...answers].join(", ")}`);
+  } catch (e) {
+    problems.push(`the long names could not be made: ${e.message}`);
+  }
+}
+
 const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL });
 const phone = { ...devices["iPhone 13"], defaultBrowserType: undefined };
 const sizes = [
@@ -175,16 +226,24 @@ const sizes = [
   // wants: a tablet held upright, and a window on a small laptop. Looked at, not walked by keyboard.
   ["tablet", { viewport: { width: 820, height: 1180 } }, "between", 1],
   ["laptop window", { viewport: { width: 1180, height: 760 } }, "between", 1],
+  // Larger text needs more room at the same width, so a table changes its form earlier. A limit set in
+  // pixels of the window got this wrong once.
+  ["tablet with larger text", { viewport: { width: 820, height: 1180 } }, "between", 1.2],
+  ["laptop window with larger text", { viewport: { width: 1180, height: 760 } }, "between", 1.2],
+  ["desktop with larger text", { viewport: { width: 1440, height: 900 } }, "between", 1.2],
 ];
-// CHECK_FONT="DejaVu Sans" shows the console in another typeface, to see it as another machine does.
+// CHECK_FONT="DejaVu Sans" shows the console in another typeface, to see it as another machine does. The
+// typeface of names and addresses goes with it: CHECK_MONO, or the one of the same family.
 const font = process.env.CHECK_FONT ?? "";
+const mono = process.env.CHECK_MONO ?? (font ? `${font} Mono` : "");
 for (const [size, options, kind, larger] of sizes) {
   const context = await browser.newContext(options);
   const page = await context.newPage();
-  await page.addInitScript(({ larger, font }) => {
+  await page.addInitScript(({ larger, font, mono }) => {
     const css = [
       larger === 1 ? "" : `:root { font-size: ${15 * larger}px !important; }`,
       font ? `:root, button, input, select, textarea { font-family: "${font}", sans-serif !important; }` : "",
+      mono ? `:root { --mono: "${mono}", monospace !important; }` : "",
     ].join("\n");
     const add = () => {
       const style = document.createElement("style");
@@ -192,7 +251,7 @@ for (const [size, options, kind, larger] of sizes) {
       document.head.append(style);
     };
     if (css.trim()) document.head ? add() : document.addEventListener("DOMContentLoaded", add);
-  }, { larger, font });
+  }, { larger, font, mono });
   page.on("console", (m) => m.type() === "error" && !m.text().includes("401") && problems.push(`${size}: script error: ${m.text()}`));
   page.on("pageerror", (e) => problems.push(`${size}: script error: ${e}`));
   // A page is looked at once it has what it shows, and not while it still asks for it. Going from
@@ -303,14 +362,15 @@ for (const [size, options, kind, larger] of sizes) {
   await seen("a server");
 
   // Approvals: what waits, the whole of one call with a covered value, and a refusal. A decision cannot be
-  // undone, so the phone, the phone with larger text and the desktop each refuse one of the sample's four
-  // requests, and the last one stays for the two sizes between them and for the agent's page.
+  // undone, so the phone, the phone with larger text and the desktop each refuse one request of the
+  // six that wait (four of the sample, two of the agent with the long name), and the others stay for
+  // the sizes that only look and for the agent's page.
   await open("approvals", "main article.request");
   const waits = await page.locator("main article.request").count();
   if ((await counted()) !== String(waits)) problems.push(`${size}: the count beside Approvals is not the ${waits} calls that wait`);
   await seen("approvals");
   if (kind === "between") {
-    // These two sizes look and do not decide: the sizes before them have each refused one request.
+    // These sizes look and do not decide: the sizes before them have each refused one request.
     await page.click("main article.request h2 a");
     await page.waitForFunction(() => location.hash.startsWith("#/approvals/apr_"));
     await seen("one request");
@@ -423,6 +483,18 @@ for (const [size, options, kind, larger] of sizes) {
   if ((await page.locator("main a[href^='#/approvals/']").count()) === 0) problems.push(`${size}: the run that ends in a call that waits does not link to the request`);
   await seen("a run");
 
+  // The long names: where they are listed among the others, and on the pages of their own.
+  if (long.id) {
+    await open(`agents/${long.id}`);
+    await seen("an agent with a long name");
+    await open(`servers/${long.server}`);
+    await seen("a server with a long name");
+    await open(`runs/consumer%3A${long.slug}/run/${long.run}`);
+    await seen("a run with a long name");
+    await open(`runs/consumer%3A${long.slug}/run/${long.trace}`);
+    await seen("a run named by a trace id");
+  }
+
   await open("operators");
   await seen("operators");
   // The sample gateway sends no notices, and the page says what to set so that it does.
@@ -438,5 +510,5 @@ for (const [size, options, kind, larger] of sizes) {
 await browser.close();
 
 for (const p of [...new Set(problems)]) console.error(`FAIL ${p}`);
-console.log(problems.length ? `\n${new Set(problems).size} problems in ${views} page views` : `${views} page views on a phone, a phone with larger text, a desktop, a tablet and a laptop window: nothing is cut off, and the keyboard reaches everything`);
+console.log(problems.length ? `\n${new Set(problems).size} problems in ${views} page views` : `${views} page views on a phone, a tablet, a laptop window and a desktop, each also with larger text, with long names among the data: nothing is cut off, and the keyboard reaches everything`);
 process.exit(problems.length ? 1 : 0);

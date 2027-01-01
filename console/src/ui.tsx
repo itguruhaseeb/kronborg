@@ -1,45 +1,161 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api, type Risk } from "./api";
 
+/** On a phone a table is always a list of blocks. The style sheet uses the same width for the menu. */
+const PHONE = "(max-width: 760px)";
+/** Tables that have a form between a table and a list of blocks: a row on two lines, in fixed shares of the width. */
+const TWO_LINES = "table.runs, table.audit, table.stepped";
+
+const set = (e: Element, name: string, value: string | null) => {
+  if (value === null) e.removeAttribute(name);
+  else if (e.getAttribute(name) !== value) e.setAttribute(name, value);
+};
+
+/** The width that an element has for what is in it. */
+function room(e: Element) {
+  const s = getComputedStyle(e);
+  return e.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
+}
+
+/** Every cell gets the heading of its column as `data-label`. The roles are written out because a table that is not displayed as one can lose them. */
+function label(table: HTMLTableElement) {
+  set(table, "role", "table");
+  for (const part of table.querySelectorAll(":scope > thead, :scope > tbody")) set(part, "role", "rowgroup");
+  const heads = [...table.querySelectorAll(":scope > thead > tr > th")];
+  for (const h of heads) set(h, "role", "columnheader");
+  for (const row of table.querySelectorAll(":scope > thead > tr, :scope > tbody > tr")) {
+    set(row, "role", "row");
+    if (row.parentElement?.tagName === "THEAD") continue;
+    let column = 0;
+    for (const cell of row.children) {
+      const span = cell instanceof HTMLTableCellElement ? cell.colSpan : 1;
+      set(cell, "role", "cell");
+      // A cell across several columns has no one heading.
+      set(cell, "data-label", span === 1 ? (heads[column]?.textContent?.trim() || null) : null);
+      column += span;
+    }
+  }
+}
+
+/** An address, an id of sixteen or more hexadecimal digits, or more than forty characters without a space or a hyphen. */
+const LONG = /:\/\/|[0-9a-f]{16}|[^\s-]{41}/i;
+
 /**
- * Gives every cell of every table the heading of its column, as `data-label`.
- *
- * A table does not fit a phone, so the style sheet shows each row there as a block of its own,
- * with the heading above each value. A style sheet cannot read a heading from another row, so the
- * headings are copied here: for every table on every page, now and whenever a page changes. The
- * roles are written out because a table that is not displayed as one can lose them.
+ * Marks what may be broken anywhere: an address, an id, a digest. Nobody reads those as a word, and
+ * kept whole they would ask for more room than a name does. Everything else in a table is a name
+ * or a word, and is kept whole.
  */
-export function useTableLabels() {
+function mark(table: HTMLTableElement) {
+  const long = new Set<Element>();
+  const walker = document.createTreeWalker(table, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (n.parentElement && LONG.test((n as Text).data)) long.add(n.parentElement);
+  }
+  for (const e of table.querySelectorAll("[data-any]")) if (!long.has(e)) e.removeAttribute("data-any");
+  for (const e of long) set(e, "data-any", "");
+}
+
+/**
+ * True when the table, as it is laid out now with every word kept whole, is no wider than its place
+ * and nothing in a cell is wider than the room of that cell. The room is what the padding leaves: a
+ * word that reaches into the padding does not scroll the cell yet, and is broken all the same once
+ * words may break again.
+ */
+function fitsNow(table: HTMLTableElement) {
+  if (table.getBoundingClientRect().width > room(table.parentElement!) + 1) return false;
+  const inside = document.createRange();
+  for (const cell of table.querySelectorAll<HTMLElement>(":scope > * > tr > :not([colspan])")) {
+    if (cell.scrollWidth > cell.clientWidth + 1) return false;
+    if (!cell.firstChild) continue;
+    inside.selectNodeContents(cell);
+    const holds = inside.getBoundingClientRect();
+    if (holds.width === 0) continue;
+    const box = cell.getBoundingClientRect();
+    const s = getComputedStyle(cell);
+    const left = box.left + parseFloat(s.borderLeftWidth) + parseFloat(s.paddingLeft);
+    const right = box.right - parseFloat(s.borderRightWidth) - parseFloat(s.paddingRight);
+    if (holds.right > right + 1 || holds.left < left - 1) return false;
+  }
+  return true;
+}
+
+/**
+ * Gives a table the first form that fits where it stands: a table, then rows on two lines where the
+ * style sheet has that form for it, then a list of blocks, which fits any width. `data-form` says
+ * which, and the style sheet does the rest. A table of a few short columns says that it fits
+ * (class `fits`) and is left alone.
+ */
+function shape(table: HTMLTableElement) {
+  if (!table.parentElement || table.classList.contains("fits")) return;
+  const forms = matchMedia(PHONE).matches ? ["blocks"] : table.matches(TWO_LINES) ? ["table", "lines", "blocks"] : ["table", "blocks"];
+  for (const form of forms) {
+    set(table, "data-form", form);
+    if (form === "blocks") break;
+    // While this is set the style sheet breaks no word, so that what does not fit shows as too wide.
+    table.setAttribute("data-probe", "");
+    const fits = fitsNow(table);
+    table.removeAttribute("data-probe");
+    if (fits) break;
+  }
+  widen(table);
+}
+
+/**
+ * In a list of blocks the values of a row stand side by side, each in its share of the width. A
+ * value that is wider than its share (a date or a badge in one piece, with larger text on a narrow
+ * screen) gets the whole width of the row instead of lying on its neighbour.
+ */
+function widen(table: HTMLTableElement) {
+  const cells = [...table.querySelectorAll<HTMLElement>(":scope > tbody > tr > td")];
+  for (const cell of cells) cell.removeAttribute("data-wide");
+  if (table.getAttribute("data-form") !== "blocks") return;
+  for (const cell of cells.filter((c) => c.scrollWidth > c.clientWidth + 1)) cell.setAttribute("data-wide", "");
+}
+
+/**
+ * Looks after every table on every page, now and whenever a page or the width of a table's place
+ * changes.
+ *
+ * How wide a table has to be depends on what is in it, on the typeface and on the size of the text,
+ * and none of them is known to a style sheet that asks for the width of the window. So the form is
+ * chosen here, by measuring: a table where it fits and a list of blocks where it does not, one
+ * block for each row, in which every value stands under the heading of its column. A style sheet
+ * cannot read a heading from another row, so the headings are copied into the cells here too.
+ */
+export function useTables() {
   useEffect(() => {
-    const set = (e: Element, name: string, value: string) => {
-      if (!value) e.removeAttribute(name);
-      else if (e.getAttribute(name) !== value) e.setAttribute(name, value);
-    };
-    const label = () => {
+    const widths = new WeakMap<Element, number>();
+    const sized = new ResizeObserver((entries) => {
+      for (const e of entries) {
+        // The height of a place follows the form of its table. Only a new width asks for a new form.
+        const width = Math.round(e.contentRect.width);
+        if (widths.get(e.target) === width) continue;
+        widths.set(e.target, width);
+        for (const table of e.target.querySelectorAll<HTMLTableElement>(":scope > table")) shape(table);
+      }
+    });
+    const all = () => {
       for (const table of document.querySelectorAll("table")) {
-        set(table, "role", "table");
-        for (const part of table.querySelectorAll(":scope > thead, :scope > tbody")) set(part, "role", "rowgroup");
-        const heads = [...table.querySelectorAll(":scope > thead > tr > th")];
-        for (const h of heads) set(h, "role", "columnheader");
-        for (const row of table.querySelectorAll(":scope > thead > tr, :scope > tbody > tr")) {
-          set(row, "role", "row");
-          if (row.parentElement?.tagName === "THEAD") continue;
-          let column = 0;
-          for (const cell of row.children) {
-            const span = cell instanceof HTMLTableCellElement ? cell.colSpan : 1;
-            set(cell, "role", "cell");
-            // A cell across several columns has no one heading.
-            set(cell, "data-label", span === 1 ? (heads[column]?.textContent?.trim() ?? "") : "");
-            column += span;
-          }
-        }
+        label(table);
+        mark(table);
+        shape(table);
+        const place = table.parentElement;
+        if (!place) continue;
+        widths.set(place, Math.round(room(place)));
+        sized.observe(place);
       }
     };
-    label();
+    all();
     // Attributes are not watched, so what is set above does not call this again.
-    const watch = new MutationObserver(label);
+    const watch = new MutationObserver(all);
     watch.observe(document.body, { childList: true, subtree: true, characterData: true });
-    return () => watch.disconnect();
+    // A typeface that arrives late changes every width.
+    document.fonts?.addEventListener?.("loadingdone", all);
+    return () => {
+      watch.disconnect();
+      sized.disconnect();
+      document.fonts?.removeEventListener?.("loadingdone", all);
+    };
   }, []);
 }
 
