@@ -2,17 +2,18 @@ import { StrictMode, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Audit, Operators } from "./access";
 import { AgentPage } from "./agent";
-import { Agents, AgentsPanel, StopBanner, StopButton, useFresh, useStop } from "./agents";
+import { Agents, StopBanner, useStop } from "./agents";
 import { ApprovalPage, Approvals } from "./approvals";
 import { Models } from "./models";
-import { type Me, type Overview, api } from "./api";
-import { CallsChart } from "./chart";
+import { type Me, api } from "./api";
+import { Home } from "./overview";
 import { RevisionPage, Reviews } from "./review";
 import { Runs } from "./runs";
 import { ServerPage, Servers } from "./servers";
 import { ServicePage, Services } from "./services";
+import { Notifications } from "./settings";
 import "./style.css";
-import { Badge, Field, Page, Panel, Problem, num, useAction, useApi, useTableLabels, when } from "./ui";
+import { Field, Problem, useAction, useTableLabels } from "./ui";
 
 function SignIn({ onDone }: { onDone: () => void }) {
   const [token, setToken] = useState("");
@@ -41,119 +42,54 @@ function SignIn({ onDone }: { onDone: () => void }) {
   );
 }
 
-function Home({ me }: { me: Me }) {
-  const { data: o, error, reload } = useApi<Overview>("/overview");
-  useFresh(reload);
-  if (!o) return <Page title="Overview"><Problem text={error} /></Page>;
-  const calls = o.hours.reduce((a, h) => a + h.calls, 0);
-  const max = Math.max(...o.top_tools.map((t) => t.calls), 1);
-  const steps = [
-    { done: o.services > 0, text: "Register a service", href: "#/services" },
-    { done: o.live_services > 0, text: "Approve its tools", href: "#/reviews" },
-    { done: o.servers > 0, text: "Publish an MCP server", href: "#/servers" },
-    { done: o.agents > 0 || me.issuers.length > 0, text: "Give an agent a key", href: "#/agents" },
-  ];
-  return (
-    <Page title="Overview" actions={<StopButton me={me} />}>
-      {steps.some((s) => !s.done) && (
-        <Panel title="Get an agent connected">
-          <ol className="steps">
-            {steps.map((s) => (
-              <li key={s.text} className={s.done ? "done" : ""}>
-                <a href={s.href}>{s.text}</a>
-              </li>
-            ))}
-          </ol>
-        </Panel>
-      )}
-      <div className="tiles">
-        <div>
-          <span>Services live</span>
-          <b>{num(o.live_services)}</b>
-          <small>of {num(o.services)} registered</small>
-        </div>
-        <div>
-          <span>Tools published</span>
-          <b>{num(o.tools)}</b>
-          <small>
-            on {num(o.servers)} MCP {o.servers === 1 ? "server" : "servers"}
-          </small>
-        </div>
-        <div>
-          <span>Agents</span>
-          <b>{num(o.agents)}</b>
-          <small>{o.stop ? "all stopped" : o.paused > 0 ? `${num(o.paused)} paused` : "with their own keys"}</small>
-        </div>
-        <div>
-          <span>Calls, last 24 hours</span>
-          <b>{num(calls)}</b>
-          <small>{num(o.hours.filter((h) => h.outcome === "ok").reduce((a, h) => a + h.calls, 0))} completed</small>
-        </div>
-      </div>
-      {o.pending.length > 0 && (
-        <Panel title="Waiting for review">
-          <table className="waiting">
-            <tbody>
-              {o.pending.map((p) => (
-                <tr key={p.id}>
-                  <td>
-                    <a href={`#/revisions/${p.id}`}>
-                      {p.service}, revision {p.number}
-                    </a>
-                  </td>
-                  <td>
-                    {p.origin === "drift" ? <Badge tone="warn">changed upstream</Badge> : `Submitted by ${p.created_by}`}
-                  </td>
-                  <td className="n">{when(p.created_at)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </Panel>
-      )}
-      <AgentsPanel me={me} />
-      <Panel title="Tool calls per hour">
-        <CallsChart hours={o.hours} />
-      </Panel>
-      {o.top_tools.length > 0 && (
-        <Panel title="Busiest tools, last 24 hours">
-          <table className="bars">
-            <tbody>
-              {o.top_tools.map((t) => (
-                <tr key={t.tool}>
-                  <td className="mono">{t.tool}</td>
-                  <td>
-                    <span className="bar">
-                      <i style={{ width: `${(t.calls / max) * 100}%` }} />
-                    </span>
-                  </td>
-                  <td className="n">{num(t.calls)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </Panel>
-      )}
-    </Page>
-  );
-}
-
-const NAV: [string, string, string[]][] = [
-  ["", "Overview", []],
-  ["approvals", "Approvals", []],
-  ["services", "Services", []],
-  ["reviews", "Reviews", []],
-  ["servers", "MCP servers", []],
-  ["agents", "Agents", []],
-  ["models", "Models", []],
-  ["runs", "Runs", ["auditor", "approver"]],
-  ["audit", "Audit log", ["auditor"]],
-  ["operators", "Operators", ["none"]],
+/** The menu: three pages of their own, then the groups. An entry with roles is for those roles and for administrators. */
+const MENU: { group?: string; entries: [path: string, label: string, roles?: string[]][] }[] = [
+  {
+    entries: [
+      ["", "Overview"],
+      ["agents", "Agents"],
+      ["approvals", "Approvals"],
+    ],
+  },
+  {
+    group: "Tools",
+    entries: [
+      ["services", "Services"],
+      ["reviews", "Reviews"],
+      ["servers", "MCP servers"],
+    ],
+  },
+  {
+    group: "Models",
+    entries: [
+      ["models/providers", "Providers"],
+      ["models/routes", "Routes"],
+    ],
+  },
+  {
+    group: "Activity",
+    entries: [
+      ["runs", "Runs", ["auditor", "approver"]],
+      ["audit", "Audit log", ["auditor"]],
+    ],
+  },
+  {
+    group: "Settings",
+    entries: [
+      ["operators", "Operators", ["none"]],
+      ["notifications", "Notifications"],
+    ],
+  },
 ];
+
+/** Addresses from before the menu had groups. Each still leads to its page, under the address that page has now. */
+const MOVED: Record<string, string> = { consumers: "agents", models: "models/routes" };
 
 function App() {
   const [me, setMe] = useState<Me | null | undefined>(undefined);
   const [path, setPath] = useState(location.hash.slice(2));
+  // On a phone the menu is folded away under a button, so that a page begins at the top of the screen.
+  const [menu, setMenu] = useState(false);
   const load = useCallback(() => {
     api<Me>("GET", "/me").then(setMe, () => setMe(null));
   }, []);
@@ -161,6 +97,7 @@ function App() {
     load();
     const hash = () => {
       setPath(location.hash.slice(2));
+      setMenu(false);
       scrollTo(0, 0);
     };
     const out = () => setMe(null);
@@ -173,10 +110,15 @@ function App() {
   }, [load]);
   useTableLabels();
   const waiting = useStop()?.approvals_waiting ?? 0;
+  const [section = "", id] = path.split("/");
+  const moved = id ? undefined : MOVED[section];
+  useEffect(() => {
+    // The address bar shows where the page is now, and Back does not return to the old address.
+    if (moved) location.replace(`#/${moved}`);
+  }, [moved]);
   if (me === undefined) return null;
   if (me === null) return <SignIn onDone={load} />;
 
-  const [section = "", id] = path.split("/");
   const page = () => {
     if (section === "runs") return <Runs key={path} path={path} />;
     if (id && section === "services") return <ServicePage key={id} id={id} me={me} />;
@@ -190,49 +132,75 @@ function App() {
     if (section === "servers") return <Servers />;
     // The page was called Consumers at first, and old links still lead here.
     if (section === "agents" || section === "consumers") return <Agents me={me} />;
-    if (section === "models") return <Models me={me} />;
+    // Models were one page at first. Its old address shows the routes, which is what agents call.
+    if (section === "models") return <Models key={id ?? "routes"} me={me} view={id === "providers" ? "providers" : "routes"} />;
     if (section === "operators") return <Operators />;
+    if (section === "notifications") return <Notifications me={me} />;
     // A link can carry the words to search for, as in #/audit/service.credential.
     if (section === "audit") return <Audit key={id ?? ""} search={decodeURIComponent(id ?? "")} />;
     return <Home me={me} />;
   };
-  const current = section === "revisions" ? "reviews" : section === "consumers" ? "agents" : section;
+  const current =
+    section === "revisions" ? "reviews" : section === "consumers" ? "agents" : section === "models" ? `models/${id === "providers" ? "providers" : "routes"}` : section;
+  const shown = (roles?: string[]) => !roles?.length || me.roles.some((r) => r === "admin" || roles.includes(r));
+  const count = waiting > 0 && (
+    <span className="count" aria-label={`${waiting} waiting`}>
+      {waiting}
+    </span>
+  );
   return (
     <div className="shell">
-      <nav>
-        <a className="brand" href="#/">
-          <img src="/logo.svg" alt="" width="28" height="28" />
-          Kronborg
-        </a>
-        <ul>
-          {NAV.filter(([, , roles]) => !roles.length || me.roles.some((r) => r === "admin" || roles.includes(r))).map(([p, l]) => (
-            <li key={p}>
-              <a href={`#/${p}`} aria-current={current === p ? "page" : undefined}>
-                {l}
-                {p === "approvals" && waiting > 0 && (
-                  <span className="count" aria-label={`${waiting} waiting`}>
-                    {waiting}
-                  </span>
-                )}
-              </a>
-            </li>
-          ))}
-        </ul>
-        <footer>
-          <b>{me.label.replace(/^operator:/, "")}</b>
-          <small>{me.roles.join(", ")}</small>
-          <button
-            type="button"
-            className="quiet"
-            onClick={async () => {
-              await api("DELETE", "/session");
-              setMe(null);
-            }}
-          >
-            Sign out
+      <nav aria-label="Pages">
+        <div className="top">
+          <a className="brand" href="#/">
+            <img src="/logo.svg" alt="" width="28" height="28" />
+            Kronborg
+          </a>
+          {waiting > 0 && !menu && (
+            <a className="waits" href="#/approvals">
+              Approvals{count}
+            </a>
+          )}
+          <button type="button" className="menu" aria-expanded={menu} aria-controls="menu" onClick={() => setMenu(!menu)}>
+            {menu ? "Close" : "Menu"}
           </button>
-          <small>Version {me.version}</small>
-        </footer>
+        </div>
+        <div id="menu" className={menu ? "open" : undefined}>
+          {MENU.map(({ group, entries }) => {
+            const mine = entries.filter(([, , roles]) => shown(roles));
+            if (!mine.length) return null;
+            return (
+              <section key={group ?? "first"}>
+                {group && <p className="group">{group}</p>}
+                <ul aria-label={group}>
+                  {mine.map(([p, l]) => (
+                    <li key={p}>
+                      <a href={`#/${p}`} aria-current={current === p ? "page" : undefined}>
+                        {l}
+                        {p === "approvals" && count}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            );
+          })}
+          <footer>
+            <b>{me.label.replace(/^operator:/, "")}</b>
+            <small>{me.roles.join(", ")}</small>
+            <button
+              type="button"
+              className="quiet"
+              onClick={async () => {
+                await api("DELETE", "/session");
+                setMe(null);
+              }}
+            >
+              Sign out
+            </button>
+            <small>Version {me.version}</small>
+          </footer>
+        </div>
       </nav>
       <div className="content">
         <StopBanner me={me} />

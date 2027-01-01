@@ -445,7 +445,8 @@ function usedOf(u: Used, b?: Budget) {
   );
 }
 
-export function Models({ me }: { me: Me }) {
+/** Models are two pages in the menu: the routes that agents call, with what was used, and the providers behind them. */
+export function Models({ me, view }: { me: Me; view: "routes" | "providers" }) {
   const providers = useApi<Provider[]>("/model-providers");
   const routes = useApi<Route[]>("/model-routes");
   const budgets = useApi<Budgets>("/model-budgets");
@@ -463,20 +464,24 @@ export function Models({ me }: { me: Me }) {
   const quiet = budgets.data ? ![...budgets.data.agents, ...budgets.data.others].some((a) => a.used.requests > 0) : false;
   return (
     <Page
-      title="Models"
-      note="Agents call models through the gateway with their own key. The provider's key stays here, every call is counted and recorded, and a paused agent is cut off in the middle of an answer."
+      title={view === "routes" ? "Model routes" : "Model providers"}
+      note={
+        view === "routes"
+          ? "Agents call models through the gateway with their own key. The provider's key stays here, every call is counted and recorded, and a paused agent is cut off in the middle of an answer."
+          : "Where the model requests of agents go. A provider's key is stored sealed and is sent only to the address it was stored for."
+      }
       actions={
         admin &&
-        !none && (
-          <>
-            <button type="button" onClick={() => setProvider("new")}>
-              Add a provider
-            </button>
-            <button type="button" className="primary" onClick={() => setRoute("new")}>
-              Add a route
-            </button>
-          </>
-        )
+        !none &&
+        (view === "routes" ? (
+          <button type="button" className="primary" onClick={() => setRoute("new")}>
+            Add a route
+          </button>
+        ) : (
+          <button type="button" className="primary" onClick={() => setProvider("new")}>
+            Add a provider
+          </button>
+        ))
       }
     >
       <Problem text={providers.error || routes.error || budgets.error} />
@@ -496,8 +501,8 @@ export function Models({ me }: { me: Me }) {
         </Empty>
       )}
 
-      {!none && routes.data && (
-        <Panel title="Routes" note="What agents call. A route offers the models of its providers to the callers its rules name.">
+      {!none && view === "routes" && routes.data && (
+        <Panel title="Routes" note={<>What agents call. A route offers the models of its <a href="#/models/providers">providers</a> to the callers its rules name.</>}>
           {routes.data.length === 0 ? (
             <p className="note pad">No route yet, so no agent can call a model. {admin ? "Add a route and say who may use it." : "An administrator adds one."}</p>
           ) : (
@@ -574,8 +579,8 @@ export function Models({ me }: { me: Me }) {
         </Panel>
       )}
 
-      {!none && providers.data && (
-        <Panel title="Providers" note="Where the calls go. The gateway sends a provider's key only to the address it was stored for.">
+      {!none && view === "providers" && providers.data && (
+        <Panel title="Providers" note={<>Agents reach them through <a href="#/models/routes">routes</a>, never directly.</>}>
           <div className="scroll">
             <table>
               <thead>
@@ -630,7 +635,7 @@ export function Models({ me }: { me: Me }) {
         </Panel>
       )}
 
-      {!none && budgets.data && (
+      {!none && view === "routes" && budgets.data && (
         <Panel
           title="Usage today and budgets"
           note={`For each agent over all routes, for the day in UTC. The day ends in ${Math.max(1, Math.round(budgets.data.resets_in_seconds / 3600))} h.`}
