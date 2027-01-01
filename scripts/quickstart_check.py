@@ -5,7 +5,7 @@
 
 CI runs it on Linux and on macOS, where grep, sed and bash are older or different programs. It does not need
 Docker: it runs the lines around `git clone` and `docker compose`, and it checks that the options the README
-passes to scripts/demo.py exist. It also looks through the commands in the other documents for options that
+passes to scripts/demo.py and scripts/demo_agent.py exist. It also looks through the commands in the other documents for options that
 only the GNU tools of Linux have.
 
 Uses only the standard library.
@@ -112,6 +112,17 @@ if len(steps) >= 2:
     used = sorted(set(re.findall(r"(--[a-z][a-z-]*)", fill.split("scripts/demo.py", 1)[-1])))
     missing = [option for option in used if option not in helped.stdout]
     check(f"scripts/demo.py has the options the README uses ({' '.join(used)})", bool(used) and not missing, f"missing {missing}")
+
+    # 4. The line that starts the demo agent: its options exist, and its key is the one the block before it kept.
+    agent = next(("\n".join(b) for b in steps[2:] if any("scripts/demo_agent.py" in line for line in b)), None)
+    check("the quick start runs the demo agent", agent is not None)
+    if agent:
+        helped = subprocess.run([sys.executable, str(ROOT / "scripts/demo_agent.py"), "--help"], capture_output=True, text=True, timeout=60)
+        check("scripts/demo_agent.py starts under this Python", helped.returncode == 0, helped.stderr.strip()[-300:])
+        used = sorted(set(re.findall(r"(--[a-z][a-z-]*)", agent.split("scripts/demo_agent.py", 1)[-1])))
+        missing = [option for option in used if option not in helped.stdout]
+        check(f"scripts/demo_agent.py has the options the README uses ({' '.join(used)})", bool(used) and not missing, f"missing {missing}")
+        check("the agent gets the key that the block before it kept", '--key "$key"' in agent and re.search(r"^key=\$\(scripts/demo\.py ", fill, re.M) is not None)
 
 print()
 if failures:

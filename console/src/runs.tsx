@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Badge, Empty, Page, Panel, Problem, num, useApi, when } from "./ui";
+import { Badge, Empty, Page, Panel, Problem, count, num, useApi, when } from "./ui";
 
 interface Totals {
   tools: number;
@@ -90,7 +90,9 @@ const tone = (o: string) =>
 function Numbers({ t }: { t: Totals }) {
   return (
     <>
-      {t.not_completed > 0 && <Badge tone="warn">{num(t.not_completed)} not completed</Badge>} {t.waiting_for_approval > 0 && <Badge tone="warn">waiting for approval</Badge>}
+      {t.not_completed > 0 && <Badge tone="warn">{num(t.not_completed)} not completed</Badge>}
+      {t.not_completed > 0 && t.waiting_for_approval > 0 && " "}
+      {t.waiting_for_approval > 0 && <Badge tone="warn">waiting for approval</Badge>}
     </>
   );
 }
@@ -109,7 +111,7 @@ const HOW = (
 export function RunTable({ runs, withAgent }: { runs: RunRow[]; withAgent?: boolean }) {
   return (
     <div className="scroll">
-      <table>
+      <table className={withAgent ? "runs by-agent" : "runs"}>
         <thead>
           <tr>
             <th>Run</th>
@@ -132,12 +134,12 @@ export function RunTable({ runs, withAgent }: { runs: RunRow[]; withAgent?: bool
                 </a>
               </td>
               {withAgent && <td>{agent(r.caller)}</td>}
-              <td>{when(r.first)}</td>
+              <td className="date">{when(r.first)}</td>
               <td className="n nowrap">{span(r)}</td>
               <td className="n">{num(r.totals.tools)}</td>
               <td className="n">{num(r.totals.models)}</td>
               <td className="n">{r.totals.models ? num(r.totals.input_tokens + r.totals.output_tokens) : ""}</td>
-              <td className="n">{r.totals.cost_micro ? money(r.totals.cost_micro) : ""}</td>
+              <td className="n nowrap">{r.totals.cost_micro ? money(r.totals.cost_micro) : ""}</td>
               <td className="wide">
                 <Numbers t={r.totals} />
               </td>
@@ -269,7 +271,7 @@ function Steps({ steps, start }: { steps: Step[]; start?: string }) {
   const zero = start ? new Date(start).getTime() : 0;
   return (
     <div className="scroll">
-      <table>
+      <table className="stepped">
         <thead>
           <tr>
             <th>{start ? "After" : "Time"}</th>
@@ -347,7 +349,7 @@ function One({ caller, by, id }: { caller: string; by: string; id: string }) {
         <div>
           <span>Tool calls</span>
           <b>{num(t.tools)}</b>
-          <small>{t.waiting_for_approval > 0 ? `${num(t.waiting_for_approval)} waiting for approval` : t.not_completed > 0 ? `${num(t.not_completed)} calls not completed` : "all completed"}</small>
+          <small>{t.waiting_for_approval > 0 ? `${num(t.waiting_for_approval)} waiting for approval` : t.not_completed > 0 ? `${count(t.not_completed, "call")} not completed` : "all completed"}</small>
         </div>
         <div>
           <span>Model calls</span>

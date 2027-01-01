@@ -638,7 +638,7 @@ export function Models({ me, view }: { me: Me; view: "routes" | "providers" }) {
       {!none && view === "routes" && budgets.data && (
         <Panel
           title="Usage today and budgets"
-          note={`For each agent over all routes, for the day in UTC. The day ends in ${Math.max(1, Math.round(budgets.data.resets_in_seconds / 3600))} h.`}
+          note={`For each agent over all routes, for the day in UTC. The day ends in ${Math.max(1, Math.round(budgets.data.resets_in_seconds / 3600))}\u00a0h.`}
         >
           {budgets.data.agents.length === 0 && budgets.data.others.length === 0 ? (
             <div className="pad">

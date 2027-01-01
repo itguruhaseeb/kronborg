@@ -1,0 +1,39 @@
+/* What the brand's pictures share. Each page adds its own size and the places of its parts. */
+@font-face {
+  font-family: Fraunces;
+  font-weight: 600;
+  src: url("../../console/src/fonts/fraunces-latin-600.woff2") format("woff2");
+}
+:root {
+  --ink: #0e1b2c;
+  --deep: #0a121d;
+  --verdigris: #5fcab6;
+  --sandstone: #eadfc8;
+  --text: #c3cbd6;
+  --faint: #8b97a6;
+  --line: #223247;
+  --warm: #e8896a;
+}
+* { box-sizing: border-box; margin: 0; }
+body { overflow: hidden; background: var(--ink); color: var(--text); font: 15px/1.5 Inter, system-ui, sans-serif; position: relative; }
+svg.water { position: absolute; inset: 0; }
+.say, .register { position: absolute; }
+.name { display: flex; align-items: center; gap: 14px; font: 600 30px/1 Fraunces, serif; color: #f3efe6; }
+h1 { font: 600 47px/1 Fraunces, serif; color: #fff; letter-spacing: -0.01em; }
+h1 em { font-style: normal; color: var(--verdigris); }
+.method { display: flex; gap: 8px; margin-top: 18px; }
+.method span { border: 1px solid var(--line); border-radius: 99px; padding: 3px 12px; font-size: 11.5px; color: #e6ebf1; background: #101f33; }
+.method b { color: var(--verdigris); font-weight: 500; margin-right: 6px; }
+.register { background: var(--deep); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px 8px; box-shadow: 0 18px 40px rgb(0 0 0 / 0.35); }
+.register header { display: flex; justify-content: space-between; align-items: baseline; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.register header b { font: 600 15px/1 Fraunces, serif; color: var(--sandstone); }
+.register header span, th, td { font-family: "JetBrains Mono", ui-monospace, monospace; }
+.register header span { font-size: 10px; color: var(--faint); letter-spacing: 0.04em; }
+table { width: 100%; border-collapse: collapse; }
+th { font-size: 9px; font-weight: 400; letter-spacing: 0.1em; color: var(--faint); text-align: left; padding: 10px 0 7px; }
+td { font-size: 11.5px; padding: 6.5px 0; border-top: 1px solid var(--line); color: #aeb8c4; white-space: nowrap; }
+td:first-child { color: #f1f4f7; font-weight: 500; }
+th:last-child, td:last-child { text-align: right; color: var(--faint); }
+.good { color: var(--verdigris); }
+.warm { color: var(--warm); }
+.person { color: var(--sandstone); }

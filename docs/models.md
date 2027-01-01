@@ -45,6 +45,8 @@ Providers, routes and budgets are changed by an administrator. Every operator ca
 
 ## Routes
 
+![The page of model routes: one route with who may call which model, and each agent's usage and budget for today](images/models.png)
+
 A route is what agents call, at `/models/<slug>`. It names one or more providers and says who may use which models:
 
 ```json

@@ -109,6 +109,13 @@ async fn the_overview_says_what_waits_who_is_active_what_was_stopped_and_what_to
     assert_eq!(g.audit("outcome=unknown_tool,paused").await.len(), 2);
     assert_eq!(g.audit("outcome=unknown_tool").await.len(), 1);
     assert_eq!(g.audit("outcome=unknown,tool,approval").await.len(), 0);
+    // A filter that cannot be read is refused. It is never taken for no filter, which would answer with every record.
+    for unreadable in ["approval%25", ",", "%20,%20", "denied,", "denied,or%201=1", "denied%27"] {
+        let answer = g.api("GET", &format!("/audit?outcome={unreadable}"), Value::Null).await;
+        assert_eq!(answer.status, 400, "{unreadable}: {}", answer.body);
+    }
+    assert!(g.audit("outcome=").await.len() > 4, "no filter is every record");
+    assert_eq!(g.audit("outcome=%20unknown_tool%20,%20paused").await.len(), 2, "spaces around a name are fine");
 
     // Every operator may read the page, and it has no value of any call.
     for role in ["publisher", "reviewer", "auditor", "approver"] {
