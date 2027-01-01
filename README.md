@@ -190,6 +190,7 @@ Where Kronborg stands today, and what it does not promise, is said [above](#why-
 | [Deployment](docs/deployment.md) | Docker, Compose, Kubernetes, scaling, backup, monitoring |
 | [Configuration](docs/configuration.md) | Every setting |
 | [Sign-in and OAuth](docs/authentication.md) | API keys, OpenID Connect, roles |
+| [Each caller as themselves at your API](docs/upstream-identity.md) | Token exchange, so that your API applies each person's own permissions |
 | [Management API](docs/api.md) | Automate everything the console does |
 | [Architecture](docs/architecture.md) | How it works and why |
 | [Security](docs/security.md) | Threat model and known limits |
