@@ -2,6 +2,10 @@
 
 This project follows [semantic versioning](https://semver.org). Before 1.0, a minor version can contain breaking changes, which are listed here.
 
+## Unreleased
+
+- `make dark-check` measures the contrast of every text of the console against what is behind it, in the light and in the dark colours, on every page at 390 and 1440 px, as WCAG 2 works it out (4.5 to 1, and 3 to 1 for large text and for the outline of a field or a button without a fill). It leaves a sheet of pictures of every page in both in `target/dark-check`, for a person to look at. It runs in CI beside the console walk.
+
 ## 0.2.0, 2027-01-01
 
 One gateway for what agents think with and what they act on. Agents have an owner and a stop button, a person who is not the agent approves what is risky, model calls pass the same gate, every run has a page, and a call can be taken back where its API declares how.
@@ -91,7 +95,6 @@ What is new:
 - `GET /api/audit` answers 400 to a list of outcomes it cannot read. Before, a list of names it did not know was read as no filter and showed every record.
 - **The demo from a fresh start is a check.** `make story` starts a gateway with the sample data, runs `scripts/demo_agent.py` against it, approves the refund it asks for, pauses the agent and looks at the run's page through the API: 16 checks, in CI on Linux and on macOS. `make demo` builds the web console first when it is missing and Node.js is installed.
 - **README.** The first screen, the reasons and "When to use something else" describe 0.2: one gateway for what agents think with and what they act on. The quick start ends with a refund that waits for your decision. The pictures in the documents are taken by `make screenshots` from the sample data, and the banner and the link card are drawn by `make brand` from pages in `docs/brand/`.
-- `make dark-check` measures the contrast of every text of the console against what is behind it, in the light and in the dark colours, on every page at 390 and 1440 px, as WCAG 2 works it out (4.5 to 1, and 3 to 1 for large text and for the outline of a field or a button without a fill). It leaves a sheet of pictures of every page in both in `target/dark-check`, for a person to look at.
 
 ## 0.1.2, 2027-01-01
 

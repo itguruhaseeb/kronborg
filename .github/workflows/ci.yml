@@ -63,6 +63,10 @@ jobs:
           "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
           NODE_PATH="$RUNNER_TEMP/browser/node_modules" scripts/local.sh console
         env: { BIN: target/debug/kronborg }
+      # Every text of the console against what is behind it, in the light and in the dark colours.
+      - name: The console's contrast, in light and in dark
+        run: NODE_PATH="$RUNNER_TEMP/browser/node_modules" scripts/local.sh dark
+        env: { BIN: target/debug/kronborg }
 
   # The same checks with the tools of macOS are in macos.yml, which says why they are not here.
 
