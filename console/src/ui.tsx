@@ -255,6 +255,8 @@ export const when = (iso: string | null | undefined) =>
   iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "never";
 
 export const num = (n: number) => n.toLocaleString();
+/** A number with its noun: "1 call", "2 calls". */
+export const count = (n: number, one: string, more = `${one}s`) => `${num(n)} ${n === 1 ? one : more}`;
 export const slugify = (s: string) =>
   s
     .toLowerCase()

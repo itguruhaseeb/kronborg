@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Badge, Empty, Page, Panel, Problem, num, useApi, when } from "./ui";
+import { Badge, Empty, Page, Panel, Problem, count, num, useApi, when } from "./ui";
 
 interface Totals {
   tools: number;
@@ -344,7 +344,7 @@ function One({ caller, by, id }: { caller: string; by: string; id: string }) {
         <div>
           <span>Tool calls</span>
           <b>{num(t.tools)}</b>
-          <small>{t.waiting_for_approval > 0 ? `${num(t.waiting_for_approval)} waiting for approval` : t.not_completed > 0 ? `${num(t.not_completed)} calls not completed` : "all completed"}</small>
+          <small>{t.waiting_for_approval > 0 ? `${num(t.waiting_for_approval)} waiting for approval` : t.not_completed > 0 ? `${count(t.not_completed, "call")} not completed` : "all completed"}</small>
         </div>
         <div>
           <span>Model calls</span>

@@ -1,5 +1,5 @@
-import { type ReactNode, useState } from "react";
-import { AgentsPanel, StopButton, may, useFresh } from "./agents";
+import { type ReactNode, useEffect, useState } from "react";
+import { AgentsPanel, StopButton, may, readStop, useFresh } from "./agents";
 import type { Me, Overview } from "./api";
 import { CallsChart } from "./chart";
 import { Badge, Page, Panel, Problem, num, useApi, when } from "./ui";
@@ -128,7 +128,7 @@ function Cost({ o }: { o: Overview }) {
               <a href="#/models/routes">{plural(t.requests, "model request", "model requests")}</a>
             </li>
             {t.cost_micro === 0 && <li className="note">No model used today has a price, so there is no sum in money.</li>}
-            <li className="note">The day is counted in UTC and starts again in {hours} h.</li>
+            <li className="note">The day is counted in UTC and starts again in {hours}&nbsp;h.</li>
           </>
         ) : (
           <li className="note">
@@ -201,6 +201,12 @@ export function Home({ me }: { me: Me }) {
   const { data: o, error, reload } = useApi<Overview>("/overview");
   // What waits and what was stopped change without anybody touching this page.
   useFresh(reload, 30_000);
+  // The menu counts the waiting approvals too, and reads them on a clock of its own. Two numbers for
+  // one thing on one screen must agree, so each answer here has the menu read again.
+  const waits = o?.waiting.approvals;
+  useEffect(() => {
+    if (waits !== undefined) void readStop();
+  }, [waits]);
   if (!o)
     return (
       <Page title="Overview">
