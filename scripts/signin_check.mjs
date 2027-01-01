@@ -14,7 +14,9 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
-const [url, keycloak, token, key, log] = process.argv.slice(2);
+const [url, keycloak, first, key, log] = process.argv.slice(2);
+// The token the script works with. The first administrator's, until the walk revokes it.
+let token = first;
 if (!key) {
   console.error("Usage: node scripts/signin_check.mjs <gateway URL> <Keycloak URL> <first administrator's token> <agent key> [gateway log]");
   process.exit(2);
@@ -79,6 +81,26 @@ async function signIn(page, user) {
 // takes 127.0.0.1 as a safe place for them. For the same reason the requests below carry the cookie by hand.
 /** With SHOTS=<directory>, pictures of the pages on the way, for a look by eye. */
 const shot = async (page, name) => process.env.SHOTS && page.screenshot({ path: `${process.env.SHOTS}/${name}.png`, fullPage: true });
+/** Shows the page as a machine with a wider typeface and larger text does, or as it was. */
+const wider = (page, on) =>
+  page.evaluate((on) => {
+    document.getElementById("wider")?.remove();
+    if (!on) return;
+    const style = Object.assign(document.createElement("style"), { id: "wider" });
+    style.textContent = ':root { font-size: 18px !important; } :root, button, input, select, textarea { font-family: "DejaVu Sans", sans-serif !important; }';
+    document.head.append(style);
+  }, on);
+/** What is wider than the screen: the page itself, or a table that would have to be scrolled sideways. Empty when all fits. */
+const tooWide = (page) =>
+  page.evaluate(() => {
+    const out = [];
+    if (document.documentElement.scrollWidth > innerWidth) out.push(`the page is ${document.documentElement.scrollWidth - innerWidth} px wider than the screen`);
+    for (const t of document.querySelectorAll("table")) {
+      const over = Math.round(t.getBoundingClientRect().right - innerWidth);
+      if (over > 0) out.push(`a table ends ${over} px beyond the screen`);
+    }
+    return out.join("; ");
+  });
 const sessionCookie = async (context) => (await context.cookies()).find((c) => c.name === COOKIE);
 const withCookie = (value, headers = {}) => ({ Cookie: `${COOKIE}=${value}`, ...headers });
 const audit = async () => (await api("GET", "/audit?limit=1000")).json ?? [];
@@ -164,6 +186,19 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   check("on a phone the page is not wider than the screen", await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await shot(page, "settings-phone");
+  for (const [width, name] of [[390, "a phone"], [1100, "a laptop window"]]) {
+    await page.setViewportSize({ width, height: 844 });
+    await wider(page, true);
+    check(`with a wider typeface and larger text it fits ${name} too`, (await tooWide(page)) === "", await tooWide(page));
+    await shot(page, `settings-${width}-wider`);
+  }
+  // A person can be an issuer's whole address and a long identifier. Shown in place of this one, it must break and not widen the table.
+  const shown = await page.locator("main table tbody td b").first().innerText();
+  await page.evaluate(() => (document.querySelector("main table tbody td b").textContent = `user:https://login.example.com/realms/a-company-with-a-long-name#${"0123456789abcdef-".repeat(5)}`));
+  check("a long person's name breaks instead of widening the table", (await tooWide(page)) === "", await tooWide(page));
+  await shot(page, "settings-1100-long-name");
+  await page.evaluate((shown) => (document.querySelector("main table tbody td b").textContent = shown), shown);
+  await wider(page, false);
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.getByRole("button", { name: "Switch operator tokens off" }).click();
   await page.getByRole("button", { name: "Switch operator tokens off" }).click();
@@ -182,9 +217,46 @@ try {
   await page.getByRole("button", { name: "Switch operator tokens off" }).waitFor();
   check("and they are switched on again", (await api("GET", "/operators", { bearer: operator })).status === 200);
 
+  // ---- Without an emergency token the switch is refused, and the console offers to issue one.
+  const fromConsole = (method, path, body) =>
+    page.evaluate(
+      ([method, path, body, console]) =>
+        fetch(path, { method, headers: { "Content-Type": "application/json", "X-Kronborg-Console": console }, body: body ? JSON.stringify(body) : undefined }).then(async (r) => ({ status: r.status, text: await r.text() })),
+      [method, path, body, me.console],
+    );
+  const bootstrap = (await api("GET", "/settings/operator-tokens")).json.emergency[0];
+  check("the first administrator's token is the emergency token at first", bootstrap?.name === "bootstrap", JSON.stringify(bootstrap));
+  check("it can be revoked while operator tokens are taken", (await api("DELETE", `/credentials/${bootstrap.id}`, { bearer: operator })).status < 300);
+  token = operator;
+  await page.reload();
+  await page.getByText("There is no emergency token.").waitFor();
+  check("with no emergency token the console does not offer the switch", (await page.getByRole("button", { name: "Switch operator tokens off" }).count()) === 0);
+  const refusedSwitch = await fromConsole("PUT", "/api/settings/operator-tokens", { allowed: false });
+  check("and the gateway refuses it and says why", refusedSwitch.status === 409 && refusedSwitch.text.includes("There is no emergency token"), `${refusedSwitch.status} ${refusedSwitch.text}`);
+  await page.getByRole("button", { name: "Issue an emergency token" }).click();
+  await page.getByRole("button", { name: "Issue an emergency token" }).click();
+  await page.locator("pre[data-secret]").waitFor();
+  const emergency = (await page.locator("pre[data-secret]").innerText()).trim();
+  await shot(page, "settings-emergency");
+  await page.getByRole("button", { name: "Done" }).click();
+  check("the console issues an emergency token and shows it once", emergency.startsWith("kbo_") && (await page.locator("pre[data-secret]").count()) === 0);
+  await page.getByRole("button", { name: "Switch operator tokens off" }).click();
+  check("the confirmation names the emergency token and where it must be kept", /except the emergency token “emergency” .*kept where an administrator can get it/.test(await page.locator(".confirm").innerText()));
+  await shot(page, "settings-confirm");
+  await page.getByRole("button", { name: "Switch operator tokens off" }).click();
+  await page.getByText("Operator tokens are switched off.").waitFor();
+  check("after that the switch works: the operator's token is refused and the emergency token is taken", (await api("GET", "/operators")).status === 401 && (await api("GET", "/operators", { bearer: emergency })).status === 200);
+  token = emergency;
+  const kept = (await api("GET", "/settings/operator-tokens")).json.emergency[0];
+  const revoke = await fromConsole("DELETE", `/api/credentials/${kept.id}`);
+  check("with the switch on, revoking the last emergency token is refused", revoke.status === 409 && revoke.text.includes("emergency token"), `${revoke.status} ${revoke.text}`);
+  check("and it still works", (await api("GET", "/operators")).status === 200);
+  await page.getByRole("button", { name: "Take operator tokens again" }).click();
+  await page.getByRole("button", { name: "Switch operator tokens off" }).waitFor();
+
   // ---- Nothing that signs a person in is written down anywhere.
   const written = JSON.stringify(await audit()) + (log ? readFileSync(log, "utf8") : "");
-  check("the audit log and the gateway's log hold no session id, token or client secret", ![secret, operator, token, "only-for-this-example", own.json.access_token].some((s) => written.includes(s)) && !tokenLike.test(written));
+  check("the audit log and the gateway's log hold no session id, token or client secret", ![secret, operator, first, emergency, "only-for-this-example", own.json.access_token].some((s) => written.includes(s)) && !tokenLike.test(written));
   const created = (await audit()).find((r) => r.action === "session.create" && r.detail?.through === "provider");
   check("the sign-in is in the audit log with issuer and subject", created?.detail?.issuer === realm && !!created?.detail?.subject && created?.actor === me.label, JSON.stringify(created));
 
@@ -200,6 +272,12 @@ try {
   await shot(page, "sign-in");
   await page.locator("summary").click();
   await shot(page, "sign-in-token");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await wider(page, true);
+  check("the sign-in page fits a phone with a wider typeface and larger text", (await tooWide(page)) === "", await tooWide(page));
+  await shot(page, "sign-in-390-wider");
+  await wider(page, false);
+  await page.setViewportSize({ width: 1280, height: 720 });
   check("Keycloak sends the browser back to the console's sign-in page", true);
   check("the sign-out is in the audit log", (await audit()).some((r) => r.action === "session.end" && r.detail?.reason === "the person signed out" && r.detail?.issuer === realm));
 

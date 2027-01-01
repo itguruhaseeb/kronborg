@@ -128,6 +128,12 @@ pub struct Config {
     #[arg(long, env = "KRONBORG_OIDC_CLIENT_SECRET", hide_env_values = true)]
     pub oidc_client_secret: Option<String>,
 
+    /// Takes operator tokens again at start, where they were switched off in the console. The way
+    /// back when the company's sign-in does not work and the emergency token is lost. While this
+    /// is set, operator tokens cannot be switched off.
+    #[arg(long, env = "KRONBORG_OPERATOR_TOKENS_ON", default_value_t = false)]
+    pub operator_tokens_on: bool,
+
     /// Scopes asked for at console sign-in. Add `offline_access` where the provider gives a refresh token only for it.
     #[arg(long, env = "KRONBORG_OIDC_CONSOLE_SCOPES", default_value = "openid profile")]
     pub oidc_console_scopes: String,

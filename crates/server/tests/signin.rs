@@ -776,6 +776,123 @@ async fn operator_tokens_can_be_switched_off_except_the_first_administrators() {
 }
 
 #[tokio::test]
+async fn operator_tokens_go_off_only_while_an_emergency_token_works() {
+    let idp = provider().await;
+    let g = gateway(&idp, &[]).await;
+    let erin = g.operator("erin", &["admin"]).await;
+    let mut b = Browser::default();
+    b.sign_in(&g).await;
+    let setting = async |b: &mut Browser, base: &str| b.get(&g, base, "/api/settings/operator-tokens").await.body;
+    let first = setting(&mut b, &g.url).await;
+    assert_eq!(first["emergency"].as_array().unwrap().len(), 1);
+    assert_eq!(first["emergency"][0]["name"], "bootstrap");
+
+    // The first administrator's token is revoked, as a careful team does once everybody has a token of their own.
+    let id = first["emergency"][0]["id"].as_str().unwrap().to_string();
+    assert!(g.api_as(&erin, "DELETE", &format!("/credentials/{id}"), Value::Null).await.status < 300);
+    assert_eq!(setting(&mut b, &g.url).await["emergency"], json!([]));
+
+    // Now the switch is refused, and the answer says why and what to do.
+    let off = json!({ "allowed": false });
+    let a = b.change(&g, &g.url, "PUT", "/api/settings/operator-tokens", off.clone()).await;
+    assert_eq!(a.status, 409, "{}", a.body);
+    let said = a.body.to_string();
+    assert!(said.contains("There is no emergency token") && said.contains("Issue an emergency token first"), "{said}");
+    assert_eq!(setting(&mut b, &g.url).await["allowed"], true);
+    assert_eq!(g.api_as(&erin, "GET", "/operators", Value::Null).await.status, 200);
+
+    // A token of the same name cannot be made to stand in for it, and no field of a request marks one.
+    assert!(g.api_as(&erin, "POST", "/operators", json!({ "name": "bootstrap", "roles": ["admin"] })).await.status >= 400);
+    assert!(g.api_as(&erin, "POST", "/operators", json!({ "name": "spare", "roles": ["admin"], "emergency": true })).await.status >= 400);
+
+    // After a new emergency token is issued, shown once, the switch works.
+    let issued = b.change(&g, &g.url, "POST", "/api/settings/operator-tokens/emergency", Value::Null).await;
+    assert_eq!(issued.status, 200, "{}", issued.body);
+    let token = issued.body["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("kbo_") && issued.body["name"] == "emergency");
+    assert_eq!(b.change(&g, &g.url, "PUT", "/api/settings/operator-tokens", off.clone()).await.status, 200);
+    assert_eq!(g.api_as(&erin, "GET", "/operators", Value::Null).await.status, 401);
+    assert_eq!(g.api_as(&token, "GET", "/operators", Value::Null).await.status, 200);
+
+    // With the switch on, the last emergency token cannot be revoked, by a person signed in or with the token itself.
+    let now = setting(&mut b, &g.url).await;
+    let id = now["emergency"][0]["id"].as_str().unwrap().to_string();
+    let a = b.change(&g, &g.url, "DELETE", &format!("/api/credentials/{id}"), Value::Null).await;
+    assert_eq!(a.status, 409, "{}", a.body);
+    assert!(a.body.to_string().contains("this is the emergency token"), "{}", a.body);
+    assert_eq!(g.api_as(&token, "DELETE", &format!("/credentials/{id}"), Value::Null).await.status, 409);
+    assert_eq!(g.api_as(&token, "GET", "/operators", Value::Null).await.status, 200);
+
+    // It can be replaced: the new one works and the old one is revoked in the same step.
+    let again = b.change(&g, &g.url, "POST", "/api/settings/operator-tokens/emergency", Value::Null).await;
+    let newer = again.body["token"].as_str().unwrap().to_string();
+    assert_eq!(again.body["name"], "emergency-2");
+    assert_eq!(again.body["replaces"], json!(["emergency"]));
+    assert_eq!(g.api_as(&token, "GET", "/operators", Value::Null).await.status, 401);
+    assert_eq!(g.api_as(&newer, "GET", "/operators", Value::Null).await.status, 200);
+    let kept = setting(&mut b, &g.url).await["emergency"].clone();
+    assert_eq!(kept.as_array().unwrap().len(), 1);
+    assert_eq!(kept[0]["name"], "emergency-2");
+
+    // Both issues are in the audit log, by the person, and no token is in any record.
+    flush(&g.app).await;
+    let log = g.api_as(&newer, "GET", "/audit?limit=1000", Value::Null).await.ok();
+    let made: Vec<&Value> = log.as_array().unwrap().iter().filter(|r| r["action"] == "emergency.issue").collect();
+    assert_eq!(made.len(), 2, "{made:?}");
+    assert!(made.iter().all(|r| r["actor"].as_str().unwrap().starts_with("user:")), "{made:?}");
+    let all = log.to_string();
+    assert!(!all.contains(&token) && !all.contains(&newer) && !all.contains(&erin), "no token is in a record");
+}
+
+#[tokio::test]
+async fn the_start_setting_takes_operator_tokens_again_and_says_so_in_the_audit_log() {
+    let idp = provider().await;
+    let g = gateway(&idp, &[]).await;
+    let erin = g.operator("erin", &["admin"]).await;
+    let mut b = Browser::default();
+    b.sign_in(&g).await;
+    assert_eq!(b.change(&g, &g.url, "PUT", "/api/settings/operator-tokens", json!({ "allowed": false })).await.status, 200);
+    assert_eq!(g.api_as(&erin, "GET", "/operators", Value::Null).await.status, 401);
+
+    // The provider is away and the emergency token is lost. Whoever runs the deployment starts the gateway with the setting.
+    let client = ["--oidc-issuers", &idp.url, "--oidc-client-id", "kronborg-console", "--oidc-client-secret", "s3cret-of-the-client"];
+    let (two, second) = g.second(&[&client[..], &["--operator-tokens-on"]].concat()).await;
+    flush(&two).await;
+    for base in [&g.url, &second] {
+        assert_eq!(g.http.get(format!("{base}/api/operators")).bearer_auth(&erin).send().await.unwrap().status().as_u16(), 200);
+    }
+    let turned: Vec<Value> = records(&g, "settings.operator_tokens").await.into_iter().filter(|r| r["actor"] == "gateway").collect();
+    assert_eq!(turned.len(), 1, "{turned:?}");
+    assert_eq!(turned[0]["detail"], json!({ "allowed": true, "by": "the start setting KRONBORG_OPERATOR_TOKENS_ON" }));
+
+    // While it is set, tokens stay: the switch is refused there and says which setting to remove.
+    let a = b.change(&g, &second, "PUT", "/api/settings/operator-tokens", json!({ "allowed": false })).await;
+    assert_eq!(a.status, 409, "{}", a.body);
+    assert!(a.body.to_string().contains("KRONBORG_OPERATOR_TOKENS_ON"), "{}", a.body);
+    assert_eq!(b.get(&g, &second, "/api/settings/operator-tokens").await.body["kept_on_at_start"], true);
+
+    // A start with the setting while tokens are taken anyway writes nothing more.
+    let (three, _) = g.second(&[&client[..], &["--operator-tokens-on"]].concat()).await;
+    flush(&three).await;
+    assert_eq!(records(&g, "settings.operator_tokens").await.into_iter().filter(|r| r["actor"] == "gateway").count(), 1);
+}
+
+#[tokio::test]
+async fn nobody_is_signed_in_when_the_sign_in_cannot_be_recorded() {
+    let idp = provider().await;
+    let g = gateway(&idp, &[]).await;
+    flush(&g.app).await;
+    sqlx::query("ALTER TABLE audit RENAME TO audit_away").execute(&g.app.db.pool).await.unwrap();
+    let mut b = Browser::default();
+    let a = b.sign_in(&g).await;
+    sqlx::query("ALTER TABLE audit_away RENAME TO audit").execute(&g.app.db.pool).await.unwrap();
+    assert_eq!(a.location, "/?signin=unreachable", "{}", a.body);
+    assert_eq!(b.get(&g, &g.url, "/api/me").await.status, 401, "the browser got no session");
+    assert!(g.app.db.sessions_open(0).await.unwrap().is_empty(), "and none is left open in the database");
+    assert!(records(&g, "session.create").await.is_empty());
+}
+
+#[tokio::test]
 async fn an_administrator_ends_all_sessions_of_one_person() {
     let idp = provider().await;
     let g = gateway(&idp, &[]).await;
