@@ -1154,6 +1154,9 @@ async fn check_server(app: &App, s: &Server, old: Option<&Server>) -> Result<(),
     if !s.prefix_names && s.members.len() > 1 {
         return Err(bad("Tool names need the service prefix when a server offers more than one service."));
     }
+    if !(1..=256).contains(&s.undo_keep_mib) {
+        return Err(bad("A server keeps between 1 and 256 MiB of arguments for undo."));
+    }
     if s.approval_wait_seconds > 60 {
         return Err(bad("A call can be held open for an approver for up to 60 seconds. Use 0 to answer at once."));
     }
@@ -1258,7 +1261,7 @@ async fn put_server(State(app): State<App>, op: Operator, Path(id): Path<String>
     need(&op, Role::Admin)?;
     // A client of 0.1 sends a server back without the settings it does not know. They stay as they are.
     let (names_who_confirms, names_the_wait) = (body.get("confirm_by").is_some(), body.get("approval_wait_seconds").is_some());
-    let names_the_keeping = body.get("keep_for_undo").is_some();
+    let (names_the_keeping, names_the_limit) = (body.get("keep_for_undo").is_some(), body.get("undo_keep_mib").is_some());
     let mut s = server_from(body)?;
     let old = find_server(&app, &id).await?;
     (s.id, s.created_at) = (old.id.clone(), old.created_at.clone());
@@ -1270,6 +1273,9 @@ async fn put_server(State(app): State<App>, op: Operator, Path(id): Path<String>
     }
     if !names_the_keeping {
         s.keep_for_undo = old.keep_for_undo;
+    }
+    if !names_the_limit {
+        s.undo_keep_mib = old.undo_keep_mib;
     }
     check_server(&app, &s, Some(&old)).await?;
     app.db.put(Table::Servers, &s.id, &s.slug, &s).await?;

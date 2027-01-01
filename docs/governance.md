@@ -232,6 +232,7 @@ An agent cancels the wrong order. Where the API says that the call can be undone
 
 - encrypted with the master key, in the database, up to 256 KiB a call. A larger call is not kept and cannot be undone from here
 - for as long as the API says the call can be undone (`undo.within`), 7 days where it names no time, and never more than 30 days
+- up to a limit for each server, **Keep at most** (`undo_keep_mib`, 256 MiB, which is also the most). At the limit calls run as before, keep nothing and cannot be undone from here. The server's page says how much is kept, from how many calls and since when, and says so when the limit is reached
 - erased when that time is over, when the call is undone, and the moment the setting is turned off or the server is deleted. A replica that starts erases what ran out while none was up
 
 Only an operator with the `approver` role can read them, on the page of that one call. They are in no log, no audit record, no notice and no trace. The API's answers are not kept. A call that the API refused, a preview and a call that cannot be undone leave nothing.
@@ -241,7 +242,7 @@ Only an operator with the `approver` role can read them, on the page of that one
 - Where the API restores (`"by": "restore"`), the page says "Restores", and the button is **Undo the call**.
 - Where the API compensates (`"by": "compensate"`), the page says "Makes good, a trace remains", and the button is **Run the compensation**. The earlier state does not come back: a refund follows a charge, and both stay on the books.
 
-The undo tool gets every parameter it has in common with the call, with the call's value. Nobody can change those, also not with a request of their own to the API. What the undo tool requires and the call did not have, such as the number of an order that the call created, the approver types. It is usually in the API's answer, which the gateway does not keep, so look it up in the API. The body of the call is never passed on as the body of the undo.
+The undo tool gets the parameters it requires, with the call's value where the call had one of the same name that fits. Nobody can change those, also not with a request of their own to the API. A value of the call that the undo tool allows and does not require, a note for example, is not sent by itself: the page lists it, and it goes along only if the approver ticks it. What the undo tool requires and the call did not have, such as the number of an order that the call created, the approver types. It is usually in the API's answer, which the gateway does not keep, so look it up in the API. The body of the call is never passed on as the body of the undo.
 
 **Whose call it is.** The undo is the approver's call and not the agent's. The agent's access rule, quota, budget and pause do not apply to it, and it runs while [all agent traffic is stopped](#pause-and-stop), which is when it is needed. What protects the API does apply: the undo tool has to be approved and served on that server today, its arguments are checked against its schema, the API is called with the service's credential through the same egress rules, and the answer you are shown is masked like any result. Seeing the exact call and pressing the button is the confirmation. No second person is asked.
 
@@ -250,7 +251,7 @@ The undo tool gets every parameter it has in common with the call, with the call
 | The API | The page says | Then |
 |---|---|---|
 | answers with success | The API took the call back | The arguments are erased. Nothing more can be sent |
-| refuses, with a status from 400 to 499 | The API refused, with its answer | Nothing changed. You can try again |
+| refuses, with a status from 400 to 499 | The API refused, with its answer | The gateway takes every such status as "nothing changed", and you can try again. If your API can change something and still answer so, look at the API first |
 | fails with 500 or above, answers too late or cannot be reached | The end is not known | The API may have acted. The gateway sends nothing again until a person ticks that they looked at the API and the undo did not take effect |
 
 A replica that stops while an undo is at the API leaves it without an end. After eleven minutes, which is longer than any API is given to answer, that counts as an end that is not known.
@@ -264,6 +265,7 @@ What to know:
 - An undo does what the API's undo operation does. The gateway does not check afterwards that the state is as before.
 - A declared undo counts only once a reviewer has accepted what the API says about the operation, as for every declared effect.
 - Calls made by operators are not kept, so an undo cannot itself be undone from here.
+- The limit on what a server keeps is counted by each replica for itself, so calls that arrive at the same moment can pass it by their own size.
 - A replica that still runs 0.1 keeps nothing and offers nothing, and a server that it writes back loses the setting, which erases what was kept. Finish the upgrade before you turn the setting on.
 
 ## Limits

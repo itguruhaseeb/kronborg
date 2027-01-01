@@ -125,6 +125,14 @@ impl Db {
         Ok(sqlx::query(q).bind(server).execute(&self.pool).await?.rows_affected())
     }
 
+    /// What one server keeps now: bytes of sealed arguments, how many calls, and when the oldest was made.
+    pub async fn undo_kept(&self, server: &str) -> anyhow::Result<(i64, i64, Option<i64>)> {
+        let q = "SELECT CAST(COALESCE(SUM(LENGTH(sealed)), 0) AS BIGINT) AS bytes, COUNT(*) AS calls, MIN(created_at) AS oldest \
+                 FROM undoables WHERE server = $1 AND sealed <> ''";
+        let r = sqlx::query(q).bind(server).fetch_one(&self.pool).await?;
+        Ok((r.try_get("bytes")?, r.try_get("calls")?, r.try_get("oldest")?))
+    }
+
     /// The servers that have kept arguments now.
     pub async fn undo_servers(&self) -> anyhow::Result<Vec<String>> {
         Ok(sqlx::query_scalar("SELECT DISTINCT server FROM undoables WHERE sealed <> ''").fetch_all(&self.pool).await?)

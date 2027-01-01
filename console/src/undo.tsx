@@ -33,6 +33,8 @@ interface Undoable {
   why_not?: string;
   arguments?: ArgumentPage;
   sends?: ArgumentPage;
+  /** What the call also had that the undo tool allows and does not require. Sent only if the approver adds it. */
+  available?: ArgumentPage;
   missing?: { name: string; type: string; description: string }[];
   digest?: string;
   check_first?: boolean;
@@ -107,6 +109,7 @@ export function UndoPage({ id }: { id: string }) {
   const act = useAction();
   const [typed, setTyped] = useState<Record<string, string>>({});
   const [looked, setLooked] = useState(false);
+  const [add, setAdd] = useState<string[]>([]);
   const [ran, setRan] = useState<Ran | null>(null);
   const c = data;
   const back = c?.run
@@ -121,6 +124,7 @@ export function UndoPage({ id }: { id: string }) {
       const r = await api<Ran>("POST", `/undo/${id}/run`, {
         digest: c?.digest ?? "",
         typed,
+        add,
         again: looked,
       });
       setRan(r);
@@ -197,6 +201,20 @@ export function UndoPage({ id }: { id: string }) {
                       </small>
                     </label>
                   ))}
+                  {!!c.available?.lines.length && (
+                    <fieldset data-available>
+                      <legend>Also in the call, and not sent unless you add it</legend>
+                      {c.available.lines.map((l) => (
+                        <label className="check" key={l.name}>
+                          <input type="checkbox" checked={add.includes(l.name)} onChange={(e) => setAdd(e.target.checked ? [...add, l.name] : add.filter((n) => n !== l.name))} />
+                          <span>
+                            Send <span className="mono">{l.name}</span> too
+                            <small>The undo tool allows it and does not need it. Its value is among the call's arguments above.</small>
+                          </span>
+                        </label>
+                      ))}
+                    </fieldset>
+                  )}
                   {c.check_first && (
                     <label className="check">
                       <input type="checkbox" checked={looked} onChange={(e) => setLooked(e.target.checked)} />

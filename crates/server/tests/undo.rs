@@ -99,7 +99,8 @@ async fn a_cancelled_order_is_restored_by_an_approver_and_only_once() {
     );
     assert_eq!(end["detail"]["undo"]["id"], id.as_str());
     assert_eq!(end["detail"]["arguments"], json!(["id"]));
-    assert!(!start.to_string().contains("1002") && !end.to_string().contains("1002"), "{start} {end}");
+    // A number as a value follows a colon or stands in quotes. Digests are hex and can hold the digits by chance.
+    assert!(![&start, &end].iter().any(|r| r.to_string().contains(":1002") || r.to_string().contains("\"1002\"")), "{start} {end}");
 }
 
 #[tokio::test]
@@ -206,7 +207,7 @@ async fn only_an_approver_reads_kept_values_or_undoes_and_gets_nothing_else_by_i
         (Some(id.as_str()), Some("open"), Some(false)),
         "{step}"
     );
-    assert!(!list.to_string().contains("1002"), "{list}");
+    assert!(!list.to_string().contains(":1002") && !list.to_string().contains("\"1002\""), "{list}");
     let list = g.api_as(&dana, "GET", "/runs/outside?caller=consumer:bot", Value::Null).await.ok();
     assert_eq!(list["steps"][0]["undo"]["may"], true);
 }
@@ -387,7 +388,7 @@ async fn an_undo_with_no_known_end_is_not_sent_again_until_a_person_says_they_lo
     let log = g.audit("kind=admin&limit=100").await;
     let ends: Vec<&str> = log.iter().rev().filter(|r| r["action"] == "undo.end").filter_map(|r| r["outcome"].as_str()).collect();
     assert_eq!(ends, ["unknown", "unknown", "refused", "ok"]);
-    assert!(!log.iter().any(|r| r.to_string().contains("4111")));
+    assert!(!log.iter().any(|r| r.to_string().contains("4111 1111")));
 }
 
 #[tokio::test]
@@ -436,4 +437,84 @@ async fn no_value_of_a_kept_argument_is_anywhere_but_sealed() {
     assert!(!list.to_string().contains(marker));
     // The approver's page is where it can be read.
     assert!(look(&g, ADMIN, &id).await.ok()["arguments"].to_string().contains(marker));
+}
+
+/// The sample API with a note that cancelling and reopening both allow, and a body on cancelling.
+fn with_note() -> Value {
+    let mut spec = kronborg::demo::spec(1);
+    let note = json!([{ "name": "note", "in": "query", "required": false, "schema": { "type": "string" } }]);
+    for op in ["cancel", "reopen"] {
+        spec["paths"][format!("/orders/{{id}}/{op}")]["post"]["parameters"] = note.clone();
+    }
+    spec["paths"]["/orders/{id}/cancel"]["post"]["requestBody"] =
+        json!({ "content": { "application/json": { "schema": { "type": "object", "properties": { "why": { "type": "string" } } } } } });
+    spec
+}
+
+#[tokio::test]
+async fn a_value_that_the_undo_does_not_require_goes_along_only_when_the_approver_adds_it() {
+    let g = start().await;
+    let (_, key) = publish(&g, shop(&g, with_note())).await;
+    let secret = "Marmalade-4419";
+    for id in [1002, 1003] {
+        assert_eq!(g.call(&key, "shop_cancelOrder", json!({ "id": id, "note": secret })).await["isError"], false);
+    }
+    let calls = g.audit("kind=call&limit=10").await;
+    let ids: Vec<&str> = calls.iter().filter_map(|r| r["detail"]["undo"]["id"].as_str()).collect();
+    let page = look(&g, ADMIN, ids[0]).await.ok();
+    assert!(!page["sends"].to_string().contains(secret), "{page}");
+    assert_eq!(page["sends"]["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(page["available"]["lines"][0]["name"], "note", "{page}");
+    // Pressed as it stands, the note stays behind.
+    let seen = |g: &Gateway| g.demo.with(|d| d.seen.iter().filter(|(path, _)| path.contains(secret) && path.contains("reopen")).count());
+    assert_eq!(press(&g, ADMIN, ids[0], json!({})).await.ok()["outcome"], "ok");
+    assert_eq!(seen(&g), 0);
+    // Nothing but what the page offers can be added, and not a second value for what is sent anyway.
+    for name in ["body", "id", "nothing"] {
+        assert_eq!(press(&g, ADMIN, ids[1], json!({ "add": [name] })).await.status, 400, "{name}");
+    }
+    assert_eq!(press(&g, ADMIN, ids[1], json!({ "add": ["note"] })).await.ok()["outcome"], "ok");
+    assert_eq!(seen(&g), 1);
+    let log = g.audit("kind=admin&limit=20").await;
+    let ends: Vec<&Value> = log.iter().rev().filter(|r| r["action"] == "undo.end").collect();
+    assert_eq!((&ends[0]["detail"]["arguments"], &ends[0]["detail"]["added"]), (&json!(["id"]), &json!([])));
+    assert_eq!((&ends[1]["detail"]["arguments"], &ends[1]["detail"]["added"]), (&json!(["id", "note"]), &json!(["note"])));
+    assert!(!log.iter().any(|r| r.to_string().contains(secret)));
+}
+
+#[tokio::test]
+async fn a_server_keeps_up_to_its_limit_and_calls_past_it_run_without_an_undo() {
+    let g = start().await;
+    let (_, key) = publish(&g, shop(&g, with_note())).await;
+    let mut server = g.api("GET", "/servers", Value::Null).await.ok()[0].clone();
+    let sid = server["id"].as_str().unwrap().to_string();
+    assert_eq!(server["undo_keep_mib"], 256);
+    for wrong in [0, 257] {
+        server["undo_keep_mib"] = wrong.into();
+        assert_eq!(g.api("PUT", &format!("/servers/{sid}"), server.clone()).await.status, 400);
+    }
+    server["undo_keep_mib"] = 1.into();
+    g.api("PUT", &format!("/servers/{sid}"), server).await.ok();
+    // Each call's arguments are about 200 KiB, and a little more once sealed: three fit into 1 MiB.
+    let why = "x".repeat(200 * 1024);
+    for _ in 0..5 {
+        assert_eq!(g.call(&key, "shop_cancelOrder", json!({ "id": 1002, "body": { "why": why } })).await["isError"], false);
+    }
+    let calls = g.audit("kind=call&limit=10").await;
+    let kept: Vec<bool> = calls.iter().rev().map(|r| r["detail"]["undo"]["id"].is_string()).collect();
+    assert_eq!(kept, [true, true, true, false, false]);
+    let auditor = g.operator("ann", &["auditor"]).await;
+    let says = g.api_as(&auditor, "GET", &format!("/servers/{sid}/kept-for-undo"), Value::Null).await.ok();
+    assert_eq!(
+        (says["calls"].as_i64(), says["full"].as_bool(), says["limit_bytes"].as_i64()),
+        (Some(3), Some(true), Some(1024 * 1024)),
+        "{says}"
+    );
+    assert!(says["bytes"].as_i64().unwrap() <= 1024 * 1024 && says["oldest"].is_string(), "{says}");
+    assert!(!says.to_string().contains("xxxx"));
+    // Room comes back when a call is undone.
+    let first = calls.iter().rev().find_map(|r| r["detail"]["undo"]["id"].as_str()).unwrap();
+    assert_eq!(press(&g, ADMIN, first, json!({})).await.ok()["outcome"], "ok");
+    g.call(&key, "shop_cancelOrder", json!({ "id": 1002, "body": { "why": why } })).await;
+    assert!(g.audit("kind=call&limit=1").await[0]["detail"]["undo"]["id"].is_string());
 }

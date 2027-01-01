@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { type ConfirmBy, type Consumer, type DataClass, type Me, type Risk, type Server, type ServerRow, type ServerView, type Service, api } from "./api";
-import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, RiskBadge, go, list, num, slugify, useAction, useApi } from "./ui";
+import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, RiskBadge, go, list, num, slugify, useAction, useApi, when } from "./ui";
 
 const BLANK: Server = {
   slug: "",
@@ -460,6 +460,14 @@ function Editor({
               </small>
             </span>
           </label>
+          {s.keep_for_undo && (
+            <div className="row">
+              <Field label="Keep at most, MiB" hint="Between 1 and 256. At the limit calls run as before, keep nothing and cannot be undone from here.">
+                <input type="number" min={1} max={256} value={s.undo_keep_mib ?? 256} onChange={(e) => set({ undo_keep_mib: Number(e.target.value) })} />
+              </Field>
+              {s.id && <KeptForUndo id={s.id} />}
+            </div>
+          )}
           <Field label="Instructions for agents" hint="Sent when a client connects.">
             <textarea rows={3} value={s.instructions} onChange={(e) => set({ instructions: e.target.value })} />
           </Field>
@@ -480,6 +488,20 @@ function Editor({
         </button>
       </div>
     </form>
+  );
+}
+
+/** How much a server keeps for undo now. Sizes and a date, never a value. */
+function KeptForUndo({ id }: { id: string }) {
+  const { data } = useApi<{ keeping: boolean; bytes: number; calls: number; oldest: string | null; limit_bytes: number; full: boolean }>(`/servers/${id}/kept-for-undo`);
+  if (!data) return null;
+  const size = data.bytes < 1024 * 1024 ? `${Math.ceil(data.bytes / 1024)} KiB` : `${(data.bytes / 1024 / 1024).toFixed(1)} MiB`;
+  return (
+    <div className="field" data-kept-for-undo>
+      <span>Kept now</span>
+      <p>{data.calls === 0 ? "Nothing." : `${size} from ${data.calls} ${data.calls === 1 ? "call" : "calls"}, the oldest of ${when(data.oldest ?? "")}.`}</p>
+      {data.full && <small>The limit is reached or close, so calls keep nothing now and have no undo. Room comes back as calls are undone or their time ends.</small>}
+    </div>
   );
 }
 

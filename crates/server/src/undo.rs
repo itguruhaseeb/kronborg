@@ -153,6 +153,18 @@ pub async fn keep(
     }
     let now = chrono::Utc::now().timestamp();
     let id = format!("und_{}", hex(&crate::crypto::random_bytes::<12>()));
+    let sealed = app.keys.seal(&seal_context(&id), plain.as_bytes());
+    // A server keeps up to its limit. Past it the call has run like any other and cannot be undone
+    // from here. Replicas count for themselves, so calls at the same moment can pass it by their own size.
+    let limit = i64::from(server.server.undo_keep_mib) * 1024 * 1024;
+    match app.db.undo_kept(&server.server.id).await {
+        Ok((bytes, _, _)) if bytes + sealed.len() as i64 <= limit => {}
+        Ok(_) => return None,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read how much is kept for undo, so this call's arguments are not kept");
+            return None;
+        }
+    }
     let doc = Kept {
         server: server.server.slug.clone(),
         service: tool.service.service.slug.clone(),
@@ -179,7 +191,7 @@ pub async fn keep(
         expires_at: now + window,
         claimed_at: 0,
         doc: serde_json::to_string(&doc).expect("a plain struct"),
-        sealed: app.keys.seal(&seal_context(&id), plain.as_bytes()),
+        sealed,
     };
     match app.db.keep_undo(&row).await {
         Ok(()) => Some(id),
@@ -283,31 +295,45 @@ struct Missing {
     description: String,
 }
 
-/// The arguments of the undo: every parameter of the undo tool that the call had under the same
-/// name, with the call's value. `body` is never carried over, because the body of one operation
-/// is not the body of another. What the undo tool requires beyond that is typed by the approver.
-fn fill(original: &Map<String, Value>, schema: &Value) -> (Map<String, Value>, Vec<Missing>) {
+/// The arguments of the undo. A parameter that the undo tool requires gets the call's value where
+/// the call had one under the same name that fits the parameter's schema. A parameter that the
+/// undo tool merely allows is not sent by itself: the call's value for it is `available`, and goes
+/// along only if the approver adds it. `body` is never carried over, because the body of one
+/// operation is not the body of another. What is required beyond that is typed by the approver.
+fn fill(original: &Map<String, Value>, schema: &Value) -> (Map<String, Value>, Vec<Missing>, Map<String, Value>) {
     let none = Map::new();
     let props = schema["properties"].as_object().unwrap_or(&none);
-    let mut filled = Map::new();
-    for name in props.keys().filter(|n| n.as_str() != "body") {
-        if let Some(v) = original.get(name) {
-            filled.insert(name.clone(), v.clone());
+    let required: Vec<&str> = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let (mut filled, mut available) = (Map::new(), Map::new());
+    for (name, prop) in props.iter().filter(|(n, _)| n.as_str() != "body") {
+        let Some(v) = original.get(name) else { continue };
+        if !jsonschema::validator_for(prop).is_ok_and(|s| s.is_valid(v)) {
+            continue;
         }
+        let into = if required.contains(&name.as_str()) { &mut filled } else { &mut available };
+        into.insert(name.clone(), v.clone());
     }
-    let missing = schema["required"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|n| !filled.contains_key(*n))
+    let missing = required
+        .iter()
+        .filter(|n| !filled.contains_key(**n))
         .map(|n| Missing {
             name: n.to_string(),
-            kind: props.get(n).and_then(|p| p["type"].as_str()).unwrap_or("").to_string(),
-            description: show::label(props.get(n).and_then(|p| p["description"].as_str()).unwrap_or("")),
+            kind: props.get(*n).and_then(|p| p["type"].as_str()).unwrap_or("").to_string(),
+            description: show::label(props.get(*n).and_then(|p| p["description"].as_str()).unwrap_or("")),
         })
         .collect();
-    (filled, missing)
+    (filled, missing, available)
+}
+
+/// Adds the optional values of the call that the approver chose. Nothing else can be added.
+fn add_chosen(filled: &mut Map<String, Value>, available: &Map<String, Value>, add: &[String]) -> Result<(), ApiError> {
+    for name in add {
+        let Some(v) = available.get(name) else {
+            return Err(bad(format!("\"{}\" cannot be added: the call has no value for it that the undo tool takes.", show::label(name))));
+        };
+        filled.insert(name.clone(), v.clone());
+    }
+    Ok(())
 }
 
 /// Adds what the approver typed. Only the parameters in `missing` can be typed: a value that the
@@ -365,7 +391,7 @@ fn wording(doc: &Kept, undo: &Exposed) -> String {
 }
 
 async fn find(app: &App, id: &str) -> Result<UndoRow, ApiError> {
-    app.db.undoable(id).await?.ok_or_else(|| missing("No such call to undo."))
+    app.db.undoable(id).await?.ok_or_else(|| missing("call to undo"))
 }
 
 fn open(app: &App, row: &UndoRow) -> Option<Map<String, Value>> {
@@ -389,7 +415,11 @@ async fn view(app: &App, row: &UndoRow, whole: bool) -> Result<Value, ApiError> 
     });
     let why_not = match st {
         "done" => Some("This call was undone.".to_string()),
-        "running" => Some("An undo of this call is at the API now.".into()),
+        "running" => Some(format!(
+            "An undo of this call was sent at {} and has no end yet. If none comes by {}, it counts as an undo whose end is not known.",
+            at(row.claimed_at),
+            at(row.claimed_at + CLAIM_SECONDS)
+        )),
         "expired" => Some("The time in which this call could be undone is over, and its arguments were erased.".into()),
         "erased" => Some("The arguments of this call were erased, because its server stopped keeping them.".into()),
         _ => None,
@@ -415,8 +445,10 @@ async fn view(app: &App, row: &UndoRow, whole: bool) -> Result<Value, ApiError> 
     let redact = &server.server.redact;
     let tool = server.tools.get(&doc.tool);
     v["arguments"] = json!(show::page(&Value::Object(original.clone()), tool.map_or(&json!({}), |t| &t.tool.input_schema), redact, whole));
-    let (filled, missing) = fill(&original, &undo.tool.input_schema);
+    let (filled, missing, available) = fill(&original, &undo.tool.input_schema);
     v["sends"] = json!(show::page(&Value::Object(filled.clone()), &undo.tool.input_schema, redact, whole));
+    // What the call also had and the undo tool allows. None of it is sent unless the approver adds it.
+    v["available"] = json!(show::page(&Value::Object(available), &undo.tool.input_schema, redact, whole));
     v["digest"] = binding(app, &row.id, &undo, &filled).into();
     if missing.is_empty() {
         let wrong = problems(&undo, &filled);
@@ -451,6 +483,9 @@ struct Run {
     digest: String,
     #[serde(default)]
     typed: BTreeMap<String, String>,
+    /// Optional parameters of the undo tool to send with the call's own value.
+    #[serde(default)]
+    add: Vec<String>,
     /// Said by a person who looked at the API after an undo with no known end.
     #[serde(default)]
     again: bool,
@@ -485,11 +520,12 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
     }
     let (server, undo) = standing(&app, &row, &doc).map_err(|why| conflict(&why))?;
     let Some(original) = open(&app, &row) else { return Err(conflict("The kept arguments of this call cannot be read.")) };
-    let (mut filled, missing) = fill(&original, &undo.tool.input_schema);
+    let (mut filled, missing, available) = fill(&original, &undo.tool.input_schema);
     if binding(&app, &row.id, &undo, &filled) != b.digest {
         return Err(conflict("The undo tool or the call changed after this page was loaded. Reload it and look again."));
     }
     add_typed(&mut filled, &missing, &b.typed)?;
+    add_chosen(&mut filled, &available, &b.add)?;
     let wrong = problems(&undo, &filled);
     if !wrong.is_empty() {
         return Err(bad(format!("The arguments do not match the undo tool's schema:\n- {}", wrong.join("\n- "))));
@@ -498,7 +534,7 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
     // Names and a keyed digest, as for every call. No value.
     let of = json!({ "id": row.id, "caller": row.caller, "tool": doc.tool, "run": doc.run, "trace": doc.trace, "arguments_digest": doc.arguments_digest });
     let base = json!({ "undo": of, "with": undo.name, "by": doc.by, "service": undo.service.service.slug,
-                       "arguments": filled.keys().collect::<Vec<_>>(), "typed": missing.iter().map(|m| &m.name).collect::<Vec<_>>(),
+                       "arguments": filled.keys().collect::<Vec<_>>(), "typed": missing.iter().map(|m| &m.name).collect::<Vec<_>>(), "added": b.add,
                        "arguments_digest": app.keys.digest(&canonical(&Value::Object(filled.clone()))),
                        "definition": undo.tool.hash[..16], "digest": undo.digest });
     let detail = |more: Value| {
@@ -600,8 +636,19 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
     Ok(Json(out))
 }
 
+/// How much a server keeps for undo, for its page: sizes and a date, no value.
+async fn kept(State(app): State<App>, _op: Operator, Path(id): Path<String>) -> Api {
+    let servers = app.db.list::<Server>(crate::db::Table::Servers).await?;
+    let Some(s) = servers.iter().find(|s| s.id == id || s.slug == id) else { return Err(missing("server")) };
+    let (bytes, calls, oldest) = app.db.undo_kept(&s.id).await?;
+    let limit = i64::from(s.undo_keep_mib) * 1024 * 1024;
+    // Full means that a call of the largest size that is kept would not fit any more.
+    Ok(Json(json!({ "keeping": s.keep_for_undo, "bytes": bytes, "calls": calls, "oldest": oldest.map(at), "limit_bytes": limit,
+                    "full": s.keep_for_undo && bytes + MAX_ARGUMENT_BYTES as i64 > limit })))
+}
+
 pub fn router() -> Router<App> {
-    Router::new().route("/undo/{id}", get(get_one)).route("/undo/{id}/run", post(run))
+    Router::new().route("/undo/{id}", get(get_one)).route("/undo/{id}/run", post(run)).route("/servers/{id}/kept-for-undo", get(kept))
 }
 
 #[cfg(test)]
@@ -621,10 +668,17 @@ mod tests {
     #[test]
     fn the_undo_gets_the_calls_values_by_name_and_never_its_body() {
         let schema = json!({ "type": "object", "required": ["id", "reason"], "properties": {
-            "id": { "type": "integer" }, "reason": { "type": "string", "description": "Why" }, "body": { "type": "object" }, "note": { "type": "string" } } });
-        let original = json!({ "id": 7, "body": { "a": 1 }, "extra": true });
-        let (filled, missing) = fill(original.as_object().unwrap(), &schema);
+            "id": { "type": "integer" }, "reason": { "type": "string", "description": "Why" }, "body": { "type": "object" }, "note": { "type": "string" }, "flag": { "type": "boolean" } } });
+        let original = json!({ "id": 7, "body": { "a": 1 }, "extra": true, "note": "said once", "flag": "not a flag" });
+        let (filled, missing, available) = fill(original.as_object().unwrap(), &schema);
         assert_eq!(Value::Object(filled.clone()), json!({ "id": 7 }));
+        // Optional values wait to be chosen, and one that does not fit the parameter is not offered.
+        assert_eq!(Value::Object(available.clone()), json!({ "note": "said once" }));
+        let mut chosen = filled.clone();
+        assert!(add_chosen(&mut chosen, &available, &["flag".to_string()]).is_err());
+        assert!(add_chosen(&mut chosen, &available, &["id".to_string()]).is_err());
+        assert!(add_chosen(&mut chosen, &available, &["note".to_string()]).is_ok());
+        assert_eq!(Value::Object(chosen), json!({ "id": 7, "note": "said once" }));
         assert_eq!(missing.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["reason"]);
         // A value the call supplied cannot be typed over, and nothing optional can be added.
         let mut f = filled.clone();
