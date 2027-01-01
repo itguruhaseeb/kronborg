@@ -150,6 +150,7 @@ export interface Revision extends Omit<RevisionRow, "tools"> {
   previous_base_url?: string;
   service: { id: string; slug: string; name: string; kind: string; source_set_by?: string[] | null };
 }
+export type ConfirmBy = "client" | "inbox" | "client_or_inbox";
 export interface Member {
   service_id: string;
   include: string[];
@@ -172,6 +173,10 @@ export interface Server {
   prefix_names: boolean;
   access: AccessRule[];
   confirm_at: Risk | null;
+  /** Who is asked: the person at the agent's client, an approver, or the client where it can ask. */
+  confirm_by?: ConfirmBy;
+  /** How long a call is held open for an approver, in seconds. */
+  approval_wait_seconds?: number;
   redact: DataClass[];
   rate_per_minute: number;
   created_at?: string;
@@ -211,6 +216,61 @@ export interface Key {
   expires_at: string | null;
   revoked_at: string | null;
   active: boolean;
+  /** The operator who issued it. Keys from before 0.2 do not say. */
+  issued_by?: string | null;
+}
+/** One value of a call, as an approver is shown it. */
+export interface ArgumentLine {
+  name: string;
+  value: string;
+  /** A part of the value is left out here, and the value says how much. */
+  shortened: boolean;
+  /** The server masks this kind of data, so the page covers the value until it is asked for. */
+  sensitive: boolean;
+}
+export interface ArgumentPage {
+  lines: ArgumentLine[];
+  values: number;
+  shortened: number;
+  left_out: number;
+  not_shown: string;
+  unreadable?: boolean;
+}
+/** A call that waits, or waited, for an approver. */
+export interface ApprovalRequest {
+  id: string;
+  status: "waiting" | "approved" | "refused" | "used" | "expired";
+  requested_at: string;
+  expires_at: string;
+  caller: string;
+  client: string;
+  agent: { id: string; slug: string; name: string; owner: string; purpose: string } | null;
+  server: { slug: string; name: string };
+  service: string;
+  tool: string;
+  title: string;
+  risk: Risk;
+  effect: { class: string | null; text: string };
+  argument_names: string[];
+  decided_by: string | null;
+  decided_at: string | null;
+  note: string;
+  by_key_issuer: boolean;
+  tool_changed: boolean;
+  may_approve?: boolean;
+  why_not?: string | null;
+  issued_key?: boolean;
+  may_refuse?: boolean;
+  stopped?: "caller" | "everything" | null;
+  /** The values, for approvers, while the request has them. */
+  arguments?: ArgumentPage;
+}
+export interface Inbox {
+  waiting: ApprovalRequest[];
+  closed: ApprovalRequest[];
+  approver: boolean;
+  decision_minutes: number;
+  two_person_review: boolean;
 }
 /** A stop that an operator put on one agent, on one person, or on all agent traffic. */
 export interface Pause {
@@ -245,6 +305,7 @@ export interface StopState {
   paused: number;
   at_upstream: number;
   current: boolean;
+  approvals_waiting: number;
 }
 export interface PauseRow extends Pause {
   kind: "agent" | "user" | "everything";

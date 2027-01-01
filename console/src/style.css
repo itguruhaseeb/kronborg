@@ -198,6 +198,19 @@ dialog footer .note { margin-right: auto; font-size: 0.88rem; }
 .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--soft); }
 .tabs button[aria-selected="true"] { border-color: var(--accent); color: var(--ink); font-weight: 550; }
 
+/* A call that waits for an approver: what it does first, then who asks, then every value. */
+.count { display: inline-block; min-width: 1.35rem; margin-left: 0.4rem; padding: 0 0.4rem; border-radius: 99px; background: var(--accent); color: var(--on-accent); font-size: 0.78rem; font-weight: 650; line-height: 1.35rem; text-align: center; }
+.request h2 a { color: inherit; }
+.request .does { font-weight: 600; }
+.request dd, .args dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.args { grid-template-columns: minmax(0, 1fr); gap: 0.6rem; padding: 0.8rem 0.9rem; border: 1px solid var(--line); border-radius: 8px; background: var(--page); }
+.args > div { display: grid; gap: 0.1rem; }
+.args dd .mono { white-space: pre-wrap; }
+.covered { color: var(--soft); }
+.said { display: block; }
+.ask { display: grid; gap: 0.7rem; padding: 0.8rem 0.9rem; border: 1px solid var(--edge); border-radius: 8px; }
+.ask input { width: 100%; }
+
 .signin { min-height: 100vh; display: grid; place-items: center; padding: 1rem; }
 .signin form { display: grid; gap: 1rem; width: min(400px, 100%); }
 .signin h1 { font-size: 2.4rem; }

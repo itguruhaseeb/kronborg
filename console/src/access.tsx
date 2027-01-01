@@ -117,7 +117,9 @@ export function Operators() {
   );
 }
 
-const tone = (o: string) => (o === "ok" ? "good" : o === "denied" || o === "unknown_tool" || o === "declined" || o === "paused" ? "bad" : o.startsWith("confirmation_") ? "plain" : "warn");
+const REFUSED = ["denied", "unknown_tool", "declined", "paused", "approval_refused"];
+const WAITS = ["approval_requested", "waiting_for_approval"];
+const tone = (o: string) => (o === "ok" ? "good" : REFUSED.includes(o) ? "bad" : o.startsWith("confirmation_") || WAITS.includes(o) ? "plain" : "warn");
 
 export function Audit({ search = "" }: { search?: string }) {
   const [kind, setKind] = useState("");

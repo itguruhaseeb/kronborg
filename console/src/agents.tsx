@@ -28,7 +28,7 @@ export function useFresh(reload: () => unknown, everyMs = 0) {
  */
 let stopState: StopState | null = null;
 const stopWatchers = new Set<() => void>();
-async function readStop() {
+export async function readStop() {
   try {
     stopState = await api<StopState>("GET", "/stop");
     for (const w of stopWatchers) w();
@@ -41,7 +41,7 @@ const watchStop = (w: () => void) => {
   stopWatchers.add(w);
   return () => void stopWatchers.delete(w);
 };
-const useStop = () => useSyncExternalStore(watchStop, () => stopState);
+export const useStop = () => useSyncExternalStore(watchStop, () => stopState);
 
 const who = (label: string) => label.replace(/^operator:/, "");
 
@@ -118,7 +118,7 @@ function PausePerson({ me, onClose }: { me: Me; onClose: () => void }) {
           }
         }}
       >
-        <p>A person who signs in through your identity provider is paused like an agent: every call and every request for tools gets an error, on every MCP server.</p>
+        <p>A person who signs in through your identity provider is paused like an agent: every call and every request for tools gets an error, on every MCP server and every model route.</p>
         {me.issuers.length > 1 && (
           <Field label="Signs in at">
             <select value={issuer} onChange={(e) => setIssuer(e.target.value)} required>
@@ -178,7 +178,7 @@ export function StopEverything({ onClose }: { onClose: () => void }) {
         }}
       >
         <p>
-          Every agent and every person who signs in gets an error on every MCP server of this gateway, on all replicas within two seconds. Operators and this
+          Every agent and every person who signs in gets an error on every MCP server and every model route of this gateway, on all replicas within two seconds. Operators and this
           console keep working. Resuming takes an administrator.
         </p>
         <AtUpstream n={now?.at_upstream} whose="the gateway" />
@@ -371,7 +371,7 @@ function People({ me }: { me: Me }) {
   return (
     <Panel
       title="People who sign in"
-      note="They have no key here. A person can be paused by name, on every MCP server at once."
+      note="They have no key here. A person can be paused by name, on every MCP server and model route at once."
       actions={
         may(me, "approver") &&
         me.issuers.length > 0 && (
@@ -512,6 +512,7 @@ export function Agents({ me }: { me: Me }) {
                   <th>Key</th>
                   <th>State</th>
                   <th>Created</th>
+                  <th>Issued by</th>
                   <th>Expires</th>
                   <th />
                 </tr>
@@ -525,6 +526,7 @@ export function Agents({ me }: { me: Me }) {
                     </td>
                     <td>{k.active ? <Badge tone="good">active</Badge> : <Badge>{k.revoked_at ? "revoked" : "expired"}</Badge>}</td>
                     <td>{when(k.created_at)}</td>
+                    <td>{k.issued_by ? who(k.issued_by) : "not on record"}</td>
                     <td>{when(k.expires_at)}</td>
                     <td className="n">
                       {k.active && admin && (

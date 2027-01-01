@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { type Consumer, type DataClass, type Me, type Risk, type Server, type ServerRow, type ServerView, type Service, api } from "./api";
+import { type ConfirmBy, type Consumer, type DataClass, type Me, type Risk, type Server, type ServerRow, type ServerView, type Service, api } from "./api";
 import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, RiskBadge, go, list, num, slugify, useAction, useApi } from "./ui";
 
 const BLANK: Server = {
@@ -12,8 +12,17 @@ const BLANK: Server = {
   prefix_names: true,
   access: [],
   confirm_at: "destructive",
+  confirm_by: "client_or_inbox",
+  approval_wait_seconds: 20,
   redact: ["credential", "financial"],
   rate_per_minute: 0,
+};
+
+/** What each answer to "Who is asked" means. */
+const ASKED: Record<ConfirmBy, string> = {
+  client_or_inbox: "The agent's client asks its user where it can. Where it cannot, the call waits under Approvals.",
+  inbox: "The call waits under Approvals. Whoever runs the agent is never the one who says yes.",
+  client: "The agent's client asks its user. A client that cannot ask gets an error.",
 };
 
 export function Servers() {
@@ -394,7 +403,7 @@ function Editor({
       <Panel title="Policy">
         <div className="pad">
           <div className="row">
-            <Field label="Ask a person before" hint="The agent's client shows the request. Each approval covers one call.">
+            <Field label="Ask a person before" hint="Each yes covers one call.">
               <select value={s.confirm_at ?? ""} onChange={(e) => set({ confirm_at: (e.target.value || null) as Risk | null })}>
                 <option value="destructive">Destructive calls</option>
                 <option value="write">Any call that changes data</option>
@@ -402,6 +411,20 @@ function Editor({
                 <option value="">Never</option>
               </select>
             </Field>
+            {s.confirm_at && (
+              <Field label="Who is asked" hint={ASKED[s.confirm_by ?? "client"]}>
+                <select value={s.confirm_by ?? "client"} onChange={(e) => set({ confirm_by: e.target.value as ConfirmBy })}>
+                  <option value="client_or_inbox">The agent's user, or an approver</option>
+                  <option value="inbox">An approver</option>
+                  <option value="client">The agent's user</option>
+                </select>
+              </Field>
+            )}
+            {s.confirm_at && (s.confirm_by ?? "client") !== "client" && (
+              <Field label="Hold the call open, seconds" hint="While an approver decides. After that the agent is told to call again. 0 answers at once, 60 is the most.">
+                <input type="number" min={0} max={60} value={s.approval_wait_seconds ?? 20} onChange={(e) => set({ approval_wait_seconds: Number(e.target.value) })} />
+              </Field>
+            )}
             <Field label="Present tools as" hint="Search keeps large catalogs out of the agent's context.">
               <select value={s.mode} onChange={(e) => set({ mode: e.target.value as Server["mode"] })}>
                 <option value="direct">A full list</option>

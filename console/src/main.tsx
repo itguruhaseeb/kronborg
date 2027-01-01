@@ -2,7 +2,8 @@ import { StrictMode, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Audit, Operators } from "./access";
 import { AgentPage } from "./agent";
-import { Agents, AgentsPanel, StopBanner, StopButton, useFresh } from "./agents";
+import { Agents, AgentsPanel, StopBanner, StopButton, useFresh, useStop } from "./agents";
+import { ApprovalPage, Approvals } from "./approvals";
 import { Models } from "./models";
 import { type Me, type Overview, api } from "./api";
 import { CallsChart } from "./chart";
@@ -139,6 +140,7 @@ function Home({ me }: { me: Me }) {
 
 const NAV: [string, string, string[]][] = [
   ["", "Overview", []],
+  ["approvals", "Approvals", []],
   ["services", "Services", []],
   ["reviews", "Reviews", []],
   ["servers", "MCP servers", []],
@@ -170,6 +172,7 @@ function App() {
     };
   }, [load]);
   useTableLabels();
+  const waiting = useStop()?.approvals_waiting ?? 0;
   if (me === undefined) return null;
   if (me === null) return <SignIn onDone={load} />;
 
@@ -180,6 +183,8 @@ function App() {
     if (id && section === "revisions") return <RevisionPage key={id} id={id} me={me} />;
     if (id && section === "agents") return <AgentPage key={id} id={id} me={me} />;
     if (id && section === "servers") return <ServerPage key={id} slug={id} me={me} />;
+    if (id && section === "approvals") return <ApprovalPage key={id} id={id} />;
+    if (section === "approvals") return <Approvals />;
     if (section === "services") return <Services />;
     if (section === "reviews") return <Reviews />;
     if (section === "servers") return <Servers />;
@@ -204,6 +209,11 @@ function App() {
             <li key={p}>
               <a href={`#/${p}`} aria-current={current === p ? "page" : undefined}>
                 {l}
+                {p === "approvals" && waiting > 0 && (
+                  <span className="count" aria-label={`${waiting} waiting`}>
+                    {waiting}
+                  </span>
+                )}
               </a>
             </li>
           ))}
