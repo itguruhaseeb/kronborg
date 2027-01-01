@@ -92,6 +92,21 @@ impl Recorder<'_> {
         }
     }
 
+    /// Refuses the call of a stopped caller, before anything else was decided about it.
+    ///
+    /// The first refusals of a minute get a record each. The rest are counted in the metrics now,
+    /// and in the log as one sum with the others of that minute: see `App::record_refusal`.
+    async fn stopped(mut self, stop: crate::state::Stopped) -> Outcome {
+        self.detail["stopped"] = stop.scope().into();
+        let body = error(stop.message());
+        if self.app.record_refusal(&self.actor, &self.server, stop.scope(), chrono::Utc::now().timestamp()) {
+            return self.done("paused", body).await;
+        }
+        let _ = self.event("paused");
+        self.slot = None;
+        Outcome::Result(body)
+    }
+
     async fn finish(mut self, outcome: &str) -> Result<(), &'static str> {
         let e = self.event(outcome);
         let Some(slot) = self.slot.take() else { return Ok(()) };
@@ -140,8 +155,7 @@ pub async fn search(app: &App, server: &Arc<LiveServer>, caller: &Caller, args: 
     };
     rec.detail["arguments_digest"] = app.keys.digest(&canonical(&Value::Object(args.clone()))).into();
     if let Some(stop) = app.stopped(caller) {
-        rec.detail["stopped"] = stop.scope().into();
-        return rec.done("paused", error(stop.message())).await;
+        return rec.stopped(stop).await;
     }
     let now = chrono::Utc::now().timestamp();
     let key = format!("{}|{}", server.server.slug, caller.label);
@@ -193,8 +207,7 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     // new, and before a confirmation, so that one given earlier cannot be used now. It is read from
     // the configuration as it is at this moment, not as it was when the request came in.
     if let Some(stop) = app.stopped(rq.caller) {
-        rec.detail["stopped"] = stop.scope().into();
-        return rec.done("paused", error(stop.message())).await;
+        return rec.stopped(stop).await;
     }
     let grant = found.and_then(|t| rq.server.grant(rq.caller, &t.name, t.tool.risk));
     let (Some(tool), Some(grant)) = (found, grant) else {

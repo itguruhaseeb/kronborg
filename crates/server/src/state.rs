@@ -47,6 +47,8 @@ pub struct Inner {
     confirmed: std::sync::atomic::AtomicU64,
     /// Calls that are at an upstream right now, by caller. Nothing can take those back.
     pub in_flight: DashMap<String, Arc<std::sync::atomic::AtomicI64>>,
+    /// Refused calls of stopped callers, by caller, server, kind of stop and minute.
+    refused: DashMap<(String, String, &'static str, i64), Refused>,
     /// Names this process among the replicas, for as long as it runs.
     pub replica: String,
     /// Model providers, routes and budgets. Reloaded with the rest of the configuration.
@@ -426,6 +428,18 @@ impl LiveServer {
     }
 }
 
+/// How many refused calls of one stopped caller on one server get a record of their own in a minute.
+pub const REFUSALS_RECORDED: u32 = 10;
+
+/// The refused calls of a stopped caller on one server in one minute.
+#[derive(Default)]
+struct Refused {
+    /// Those with a record of their own.
+    recorded: u32,
+    /// The others, which one record sums up once the minute is over.
+    more: u64,
+}
+
 /// A call that is at an upstream. Dropping it says that it is back.
 pub struct AtUpstream(Arc<std::sync::atomic::AtomicI64>);
 
@@ -460,6 +474,7 @@ impl App {
             started: Instant::now(),
             confirmed: std::sync::atomic::AtomicU64::new(0),
             in_flight: DashMap::new(),
+            refused: DashMap::new(),
             replica: new_id("rep"),
             models: crate::models::Models::start(&db, &keys).await?,
             config,
@@ -548,6 +563,48 @@ impl App {
     /// Tells whoever holds work open that this replica no longer knows whether it is current.
     pub fn note_stale(&self) {
         self.pauses.send_modify(|_| {});
+    }
+
+    /// Whether this refused call of a stopped caller gets a record of its own.
+    ///
+    /// An agent that is paused because it runs wild keeps calling, and a record for each refusal
+    /// would fill the log without end. So the first ten of a caller on a server in a minute are
+    /// recorded one by one, and the rest of that minute are counted here and recorded as one sum
+    /// when the minute is over. The metrics count every one of them.
+    pub fn record_refusal(&self, actor: &str, server: &str, scope: &'static str, now: i64) -> bool {
+        let mut minute = self.refused.entry((actor.to_string(), server.to_string(), scope, now.div_euclid(60))).or_default();
+        if minute.recorded < REFUSALS_RECORDED {
+            minute.recorded += 1;
+            return true;
+        }
+        minute.more += 1;
+        false
+    }
+
+    /// Records the sums of the minutes that are over at `now`: one record for each caller, server
+    /// and kind of stop that had more refused calls than got a record of their own.
+    pub async fn record_refused(&self, now: i64) {
+        let over: Vec<_> = self.refused.iter().filter(|e| e.key().3 < now.div_euclid(60)).map(|e| e.key().clone()).collect();
+        for key in over {
+            // The place in the log comes first. If there is none now, the sum waits for the next round.
+            let Ok(slot) = self.audit.reserve().await else { return };
+            let Some(((actor, server, scope, minute), refused)) = self.refused.remove(&key) else { continue };
+            if refused.more == 0 {
+                continue;
+            }
+            let at =
+                |seconds: i64| chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            let detail = serde_json::json!({ "stopped": scope, "sum": true, "calls": refused.more,
+                                             "from": at(minute * 60), "to": at(minute * 60 + 60) });
+            slot.fill(crate::audit::Event {
+                kind: "call",
+                actor,
+                action: "(refused calls)".into(),
+                target: format!("{server}/"),
+                outcome: "paused".into(),
+                detail,
+            });
+        }
     }
 
     /// Counts a call as being at an upstream until the returned guard is dropped.
