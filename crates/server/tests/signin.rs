@@ -64,6 +64,15 @@ impl Idp {
         h.kid = Some("k1".into());
         encode(&h, &c, &self.key).unwrap()
     }
+    /// An access token of this person for the management API, as a script would send it.
+    fn bearer(&self, audience: &str) -> String {
+        let k = self.knows.lock().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let c = json!({ "iss": self.url, "sub": k.subject, "aud": audience, "exp": now + 300, "iat": now, "groups": k.groups });
+        let mut h = Header::new(Algorithm::ES256);
+        h.kid = Some("k1".into());
+        encode(&h, &c, &self.key).unwrap()
+    }
     fn set(&self, change: impl FnOnce(&mut Knows)) {
         change(&mut self.knows.lock().unwrap());
     }
@@ -817,4 +826,53 @@ async fn without_a_client_the_gateway_offers_no_provider_sign_in() {
             .status,
         201
     );
+}
+
+#[tokio::test]
+async fn with_named_role_groups_only_those_groups_give_a_role() {
+    // A provider that names groups by an id, as Microsoft Entra ID does.
+    let (admins, auditors) = ("4f0c2a9e-0000-4000-8000-000000000001", "91ab77d0-0000-4000-8000-000000000002");
+    let idp = provider().await;
+    let g = gateway(&idp, &["--role-groups", &format!("admin={admins},auditor={auditors},auditor=second-audit-group")]).await;
+    let api = format!("{}/api", g.url);
+    let roles = |status: u16, body: &Value| (status, body["roles"].clone());
+
+    // A group that is merely called like a role gives nothing: neither to a bearer token nor at the console.
+    idp.set(|k| k.groups = vec!["kronborg-admin".into(), "admin".into(), format!("x{admins}"), admins.to_uppercase()]);
+    let r = g.api_as(&idp.bearer(&api), "GET", "/me", Value::Null).await;
+    assert_eq!(r.status, 401, "{}", r.body);
+    let mut b = Browser::default();
+    assert_eq!(b.sign_in(&g).await.location, "/?signin=no-role");
+
+    // The named group does, for both.
+    idp.set(|k| k.groups = vec![admins.into(), "sales".into()]);
+    let r = g.api_as(&idp.bearer(&api), "GET", "/me", Value::Null).await;
+    assert_eq!(roles(r.status, &r.body), (200, json!(["admin"])));
+    let mut b = Browser::default();
+    assert_eq!(b.sign_in(&g).await.location, "/#/approvals");
+    let me = b.get(&g, &g.url, "/api/me").await;
+    assert_eq!(roles(me.status, &me.body), (200, json!(["admin"])));
+
+    // Two groups of one role give it once, and a renewal reads the named groups as well.
+    idp.set(|k| k.groups = vec![auditors.into(), "second-audit-group".into()]);
+    let r = g.api_as(&idp.bearer(&api), "GET", "/me", Value::Null).await;
+    assert_eq!(roles(r.status, &r.body), (200, json!(["auditor"])));
+    due(&g).await;
+    assert_eq!(b.get(&g, &g.url, "/api/me").await.body["roles"], json!(["auditor"]));
+    idp.set(|k| k.groups = vec!["kronborg-auditor".into()]);
+    due(&g).await;
+    assert_eq!(b.get(&g, &g.url, "/api/me").await.status, 401);
+}
+
+#[tokio::test]
+async fn without_named_role_groups_the_prefix_names_them() {
+    let idp = provider().await;
+    let g = gateway(&idp, &["--role-group-prefix", "gw-"]).await;
+    let api = format!("{}/api", g.url);
+    idp.set(|k| k.groups = vec!["gw-reviewer".into(), "kronborg-admin".into()]);
+    let r = g.api_as(&idp.bearer(&api), "GET", "/me", Value::Null).await;
+    assert_eq!((r.status, &r.body["roles"]), (200, &json!(["reviewer"])));
+    let mut b = Browser::default();
+    assert_eq!(b.sign_in(&g).await.location, "/#/approvals");
+    assert_eq!(b.get(&g, &g.url, "/api/me").await.body["roles"], json!(["reviewer"]));
 }

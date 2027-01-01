@@ -401,8 +401,26 @@ pub fn user_label(cfg: &Config, issuer: &str, subject: &str) -> String {
 }
 
 /// The console roles that a person's groups give, as the claims of a token of the operator issuer name them.
+///
+/// Where `KRONBORG_ROLE_GROUPS` names the group of each role, only those groups count, each by its
+/// exact name, and a group that is merely called `<prefix><role>` gives nothing.
 pub fn roles_of(cfg: &Config, claims: &Value) -> Vec<Role> {
     let names = groups(&claims[&cfg.oidc_groups_claim]);
+    // The settings were checked at start. Should they not be readable here, nobody gets a role.
+    let named = match cfg.role_groups() {
+        Ok(n) if n.is_empty() => None,
+        Ok(n) => Some(n),
+        Err(_) => Some(Vec::new()),
+    };
+    if let Some(named) = named {
+        let mut roles: Vec<Role> = Vec::new();
+        for (role, group) in named {
+            if names.contains(&group) && !roles.contains(&role) {
+                roles.push(role);
+            }
+        }
+        return roles;
+    }
     [
         (Role::Admin, "admin"),
         (Role::Approver, "approver"),

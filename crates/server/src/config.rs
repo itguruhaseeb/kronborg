@@ -1,3 +1,4 @@
+use crate::domain::Role;
 use clap::Args;
 use ipnet::IpNet;
 use std::path::PathBuf;
@@ -53,6 +54,12 @@ pub struct Config {
     /// Groups named `<prefix>admin`, `<prefix>approver`, `<prefix>publisher`, `<prefix>reviewer` and `<prefix>auditor` get that role.
     #[arg(long, env = "KRONBORG_ROLE_GROUP_PREFIX", default_value = "kronborg-")]
     pub role_group_prefix: String,
+
+    /// The group that gives each operator role, as `role=group` pairs, for a provider that names
+    /// groups by an id: `admin=4f0c...,approver=91ab...`. A role can be named more than once. With
+    /// this set, only the groups named here give a role, and the prefix is not used.
+    #[arg(long, env = "KRONBORG_ROLE_GROUPS", value_delimiter = ',')]
+    pub role_groups: Vec<String>,
 
     /// Refuse to let the person who submitted a revision approve it.
     #[arg(long, env = "KRONBORG_TWO_PERSON_REVIEW", default_value_t = false)]
@@ -204,8 +211,35 @@ impl Config {
         }
     }
 
+    /// The groups that give operator roles by name of their own, as (role, group). Empty where roles go by the prefix.
+    pub fn role_groups(&self) -> Result<Vec<(Role, String)>, String> {
+        let mut out = Vec::new();
+        for pair in self.role_groups.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
+            let wrong = |why: &str| {
+                format!(
+                    "KRONBORG_ROLE_GROUPS: \"{pair}\" {why}. Write role=group pairs with commas between them, such as admin=4f0c2a9e,auditor=91ab77d0"
+                )
+            };
+            let (role, group) = pair.split_once('=').ok_or_else(|| wrong("has no = sign"))?;
+            let role = match role.trim() {
+                "admin" => Role::Admin,
+                "approver" => Role::Approver,
+                "publisher" => Role::Publisher,
+                "reviewer" => Role::Reviewer,
+                "auditor" => Role::Auditor,
+                _ => return Err(wrong("names a role that does not exist: the roles are admin, approver, publisher, reviewer and auditor")),
+            };
+            if group.trim().is_empty() {
+                return Err(wrong("names no group"));
+            }
+            out.push((role, group.trim().to_string()));
+        }
+        Ok(out)
+    }
+
     /// What is wrong with the settings, if anything, in words for whoever starts the gateway.
     pub fn check(&self) -> Result<(), String> {
+        self.role_groups()?;
         if let Some(named) = self.oidc_operator_issuer.as_deref().map(str::trim).filter(|s| !s.is_empty())
             && !self.issuers().any(|i| i == named)
         {
@@ -249,6 +283,25 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         config: Config,
+    }
+
+    #[test]
+    fn role_groups_are_pairs_of_a_role_that_exists_and_a_group() {
+        let with = |v: &str| Cli::parse_from(["x", "--role-groups", v]).config;
+        assert_eq!(Cli::parse_from(["x"]).config.role_groups(), Ok(vec![]));
+        assert_eq!(with("").role_groups(), Ok(vec![]), "an empty setting is no setting");
+        let c = with("admin=4f0c2a9e-0000-4000-8000-000000000001, auditor = Audit Team ,admin=second");
+        let want = vec![
+            (Role::Admin, "4f0c2a9e-0000-4000-8000-000000000001".to_string()),
+            (Role::Auditor, "Audit Team".into()),
+            (Role::Admin, "second".into()),
+        ];
+        assert_eq!((c.role_groups(), c.check()), (Ok(want), Ok(())));
+        for wrong in ["owner=abc", "admin=", "admin", "=abc", "admin=a,root=b", "Admin=a"] {
+            let e = with(wrong).check().expect_err(wrong);
+            assert!(e.starts_with("KRONBORG_ROLE_GROUPS: ") && e.contains("role=group"), "{wrong}: {e}");
+        }
+        assert!(with("owner=abc").check().unwrap_err().contains("admin, approver, publisher, reviewer and auditor"));
     }
 
     #[test]

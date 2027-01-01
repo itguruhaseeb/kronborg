@@ -54,7 +54,7 @@ Every operator can read the configuration, without secrets.
 
 Operators sign in with a token (`kbo_...`) that an administrator creates under **Operators**. The first administrator uses the bootstrap token. After creating your own, revoke that one.
 
-The management API also accepts access tokens from the configured issuer with the audience `<public URL>/api`. Groups named `kronborg-admin`, `kronborg-publisher`, `kronborg-reviewer`, `kronborg-auditor` and `kronborg-approver` give the roles. Change the prefix with `KRONBORG_ROLE_GROUP_PREFIX`.
+The management API also accepts access tokens from the configured issuer with the audience `<public URL>/api`. Groups named `kronborg-admin`, `kronborg-publisher`, `kronborg-reviewer`, `kronborg-auditor` and `kronborg-approver` give the roles. Change the prefix with `KRONBORG_ROLE_GROUP_PREFIX`. Where the issuer names groups by an id, as Microsoft Entra ID does, name the group of each role with `KRONBORG_ROLE_GROUPS=admin=<id>,auditor=<id>`: then only those groups give a role, and a group that is merely called `kronborg-admin` gives none.
 
 A role is a group name, and a group name means what one issuer says it means. So with more than one issuer, name the one that signs operators in with `KRONBORG_OIDC_OPERATOR_ISSUER`. Tokens of the other issuers never give a role. Without that setting, operators sign in with operator tokens only, and the log says so at startup.
 

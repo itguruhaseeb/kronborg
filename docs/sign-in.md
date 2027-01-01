@@ -7,7 +7,7 @@ Without this, people sign in with operator tokens (`kbo_...`). Both can be in us
 | Provider | State |
 |---|---|
 | [Keycloak](#keycloak) 26.4 | Run by us. CI signs in through it in a browser on every change (`make signin-check`) |
-| [Microsoft Entra ID](#microsoft-entra-id) | Written from Microsoft's documentation. Not run by us. Not recommended yet: it needs roles by group ID, which this version does not have |
+| [Microsoft Entra ID](#microsoft-entra-id) | Written from Microsoft's documentation. Not run by us |
 | [Okta](#okta) | Written from Okta's documentation. Not run by us |
 
 Any other provider with a discovery document, the authorization code flow and PKCE (S256) should work the same way. If yours does not, [tell us](https://github.com/itguruhaseeb/kronborg/issues).
@@ -19,7 +19,7 @@ Any other provider with a discovery document, the authorization code flow and PK
    - Address after sign-out: `<public URL>/`
    - Flow: authorization code. The gateway always uses PKCE with S256.
    - Let the ID token carry the person's groups in a claim named `groups`, or name your claim with `KRONBORG_OIDC_GROUPS_CLAIM`.
-2. Create the groups that give roles in the console, and put people in them: `kronborg-admin`, `kronborg-publisher`, `kronborg-reviewer`, `kronborg-approver`, `kronborg-auditor`. The [roles](authentication.md#operators) are the same as for operator tokens. Another prefix than `kronborg-` is set with `KRONBORG_ROLE_GROUP_PREFIX`.
+2. Create the groups that give roles in the console, and put people in them: `kronborg-admin`, `kronborg-publisher`, `kronborg-reviewer`, `kronborg-approver`, `kronborg-auditor`. The [roles](authentication.md#operators) are the same as for operator tokens. Another prefix than `kronborg-` is set with `KRONBORG_ROLE_GROUP_PREFIX`. Where the provider sends groups as ids and not as names, say which group gives which role with `KRONBORG_ROLE_GROUPS=admin=<id>,approver=<id>` instead. Only the groups named there then give a role.
 3. Start the gateway with:
 
    ```bash
@@ -84,10 +84,19 @@ Written from [Microsoft's documentation](https://learn.microsoft.com/en-us/entra
 
 1. **App registrations, New registration.** Redirect URI of type Web: `<public URL>/api/session/callback`. Under **Authentication**, front-channel logout is not needed.
 2. **Certificates & secrets:** a client secret, into `KRONBORG_OIDC_CLIENT_SECRET`. The application (client) ID goes into `KRONBORG_OIDC_CLIENT_ID`.
-3. **Groups.** Assign the groups that give console roles to the application under **Enterprise applications, Users and groups**, and in the app registration's manifest set `"groupMembershipClaims": "ApplicationGroup"`, so that only those groups are sent. Nested groups are not included: a person has to be a direct member. With "All groups" or "Security groups" instead, a person in more than 200 groups gets no groups claim at all.
-4. `KRONBORG_OIDC_ISSUERS=https://login.microsoftonline.com/<tenant ID>/v2.0` and `KRONBORG_OIDC_CONSOLE_SCOPES="openid profile offline_access"`, because Entra ID gives a refresh token only for `offline_access`.
+3. **Groups.** Create a group for each role you need, assign those groups to the application under **Enterprise applications, Users and groups**, and in the app registration's manifest set `"groupMembershipClaims": "ApplicationGroup"`, so that only those groups are sent. Nested groups are not included: a person has to be a direct member. With "All groups" or "Security groups" instead, a person in more than 200 groups gets no groups claim at all.
+4. Entra ID sends each group as its object ID. Copy the object ID of each group from its overview page and tell the gateway which gives which role:
 
-**What is missing.** Entra ID sends each group as its object ID, and the console gives a role to a group by its name (`kronborg-admin`). Entra ID can send display names instead (`"additionalProperties": ["cloud_displayname"]` under `optionalClaims.idToken`), and the sign-in then works, but we do not recommend it: display names in Entra ID are not unique and can be changed, so a second group with the same name would give the role too. Giving a role to a group ID is planned. Until then, keep signing in to the console with operator tokens if Entra ID is your provider. Rules for people on MCP servers are not affected: a rule such as `group:<object ID>` already goes by the ID.
+   ```bash
+   KRONBORG_OIDC_ISSUERS=https://login.microsoftonline.com/<tenant ID>/v2.0
+   KRONBORG_OIDC_CLIENT_ID=<application (client) ID>
+   KRONBORG_OIDC_CONSOLE_SCOPES="openid profile offline_access"
+   KRONBORG_ROLE_GROUPS=admin=<object ID>,approver=<object ID>,auditor=<object ID>
+   ```
+
+   `offline_access` is there because Entra ID gives a refresh token only for it.
+
+Go by the object ID and not by the display name, which Entra ID can send instead: display names there are not unique and can be changed, so a second group with the same name would give the role too.
 
 ## Okta
 

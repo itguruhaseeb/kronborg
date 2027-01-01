@@ -55,6 +55,10 @@ spec:
             {{- end }}
             - name: KRONBORG_OIDC_MODEL_SCOPE
               value: {{ .Values.oidc.modelScope | quote }}
+            {{- with .Values.oidc.roleGroups }}
+            - name: KRONBORG_ROLE_GROUPS
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- if .Values.oidc.console.clientId }}
             - name: KRONBORG_OIDC_CLIENT_ID
               value: {{ .Values.oidc.console.clientId | quote }}
