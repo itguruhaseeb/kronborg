@@ -87,6 +87,26 @@ pub struct Config {
     #[arg(long, env = "KRONBORG_MAX_REQUEST_BYTES", default_value_t = 1_048_576)]
     pub max_request_bytes: usize,
 
+    /// Largest accepted request to a model, in bytes. Images travel in these, so it is far above the one for tools.
+    #[arg(long, env = "KRONBORG_MODEL_MAX_REQUEST_BYTES", default_value_t = 20_971_520)]
+    pub model_max_request_bytes: usize,
+
+    /// Tokens reserved from an agent's budget for each image or file in a request to a model.
+    #[arg(long, env = "KRONBORG_MODEL_MEDIA_TOKENS", default_value_t = 1_600)]
+    pub model_media_tokens: u64,
+
+    /// Requests to models that one agent may have running at once.
+    #[arg(long, env = "KRONBORG_MODEL_MAX_CONCURRENT", default_value_t = 8)]
+    pub model_max_concurrent: u32,
+
+    /// Longest time a request to a model may take, in seconds, streamed answer included.
+    #[arg(long, env = "KRONBORG_MODEL_TIMEOUT", default_value_t = 600)]
+    pub model_timeout: u64,
+
+    /// Scope an access token must carry to use model routes. Agent keys need none.
+    #[arg(long, env = "KRONBORG_OIDC_MODEL_SCOPE", default_value = "models:use")]
+    pub oidc_model_scope: String,
+
     /// Serve `/metrics` without a token. Otherwise it needs an operator token.
     #[arg(long, env = "KRONBORG_PUBLIC_METRICS", default_value_t = false)]
     pub public_metrics: bool,

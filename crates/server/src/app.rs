@@ -116,8 +116,17 @@ pub fn router(app: App) -> Router {
         .route("/mcp/{slug}", axum::routing::post(mcp::handle).fallback(mcp::method_not_allowed).layer(DefaultBodyLimit::max(limit)))
         .route("/.well-known/oauth-protected-resource/mcp/{slug}", get(mcp::protected_resource).fallback(mcp::method_not_allowed))
         .layer(axum::middleware::from_fn_with_state(app.clone(), mcp::cors));
+    // Model routes read their body themselves, up to a limit of their own, and answer in the provider's error format.
+    let models = Router::new()
+        .route("/models/{slug}/v1/chat/completions", axum::routing::post(crate::models::proxy::chat_completions))
+        .route("/models/{slug}/v1/messages", axum::routing::post(crate::models::proxy::messages))
+        .route("/models/{slug}/v1/models", get(crate::models::proxy::list_models))
+        .route("/models/{slug}/v1/models/{id}", get(crate::models::proxy::get_model))
+        .route("/models/{slug}/{*rest}", axum::routing::any(crate::models::proxy::nothing_here))
+        .layer(DefaultBodyLimit::disable());
     Router::new()
         .merge(for_browsers)
+        .merge(models)
         .nest("/api", admin::router().layer(DefaultBodyLimit::max(32 << 20)))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))
