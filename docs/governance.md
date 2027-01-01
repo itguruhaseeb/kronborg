@@ -159,7 +159,7 @@ With PostgreSQL, replicas share both counts. If the database is unreachable, eac
 
 ## Masking
 
-Each server chooses which kinds of data are masked in responses: **credentials**, **payment and bank details**, **personal details**. The first two are on by default. Masking looks at field names and at known formats such as card numbers, API keys and email addresses. It covers everything a model reads from a result: text, structured content, the names of fields where a name is itself data, links and embedded resources, and the text of an error that quotes the upstream. A card number is also found where it is a bare number and not text. It is not a substitute for an API that returns less.
+Each server chooses which kinds of data are masked in responses: **credentials**, **payment and bank details**, **personal details**. The first two are on by default. Masking looks at field names and at known formats such as card numbers, API keys and email addresses. It covers everything a model reads from a result: text, structured content, the names of fields where a name is itself data, links and embedded resources, and the text of an error that quotes the upstream. A card number is also found where it is a bare number and not text, however the number is written, and text that is itself JSON is masked field by field wherever it stands. In an image or a sound, only the encoded bytes are left as they are. It is not a substitute for an API that returns less.
 
 ## Audit log
 

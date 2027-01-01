@@ -1295,6 +1295,48 @@ async fn masking_has_no_gaps() {
             "4111111111111111",
         ),
         ("object key", json!({"result":{"content":[],"structuredContent":{"jo@example.org":1}}}), "jo@example.org"),
+        // Some systems write every number with a decimal point. It is the same number.
+        (
+            "card number as a decimal number",
+            json!({"result":{"content":[],"structuredContent":{"ref":4111111111111111.0}}}),
+            "4111111111111111",
+        ),
+        (
+            "card number as a negative decimal number",
+            json!({"result":{"content":[],"structuredContent":{"ref":-378282246310005.0}}}),
+            "378282246310005",
+        ),
+        (
+            "decimal card number in text that is JSON",
+            json!({"result":{"content":[{"type":"text","text":"{\"ref\": 4.111111111111111e15, \"list\": [4111111111111111.0]}"}]}}),
+            "111111111111111",
+        ),
+        (
+            "decimal card number in the text of an embedded resource",
+            json!({"result":{"content":[{"type":"resource","resource":{"uri":"x://a","text":"{\"ref\": 4.111111111111111e15}"}}]}}),
+            "111111111111111",
+        ),
+        (
+            "data on a text block",
+            json!({"result":{"content":[{"type":"text","text":"a","data":"AKIAIOSFODNN7EXAMPLE"}]}}),
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
+        (
+            "mimeType on a text block",
+            json!({"result":{"content":[{"type":"text","text":"a","mimeType":"AKIAIOSFODNN7EXAMPLE"}]}}),
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
+        (
+            "mimeType on an image",
+            json!({"result":{"content":[{"type":"image","data":"aGk=","mimeType":"AKIAIOSFODNN7EXAMPLE"}]}}),
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
+        (
+            "text that is not text",
+            json!({"result":{"content":[{"type":"text","text":{"key":"AKIAIOSFODNN7EXAMPLE"}}]}}),
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
+        ("a block that is no block", json!({"result":{"content":["AKIAIOSFODNN7EXAMPLE"]}}), "AKIAIOSFODNN7EXAMPLE"),
     ] {
         s.lock().unwrap().reply = reply;
         let r = g.call(&key, "dir_look", json!({})).await;
@@ -1303,6 +1345,13 @@ async fn masking_has_no_gaps() {
         }
     }
     assert!(leaks.is_empty(), "unmasked: {leaks:?}");
+    // An image is still the image it was, and a number that is no card number is still a number.
+    let image = json!({"type":"image","data":"NDExMTExMTExMTExMTExMQ==","mimeType":"image/png"});
+    s.lock().unwrap().reply =
+        json!({"result":{"content":[image.clone()],"structuredContent":{"price":4111111111111111.5,"ms":1798777742424.0}}});
+    let r = g.call(&key, "dir_look", json!({})).await;
+    assert_eq!(r["content"][0], image, "{r}");
+    assert_eq!(r["structuredContent"], json!({"price":4111111111111111.5,"ms":1798777742424.0}), "{r}");
 }
 
 /// A definition with one operation, named `id` and described as `text`.

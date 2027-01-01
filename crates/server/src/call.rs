@@ -329,29 +329,9 @@ fn shape(mut r: upstream::Reply, classes: &[DataClass]) -> (Value, Vec<DataClass
     if let Some(v) = &mut r.structured {
         red.value(v);
     }
-    for c in &mut r.content {
-        if let Some(s) = c["text"].as_str() {
-            // Text that is itself JSON gets field-level redaction.
-            let new = match serde_json::from_str::<Value>(s) {
-                Ok(mut v) if v.is_object() || v.is_array() => {
-                    let before = red.hits.len();
-                    red.value(&mut v);
-                    if red.hits.len() > before { v.to_string() } else { s.to_string() }
-                }
-                _ => red.text(s),
-            };
-            c["text"] = new.into();
-        }
-        // Everything else in a block reaches the model as well: a link's address and name, an
-        // embedded resource, annotations. Only the kind of block and encoded media are left alone.
-        if let Some(block) = c.as_object_mut() {
-            for (k, x) in block.iter_mut() {
-                if !matches!(k.as_str(), "type" | "text" | "data" | "mimeType") {
-                    red.value(x);
-                }
-            }
-        }
-    }
+    // Everything in a block reaches the model: its text, a link's address and name, an embedded
+    // resource, annotations. Text that is itself JSON is masked field by field.
+    r.content.iter_mut().for_each(|c| red.block(c));
     if from_http {
         let text = r.structured.as_ref().map(Value::to_string).unwrap_or_default();
         r.content.push(json!({ "type": "text", "text": text }));

@@ -66,14 +66,81 @@ fn card_number(digits: &str) -> bool {
     (15..=19).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) && issued && luhn(digits)
 }
 
+/// The digits of a bare number that is a whole number, however it is written.
+///
+/// `4111111111111111`, `4111111111111111.0` and `4.111111111111111e15` are one number, and some
+/// systems write every number in the second way. Every card number of up to 16 digits is exact as
+/// a decimal number. A longer one is not: what arrives is then already another number, and that
+/// one is what is looked at. The sign is left out, since it is no part of the digits.
+fn whole_digits(n: &serde_json::Number) -> Option<String> {
+    if let Some(u) = n.as_u64() {
+        return Some(u.to_string());
+    }
+    if let Some(i) = n.as_i64() {
+        return Some(i.unsigned_abs().to_string());
+    }
+    let f = n.as_f64()?.abs();
+    (f.fract() == 0.0 && f < 1e19).then(|| format!("{f:.0}"))
+}
+
+/// How deep text that is itself JSON is followed into text that is JSON again.
+const JSON_IN_TEXT: u8 = 3;
+
 pub struct Redactor<'a> {
     pub classes: &'a [DataClass],
     pub hits: Vec<DataClass>,
+    inside: u8,
 }
 
 impl<'a> Redactor<'a> {
     pub fn new(classes: &'a [DataClass]) -> Self {
-        Self { classes, hits: vec![] }
+        Self { classes, hits: vec![], inside: 0 }
+    }
+
+    /// Masks a piece of text that may itself be JSON. That is read as what it is, so that the
+    /// name of a field counts there too and a number is seen as a number.
+    pub fn string(&mut self, s: &str) -> String {
+        let t = s.trim_start();
+        if self.inside < JSON_IN_TEXT
+            && (t.starts_with('{') || t.starts_with('['))
+            && let Ok(mut v) = serde_json::from_str::<Value>(s)
+        {
+            let before = self.hits.len();
+            self.inside += 1;
+            self.walk(&mut v, None);
+            self.inside -= 1;
+            return if self.hits.len() > before { v.to_string() } else { s.to_string() };
+        }
+        self.text(s)
+    }
+
+    /// Masks one content block of a result: everything in it that a model or a person may read.
+    ///
+    /// The fields of a block are the protocol's, so their names say nothing about the data, but a
+    /// field the protocol does not know can have a name that is data. Only the encoded bytes of an
+    /// image or a sound are left as they are, because masking could only damage them.
+    pub fn block(&mut self, c: &mut Value) {
+        let Some(block) = c.as_object_mut() else {
+            // Not a block. A client may show it all the same, so it is read like any other value.
+            return self.walk(c, None);
+        };
+        let media = matches!(block.get("type").and_then(Value::as_str), Some("image" | "audio"));
+        let mut clean = serde_json::Map::new();
+        for (k, mut x) in std::mem::take(block) {
+            match &mut x {
+                Value::String(_) if media && k == "data" => {}
+                _ => self.walk(&mut x, None),
+            }
+            let name = self.text(&k);
+            let mut unique = name.clone();
+            let mut n = 2;
+            while clean.contains_key(&unique) {
+                unique = format!("{name} {n}");
+                n += 1;
+            }
+            clean.insert(unique, x);
+        }
+        *block = clean;
     }
 
     pub fn text(&mut self, s: &str) -> String {
@@ -130,12 +197,12 @@ impl<'a> Redactor<'a> {
                 *v = mask(c).into();
             }
             Value::String(s) => {
-                let t = self.text(s);
+                let t = self.string(s);
                 if t != *s {
                     *s = t;
                 }
             }
-            Value::Number(n) if self.classes.contains(&DataClass::Financial) && card_number(&n.to_string()) => {
+            Value::Number(n) if self.classes.contains(&DataClass::Financial) && whole_digits(n).is_some_and(|d| card_number(&d)) => {
                 self.hits.push(DataClass::Financial);
                 *v = mask(DataClass::Financial).into();
             }
@@ -188,6 +255,72 @@ mod tests {
         );
         assert_eq!(r.hits.len(), 5);
         assert!(luhn("1798777742424002") && luhn("9000000000000001"), "the examples must pass the check digit to mean anything");
+    }
+
+    /// A whole number is the same number however it is written.
+    #[test]
+    fn a_card_number_written_as_a_decimal_number_is_one_too() {
+        let written = r#"{
+            "decimal": 4111111111111111.0, "exponent": 4.111111111111111e15, "capital": 4111111111111111E0,
+            "amex": 378282246310005.00, "negative": -4111111111111111, "negative_decimal": -4111111111111111.0,
+            "price": 4111111111111111.5, "ms": 1798777742424.0, "micros": 1798777742424002.0, "wrong_digit": 4111111111111112.0,
+            "small": 0.25, "huge": 4.1e300
+        }"#;
+        let mut v: Value = serde_json::from_str(written).unwrap();
+        let mut r = Redactor::new(&[DataClass::Financial]);
+        r.value(&mut v);
+        let masked: Vec<&str> =
+            v.as_object().unwrap().iter().filter(|(_, x)| *x == "[redacted:financial]").map(|(k, _)| k.as_str()).collect();
+        assert_eq!(masked, ["decimal", "exponent", "capital", "amex", "negative", "negative_decimal"]);
+        assert_eq!(v["price"], json!(4111111111111111.5), "a number with a fraction is not a card number");
+        assert_eq!((v["ms"].clone(), v["wrong_digit"].clone()), (json!(1798777742424.0), json!(4111111111111112.0)));
+        assert!(!v.to_string().contains("4111111111111111,") && !v.to_string().contains("4.111111111111111e15"), "{v}");
+    }
+
+    /// Text that is JSON is read as JSON wherever it stands, so a number in it is seen as one.
+    #[test]
+    fn json_inside_text_is_read_as_json() {
+        let inner = r#"{"ref": 4.111111111111111e15, "password": "hunter2", "n": 1}"#;
+        let mut v =
+            json!({ "body": inner, "list": [format!(" [{inner}]")], "plain": "{not json 4.111111111111111e15", "same": r#"{"n": 1}"# });
+        let mut r = Redactor::new(&[DataClass::Financial, DataClass::Credential]);
+        r.value(&mut v);
+        let out = v.to_string();
+        assert!(!out.contains("hunter2") && !v["list"].to_string().contains("e15"), "{out}");
+        assert_eq!(v["plain"], "{not json 4.111111111111111e15", "text that is not JSON is masked as text, where this is no card number");
+        assert_eq!(v["body"], r#"{"ref":"[redacted:financial]","password":"[redacted:credential]","n":1}"#);
+        assert_eq!(v["same"], r#"{"n": 1}"#, "text with nothing to mask stays as it was written");
+        // Followed a few levels down, and no further: deeper text is still masked as text.
+        let mut deep = json!("4111 1111 1111 1111");
+        for _ in 0..6 {
+            deep = json!(json!([deep]).to_string());
+        }
+        let mut r = Redactor::new(&[DataClass::Financial]);
+        r.value(&mut deep);
+        assert!(!deep.to_string().contains("1111 1111"), "{deep}");
+    }
+
+    /// Every part of a content block is read, and only encoded media is left alone.
+    #[test]
+    fn a_content_block_has_no_unread_field() {
+        let key = "AKIAIOSFODNN7EXAMPLE";
+        let mut blocks = json!([
+            { "type": "text", "text": "a", "data": key, "mimeType": key },
+            { "type": "text", "text": { "nested": key } },
+            { "type": key, "text": "a" },
+            { "type": "text", "text": "a", "jo@x.org": 1 },
+            key,
+            [key],
+            { "type": "image", "data": "QUtJQUlPU0ZPRE5ON0VYQU1QTEU=", "mimeType": "image/png" },
+            { "type": "image", "data": { "hidden": key }, "mimeType": key },
+            { "type": "audio", "data": "4111111111111111", "mimeType": "audio/wav" },
+        ]);
+        let mut r = Redactor::new(&[DataClass::Credential, DataClass::Personal, DataClass::Financial]);
+        blocks.as_array_mut().unwrap().iter_mut().for_each(|b| r.block(b));
+        let out = blocks.to_string();
+        assert!(!out.contains(key) && !out.contains("jo@x.org"), "{out}");
+        assert_eq!(blocks[6], json!({ "type": "image", "data": "QUtJQUlPU0ZPRE5ON0VYQU1QTEU=", "mimeType": "image/png" }));
+        assert_eq!(blocks[8], json!({ "type": "audio", "data": "4111111111111111", "mimeType": "audio/wav" }));
     }
 
     #[test]
