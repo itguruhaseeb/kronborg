@@ -9,7 +9,7 @@
 //! the approver has to read them, and emptied the moment it is used, refused or expired. They are
 //! never written to the log, the audit log or a notice.
 
-use crate::admin::{Api, ApiError, bad, conflict, missing, need};
+use crate::admin::{Api, ApiError, bad, conflict, log, missing, need};
 use crate::audit::{Event, Stored, Together};
 use crate::auth::{self, Operator};
 use crate::db::{ApprovalRow, Requested};
@@ -521,6 +521,42 @@ pub fn router() -> Router<App> {
         .route("/approvals/{id}", get(one))
         .route("/approvals/{id}/approve", post(approve))
         .route("/approvals/{id}/refuse", post(refuse))
+        .route("/notifications", get(notices))
+        .route("/notifications/test", post(test_notice))
+}
+
+/// Where notices go, for the console's Notifications page. The address can carry a secret, as a
+/// Slack address does, so only its host is shown.
+async fn notices(State(app): State<App>, _op: Operator) -> Api {
+    let Some(url) = app.config.approval_webhook() else {
+        return Ok(Json(json!({ "approvals": { "configured": false } })));
+    };
+    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from));
+    let format = if app.config.approval_webhook_format.trim() == "slack" { "slack" } else { "generic" };
+    Ok(Json(json!({ "approvals": {
+        "configured": true, "format": format, "host": host, "signed": format == "generic",
+        // An address that the network rules refuse never gets a notice. Better to read that here than in a log.
+        "refused": app.egress.check(url).err().map(|e| unaddressed(&e)),
+    } })))
+}
+
+/// Sends one notice that says it is a test, and answers with what the receiver said. Nothing is
+/// retried: whoever asks is waiting for the answer.
+async fn test_notice(State(app): State<App>, op: Operator) -> Api {
+    need(&op, Role::Admin)?;
+    let Some(url) = app.config.approval_webhook().map(String::from) else {
+        return Err(bad("No address for notices is set. Set KRONBORG_APPROVAL_WEBHOOK_URL and start the gateway again."));
+    };
+    let link = format!("{}/#/approvals", app.config.public_url());
+    let body = if app.config.approval_webhook_format.trim() == "slack" {
+        json!({ "text": format!("This is a test from Kronborg. Notices about calls that wait for approval arrive here. <{link}|Open the approvals>") })
+    } else {
+        json!({ "event": "approval.test", "url": link, "sent_at": at(chrono::Utc::now().timestamp()) })
+    }
+    .to_string();
+    let problem = send(&app, &url, &body).await.err().map(|e| e.to_string());
+    log(&app, &op, "notification.test", "approvals", json!({ "delivered": problem.is_none() })).await?;
+    Ok(Json(json!({ "delivered": problem.is_none(), "problem": problem })))
 }
 
 /// Why this operator may not approve a request, if that is so, and whether they issued a key of the agent.

@@ -9,10 +9,8 @@ const SERIES = [
 ] as const;
 type Key = (typeof SERIES)[number]["key"];
 
-const STOPPED = ["denied", "unknown_tool", "invalid_arguments", "rate_limited", "quota_exceeded", "quota_unavailable", "declined", "paused", "key_revoked"];
-/** A call that waits for a person, or that a person refused, never reached the API: the gateway stopped it. */
-const asked = (outcome: string) => outcome.startsWith("confirmation_") || outcome.startsWith("approval_") || outcome === "waiting_for_approval";
-const group = (outcome: string): Key => (outcome === "ok" ? "ok" : STOPPED.includes(outcome) || asked(outcome) ? "stopped" : "failed");
+/** The gateway says which calls it stopped itself: those never reached the API. The rest that did not complete failed past it. */
+const group = (h: Overview["hours"][number]): Key => (h.outcome === "ok" ? "ok" : h.stopped ? "stopped" : "failed");
 
 const nice = (n: number) => {
   const p = 10 ** Math.floor(Math.log10(Math.max(n, 1)));
@@ -43,7 +41,7 @@ export function CallsChart({ hours }: { hours: Overview["hours"] }) {
   for (const h of hours) {
     const r = rows.find((x) => x.id === h.hour);
     if (r) {
-      r[group(h.outcome)] += h.calls;
+      r[group(h)] += h.calls;
       r.total += h.calls;
     }
   }

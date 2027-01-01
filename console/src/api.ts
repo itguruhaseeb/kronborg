@@ -335,8 +335,35 @@ export interface Overview {
   paused: number;
   stop: Pause | null;
   pending: { id: string; number: number; origin: string; created_at: string; created_by: string; service: string; tools: number }[];
-  hours: { hour: string; outcome: string; calls: number }[];
+  hours: { hour: string; outcome: string; calls: number; stopped: boolean }[];
   top_tools: { tool: string; calls: number }[];
+  model_providers: number;
+  model_routes: number;
+  /** What waits for a person: calls for an approver, changes of an API for a reviewer. */
+  waiting: { approvals: number; reviews: number };
+  /** Who called a tool or a model in the last 24 hours. */
+  active: {
+    callers: number;
+    agents: number;
+    busiest: { caller: string; agent: string | null; name: string | null; calls: number; last: string; paused: boolean }[];
+  };
+  /** What the gateway itself stopped in the last 24 hours, by reason, the most frequent first. */
+  stopped: { reason: string; calls: number; outcomes: { kind: "call" | "model"; outcome: string; calls: number }[] }[];
+  /** Model usage of the day in UTC, over all callers. The cost is in millionths of a US dollar. */
+  today: {
+    tokens: number;
+    input_tokens: number;
+    output_tokens: number;
+    cached_tokens: number;
+    cost_micro: number;
+    requests: number;
+    estimated_requests: number;
+    resets_in_seconds: number;
+  };
+}
+/** Where notices about waiting calls go. The address itself is never sent to the console. */
+export interface Notifications {
+  approvals: { configured: boolean; format?: "generic" | "slack"; host?: string | null; signed?: boolean; refused?: string | null };
 }
 
 export class ApiError extends Error {

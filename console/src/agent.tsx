@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { PauseButton, StatusOf, may, useFresh } from "./agents";
-import { type Agent, type Me, api } from "./api";
+import { type Agent, type Inbox, type Me, api } from "./api";
 import { RunTable, type RunRow } from "./runs";
 import { Badge, Confirm, Field, Modal, Page, Panel, Problem, RiskBadge, Secret, num, useAction, useApi, when } from "./ui";
 
@@ -89,11 +89,13 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
   const agent = useApi<Agent>(`/agents/${id}`);
   const uses = useApi<Uses>(`/agents/${id}/uses`);
   const budget = useApi<BudgetOf>(`/agents/${id}/budget`);
+  const inbox = useApi<Inbox>("/approvals");
   const [adding, setAdding] = useState(false);
   const [token, setToken] = useState("");
   useFresh(() => {
     agent.reload();
     uses.reload();
+    inbox.reload();
   });
   const a = agent.data;
   if (!a)
@@ -113,6 +115,7 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
   const active = a.keys.filter((k) => k.active).length;
   const reach = u ? u.servers.length + u.routes.length : 0;
   const audit = `#/audit/${encodeURIComponent(u?.caller ?? `consumer:${a.slug}`)}`;
+  const waits = inbox.data?.waiting.filter((r) => r.agent?.id === a.id) ?? [];
   return (
     <Page
       title={
@@ -132,6 +135,38 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
         <p className="notice bad" role="status">
           Paused by {who(a.paused_by ?? "")} on {when(a.paused_at)}: {a.pause_reason}
         </p>
+      )}
+      {waits.length > 0 && (
+        <Panel title="Waiting for approval" note="Calls of this agent that run only when an approver says yes.">
+          <table>
+            <thead>
+              <tr>
+                <th>Call</th>
+                <th>On</th>
+                <th>Can it be undone?</th>
+                <th>Asked</th>
+              </tr>
+            </thead>
+            <tbody>
+              {waits.slice(0, 5).map((r) => (
+                <tr key={r.id}>
+                  <td>
+                    <a href={`#/approvals/${r.id}`}>{r.title || r.tool}</a>
+                    <small className="mono">{r.tool}</small>
+                  </td>
+                  <td>{r.server.name}</td>
+                  <td>{r.effect.text}</td>
+                  <td>{when(r.requested_at)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {waits.length > 5 && (
+            <p className="note pad">
+              The five that have waited longest, of {num(waits.length)}. <a href="#/approvals">All that wait</a>
+            </p>
+          )}
+        </Panel>
       )}
       <div className="tiles">
         <div>
@@ -217,7 +252,7 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
             {u.turned_off.map((o) => (
               <p key={`${o.kind} ${o.slug}`}>
                 {o.kind === "server" ? "MCP server" : "Model route"}{" "}
-                <a href={o.kind === "server" ? `#/servers/${o.slug}` : "#/models"}>{o.name}</a> <Badge>turned off</Badge>
+                <a href={o.kind === "server" ? `#/servers/${o.slug}` : "#/models/routes"}>{o.name}</a> <Badge>turned off</Badge>
               </p>
             ))}
           </div>
@@ -228,7 +263,7 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
           <div className="pad">
             <p className="note">
               Nothing yet. No MCP server and no model route has a rule that lets this agent in. Add a rule for it on an <a href="#/servers">MCP server</a> or a{" "}
-              <a href="#/models">model route</a>.
+              <a href="#/models/routes">model route</a>.
             </p>
           </div>
         </Panel>
@@ -281,7 +316,7 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
           key={r.slug}
           title={
             <>
-              Models on <a href="#/models">{r.name}</a> {!r.enabled && <Badge>route is off</Badge>}
+              Models on <a href="#/models/routes">{r.name}</a> {!r.enabled && <Badge>route is off</Badge>}
             </>
           }
         >

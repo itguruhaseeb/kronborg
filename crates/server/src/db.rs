@@ -663,17 +663,28 @@ impl Db {
     /// last record. So a page never stops inside such a group: it takes all of it, and can be
     /// longer than `limit` by that much.
     pub async fn audit(&self, kind: &str, outcome: &str, search: &str, before: &str, limit: i64) -> anyhow::Result<Vec<AuditRow>> {
-        const FILTER: &str = "($1 = '' OR kind = $1) AND ($2 = '' OR outcome = $2) AND (actor LIKE $3 OR target LIKE $3 OR action LIKE $3)";
+        // Several outcomes can be asked for at once, with commas between them. They are bound as
+        // one value in which every name stands between two commas, and a record matches when its
+        // outcome, between commas, is found in there. Not with LIKE: an underscore would match a comma.
+        let found = if self.sqlite { "INSTR($2, ',' || outcome || ',') > 0" } else { "STRPOS($2, ',' || outcome || ',') > 0" };
+        let filter = format!("($1 = '' OR kind = $1) AND ($2 = '' OR {found}) AND (actor LIKE $3 OR target LIKE $3 OR action LIKE $3)");
+        let names: Vec<&str> = outcome
+            .split(',')
+            .map(str::trim)
+            .filter(|o| !o.is_empty() && o.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        let outcome = if names.is_empty() { String::new() } else { format!(",{},", names.join(",")) };
+        let outcome = outcome.as_str();
         const ORDER: &str = "ORDER BY at DESC, chain DESC, seq DESC";
         let like = format!("%{}%", search.replace(['%', '_'], ""));
-        let page = format!("SELECT * FROM audit WHERE {FILTER} AND ($4 = '' OR at < $4) {ORDER} LIMIT $5");
+        let page = format!("SELECT * FROM audit WHERE {filter} AND ($4 = '' OR at < $4) {ORDER} LIMIT $5");
         let rows =
             sqlx::query(AssertSqlSafe(page)).bind(kind).bind(outcome).bind(&like).bind(before).bind(limit).fetch_all(&self.pool).await?;
         let mut out: Vec<AuditRow> = rows.iter().map(audit_row).collect::<anyhow::Result<_>>()?;
         if out.len() as i64 == limit
             && let Some(last) = out.last().map(|r| r.at.clone())
         {
-            let group = format!("SELECT * FROM audit WHERE {FILTER} AND at = $4 {ORDER}");
+            let group = format!("SELECT * FROM audit WHERE {filter} AND at = $4 {ORDER}");
             let rows = sqlx::query(AssertSqlSafe(group)).bind(kind).bind(outcome).bind(&like).bind(&last).fetch_all(&self.pool).await?;
             out.retain(|r| r.at != last);
             for r in &rows {
@@ -963,10 +974,22 @@ impl Db {
     }
 
     /// Tool calls since `from`, grouped by hour and outcome.
-    pub async fn calls_by_hour(&self, from: &str) -> anyhow::Result<Vec<(String, String, i64)>> {
+    /// Tool calls and model requests since a time, counted by hour, kind and outcome.
+    pub async fn traffic_by_hour(&self, from: &str) -> anyhow::Result<Vec<(String, String, String, i64)>> {
         let rows = sqlx::query(
-            "SELECT SUBSTR(at, 1, 13) AS hour, outcome, COUNT(*) AS n FROM audit WHERE kind = 'call' AND at >= $1 \
-             GROUP BY SUBSTR(at, 1, 13), outcome ORDER BY 1",
+            "SELECT SUBSTR(at, 1, 13) AS hour, kind, outcome, COUNT(*) AS n FROM audit WHERE kind IN ('call', 'model') AND at >= $1 \
+             GROUP BY SUBSTR(at, 1, 13), kind, outcome ORDER BY 1",
+        )
+        .bind(from)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?))).collect()
+    }
+
+    /// Who called tools or models since a time: how often and when last, the busiest first.
+    pub async fn callers_since(&self, from: &str) -> anyhow::Result<Vec<(String, i64, String)>> {
+        let rows = sqlx::query(
+            "SELECT actor, COUNT(*) AS n, MAX(at) FROM audit WHERE kind IN ('call', 'model') AND at >= $1 GROUP BY actor ORDER BY n DESC, actor",
         )
         .bind(from)
         .fetch_all(&self.pool)

@@ -122,11 +122,14 @@ const WAITS = ["approval_requested", "waiting_for_approval"];
 const tone = (o: string) => (o === "ok" ? "good" : REFUSED.includes(o) ? "bad" : o.startsWith("confirmation_") || WAITS.includes(o) ? "plain" : "warn");
 
 export function Audit({ search = "" }: { search?: string }) {
+  // A link can ask for records with certain results, as the Overview does for what the gateway stopped: #/audit/outcome:denied,paused.
+  const asked = search.startsWith("outcome:") ? search.slice(8).split(",").filter((o) => /^[a-z0-9_]+$/.test(o)) : [];
+  const [outcomes, setOutcomes] = useState(asked);
   const [kind, setKind] = useState("");
-  const [q, setQ] = useState(search);
+  const [q, setQ] = useState(asked.length ? "" : search);
   const [open, setOpen] = useState("");
   const [limit, setLimit] = useState(100);
-  const { data, error, reload } = useApi<AuditRow[]>(`/audit?kind=${kind}&q=${encodeURIComponent(q)}&limit=${limit}`);
+  const { data, error, reload } = useApi<AuditRow[]>(`/audit?kind=${kind}&outcome=${outcomes.join(",")}&q=${encodeURIComponent(q)}&limit=${limit}`);
   const [report, setReport] = useState<{ ok: boolean; records: number; chains: { chain: string; problem: string | null }[] } | null>(null);
   const act = useAction();
   return (
@@ -152,8 +155,9 @@ export function Audit({ search = "" }: { search?: string }) {
           <>
             <input type="search" placeholder="Caller, tool or server" aria-label="Search" value={q} onChange={(e) => setQ(e.target.value)} />
             <select value={kind} aria-label="Kind" onChange={(e) => setKind(e.target.value)}>
-              <option value="">Calls and changes</option>
-              <option value="call">Calls</option>
+              <option value="">Everything</option>
+              <option value="call">Tool calls</option>
+              <option value="model">Model requests</option>
               <option value="admin">Changes</option>
             </select>
             <button type="button" className="quiet" onClick={reload}>
@@ -162,6 +166,14 @@ export function Audit({ search = "" }: { search?: string }) {
           </>
         }
       >
+        {outcomes.length > 0 && (
+          <p className="pad filter">
+            Only records with the result {outcomes.map((o) => o.replaceAll("_", " ")).join(", or ")}.{" "}
+            <button type="button" className="quiet" onClick={() => setOutcomes([])}>
+              Show all
+            </button>
+          </p>
+        )}
         <div className="scroll">
           <table>
             <thead>

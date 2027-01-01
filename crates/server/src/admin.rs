@@ -104,7 +104,7 @@ pub(crate) fn need(op: &Operator, role: Role) -> Result<(), ApiError> {
     Err(ApiError(StatusCode::FORBIDDEN, format!("This needs the {name} role.")))
 }
 
-async fn log(app: &App, op: &Operator, action: &str, target: &str, detail: Value) -> Result<(), ApiError> {
+pub(crate) async fn log(app: &App, op: &Operator, action: &str, target: &str, detail: Value) -> Result<(), ApiError> {
     let e = Event { kind: "admin", actor: op.label.clone(), action: action.into(), target: target.into(), outcome: "ok".into(), detail };
     Ok(app.audit.record(e).await?)
 }
@@ -191,15 +191,89 @@ async fn me(State(app): State<App>, op: Operator) -> Json<Value> {
     }))
 }
 
+/// Why the gateway itself stopped a call or a model request, as one word that the API and the console
+/// share. `None` for what completed, and for what failed past the gateway.
+pub fn stopped_because(outcome: &str) -> Option<&'static str> {
+    Some(match outcome {
+        "paused" => "paused",
+        "denied" | "unknown_tool" | "unknown_model" | "blocked" | "approval_by_key_issuer" | "key_revoked" => "rule",
+        "declined" | "approval_refused" => "person",
+        "confirmation_requested" | "confirmation_unavailable" | "approval_requested" | "waiting_for_approval" => "asked",
+        "rate_limited" | "quota_exceeded" | "too_many" | "approval_inbox_full" => "limit",
+        "budget_exceeded" => "budget",
+        "invalid_arguments" | "bad_arguments" | "misconfigured" | "confirmation_rejected" | "approval_outdated" | "approval_too_large" => {
+            "check"
+        }
+        "quota_unavailable" | "budget_unavailable" | "approval_unavailable" | "not_current" => "unavailable",
+        _ => return None,
+    })
+}
+
+/// The first page of the console. It answers four questions before anything else: what waits for a
+/// person, which agents are active, what the gateway stopped and why, and what today cost.
 async fn overview(State(app): State<App>, _op: Operator) -> Api {
     let snap = app.snap();
-    let from = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now = chrono::Utc::now();
+    let from = (now - chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let services: Vec<Service> = app.db.list(Table::Services).await?;
     let pending = app.db.revisions_with(Status::Pending).await?;
     let stops = app.db.pauses().await?;
-    let hours: Vec<Value> =
-        app.db.calls_by_hour(&from).await?.into_iter().map(|(h, o, n)| json!({ "hour": h, "outcome": o, "calls": n })).collect();
-    let top: Vec<Value> = app.db.busiest_tools(&from).await?.into_iter().map(|(t, n)| json!({ "tool": t, "calls": n })).collect();
+    // Three questions to the log of the last 24 hours, asked at the same time: each reads that day once.
+    let (traffic, busiest_tools, callers) =
+        tokio::try_join!(app.db.traffic_by_hour(&from), app.db.busiest_tools(&from), app.db.callers_since(&from))?;
+    let hours: Vec<Value> = traffic
+        .iter()
+        .filter(|t| t.1 == "call")
+        .map(|(h, _, o, n)| json!({ "hour": h, "outcome": o, "calls": n, "stopped": stopped_because(o).is_some() }))
+        .collect();
+    let top: Vec<Value> = busiest_tools.into_iter().map(|(t, n)| json!({ "tool": t, "calls": n })).collect();
+
+    // What was stopped, by reason, the most frequent first.
+    /// How often each outcome of each kind of request came up.
+    type Outcomes<'a> = BTreeMap<(&'a str, &'a str), i64>;
+    let mut reasons: BTreeMap<&str, (i64, Outcomes)> = BTreeMap::new();
+    for (_, kind, outcome, n) in &traffic {
+        if let Some(why) = stopped_because(outcome) {
+            let r = reasons.entry(why).or_default();
+            r.0 += n;
+            *r.1.entry((kind.as_str(), outcome.as_str())).or_default() += n;
+        }
+    }
+    let mut stopped: Vec<_> = reasons.into_iter().collect();
+    stopped.sort_by_key(|(why, (n, _))| (-n, *why));
+    let stopped: Vec<Value> = stopped
+        .into_iter()
+        .map(|(why, (n, by))| {
+            let outcomes: Vec<Value> =
+                by.into_iter().map(|((kind, outcome), n)| json!({ "kind": kind, "outcome": outcome, "calls": n })).collect();
+            json!({ "reason": why, "calls": n, "outcomes": outcomes })
+        })
+        .collect();
+
+    // Who called in the last 24 hours. A paused agent that keeps calling is among them, and says so.
+    let paused = |subject: &str| stops.iter().any(|p| p.subject == subject);
+    let busiest: Vec<Value> = callers
+        .iter()
+        .take(5)
+        .map(|(actor, n, last)| {
+            let agent = actor.strip_prefix("consumer:").and_then(|slug| snap.consumers.values().find(|c| c.slug == slug));
+            json!({ "caller": actor, "agent": agent.map(|c| &c.id), "name": agent.map(|c| &c.name), "calls": n, "last": last,
+                    "paused": agent.is_some_and(|c| paused(&agent_subject(c))) })
+        })
+        .collect();
+
+    // What today cost, over every caller. The day is the one budgets count: UTC.
+    let mut today = crate::models::Used::default();
+    for u in crate::models::store::used_by_all(&app.db, now.timestamp() / 86_400, now.timestamp()).await?.values() {
+        today.input_tokens += u.input_tokens;
+        today.output_tokens += u.output_tokens;
+        today.cached_tokens += u.cached_tokens;
+        today.tokens += u.tokens;
+        today.cost_micro += u.cost_micro;
+        today.requests += u.requests;
+        today.estimated_requests += u.estimated_requests;
+    }
+
     Ok(Json(json!({
         "services": services.len(),
         "live_services": services.iter().filter(|s| s.live_revision.is_some()).count(),
@@ -209,10 +283,18 @@ async fn overview(State(app): State<App>, _op: Operator) -> Api {
         "agents": snap.consumers.len(),
         "paused": stops.iter().filter(|p| p.subject != Pause::EVERYTHING).count(),
         "stop": stops.iter().find(|p| p.subject == Pause::EVERYTHING),
+        "model_providers": crate::models::store::providers(&app.db).await?.len(),
+        "model_routes": app.models.snap().routes.len(),
         "pending": pending.iter().map(|r| json!({
             "id": r.id, "number": r.number, "origin": r.origin, "created_at": r.created_at, "created_by": r.created_by,
             "service": services.iter().find(|s| s.id == r.service_id).map(|s| &s.name), "tools": r.catalog.tools.len(),
         })).collect::<Vec<_>>(),
+        "waiting": { "approvals": app.db.approvals_waiting_count(now.timestamp()).await?, "reviews": pending.len() },
+        "active": { "callers": callers.len(), "agents": callers.iter().filter(|c| c.0.starts_with("consumer:")).count(), "busiest": busiest },
+        "stopped": stopped,
+        "today": { "tokens": today.tokens, "input_tokens": today.input_tokens, "output_tokens": today.output_tokens,
+                   "cached_tokens": today.cached_tokens, "cost_micro": today.cost_micro, "requests": today.requests,
+                   "estimated_requests": today.estimated_requests, "resets_in_seconds": crate::models::resets_in(now.timestamp()) },
         "hours": hours, "top_tools": top,
     })))
 }
