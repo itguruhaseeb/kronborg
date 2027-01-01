@@ -48,6 +48,9 @@ jobs:
       - name: End to end, with the sample API
         run: scripts/local.sh e2e
         env: { BIN: target/debug/kronborg }
+      - name: The demo from a fresh start, with its agent, an approval and a pause
+        run: scripts/local.sh story
+        env: { BIN: target/debug/kronborg }
       - name: Model routes with the official OpenAI and Anthropic SDKs, against the mock provider
         run: |
           python3 -m venv "$RUNNER_TEMP/sdk" && "$RUNNER_TEMP/sdk/bin/pip" install --quiet openai==3.77.0 anthropic==2.25.0

@@ -1,9 +1,10 @@
 # Shortcuts. Each target is one or two plain commands you can also run by hand.
-.PHONY: help build console test standards e2e console-check demo lint site
+.PHONY: help build console test standards e2e story console-check screenshots demo lint site
 
 help:
 	@echo "make demo        run the gateway with a sample API and sample data, and print how to sign in"
 	@echo "make e2e         run the end-to-end test against a local gateway and the sample API"
+	@echo "make story       play the demo from a fresh start: the sample agent, an approval and a pause"
 	@echo "make console-check   walk through the console in a browser, on a phone and a desktop size and by keyboard"
 	@echo "make test        run the unit and integration tests"
 	@echo "make standards   run the test vectors of both standards against both implementations"
@@ -28,9 +29,17 @@ standards:
 e2e:
 	scripts/local.sh e2e
 
+# What a first visitor does after `make demo`: scripts/demo_agent.py, an approval in the inbox, and a pause.
+story:
+	scripts/local.sh story
+
 # The console in a browser, on a phone and a desktop size and by keyboard. Build the console first.
 console-check:
 	scripts/local.sh console
+
+# Takes the pictures in docs/images again, from the sample data and the demo's story. Build the console first.
+screenshots:
+	scripts/local.sh shots
 
 demo:
 	scripts/local.sh demo

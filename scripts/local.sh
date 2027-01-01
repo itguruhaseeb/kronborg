@@ -4,13 +4,15 @@
 #   scripts/local.sh e2e      # run the end-to-end test against them, then stop both
 #   scripts/local.sh demo     # fill the gateway with sample data and keep it running for you
 #   scripts/local.sh console  # fill it, walk through the console in a browser, then stop both
+#   scripts/local.sh story    # fill it, play the demo agent's job with an approval and a pause, then stop both
+#   scripts/local.sh shots    # fill it and take the screenshots in docs/images, then stop both
 #
-# Needs Rust and Python 3, and for "console" Node.js with Playwright. Set BIN=/path/to/kronborg to use a binary you already have.
+# Needs Rust and Python 3, and for "console" and "shots" Node.js with Playwright. Set BIN=/path/to/kronborg to use a binary you already have.
 # The web console is part of the binary only if it was built first: (cd console && npm ci && npm run build)
 set -euo pipefail
 mode="${1:-}"
-case "$mode" in e2e | demo | console) ;; *)
-  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2
+case "$mode" in e2e | demo | console | story | shots) ;; *)
+  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
   ;;
 esac
@@ -22,6 +24,7 @@ if [ -z "$bin" ]; then
   bin=target/debug/kronborg
 fi
 
+began=$(date +%s)
 work=$(mktemp -d)
 pids=()
 stop() {
@@ -48,7 +51,7 @@ pids+=($!)
 
 ready=
 for _ in $(seq 60); do
-  if curl -fsS --noproxy '*' "http://$gateway/readyz" >/dev/null 2>&1 && curl -fsS --noproxy '*' "http://$api/demo/state" >/dev/null 2>&1; then
+  if curl -fsS --noproxy 127.0.0.1 "http://$gateway/readyz" >/dev/null 2>&1 && curl -fsS --noproxy 127.0.0.1 "http://$api/demo/state" >/dev/null 2>&1; then
     ready=1
     break
   fi
@@ -71,9 +74,17 @@ if [ "$mode" = e2e ]; then
 fi
 
 key=$(python3 scripts/demo.py --url "http://$gateway" --token "$token" --api "http://$api")
-if [ "$mode" = console ]; then
+if [ "$mode" != demo ]; then
   status=0
-  node scripts/console_check.mjs "$token" "http://$gateway" || status=$?
+  case "$mode" in
+  console) node scripts/console_check.mjs "$token" "http://$gateway" || status=$? ;;
+  story) python3 scripts/story_check.py --url "http://$gateway" --token "$token" --key "$key" --since "$began" || status=$? ;;
+  shots) node scripts/screenshots.mjs "$token" "http://$gateway" docs/images "$key" || status=$? ;;
+  esac
+  if [ "$status" -ne 0 ]; then
+    echo "Last lines of the gateway log:" >&2
+    tail -n 30 "$work/gateway.log" >&2
+  fi
   exit "$status"
 fi
 cat <<TEXT
@@ -85,6 +96,13 @@ The gateway is running with sample data.
   MCP endpoint   http://$gateway/mcp/support
   Agent key      $key
   Sample API     http://$api  (definition at /openapi.json)
+
+To watch an agent at work, run this in a second terminal:
+
+  scripts/demo_agent.py --url http://$gateway --key $key
+
+It is a script with canned model answers. It asks a model, reads an order and asks for a refund, and the
+refund waits under Approvals in the console until you decide.
 
 Press Ctrl-C to stop. Nothing is kept.
 TEXT
