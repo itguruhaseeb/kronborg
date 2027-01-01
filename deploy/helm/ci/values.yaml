@@ -1,0 +1,9 @@
+# The chart as CI installs it on a kind cluster, with the image it has just built.
+image: { repository: kronborg, tag: ci, pullPolicy: Never }
+publicUrl: http://127.0.0.1:8080
+# The sample API is reached through its service, and services of a kind cluster are in this network.
+egressAllow: [10.96.0.0/16]
+# The end-to-end test approves its own revisions.
+twoPersonReview: false
+# Reached from the runner through the port that kind.yaml maps, and so through both replicas.
+service: { type: NodePort, nodePort: 30080 }
