@@ -105,7 +105,7 @@ function Stopped({ o, me }: { o: Overview; me: Me }) {
           const words = REASONS[s.reason] ?? s.reason;
           return (
             <li key={s.reason}>
-              <b>{num(s.calls)}</b> {may(me, "auditor") ? <a href={`#/audit/outcome:${s.outcomes.map((x) => x.outcome).join(",")}`}>{words}</a> : words}
+              <b>{num(s.calls)}</b> {may(me, "auditor") ? <a href={`#/audit/outcome:${[...new Set(s.outcomes.map((x) => x.outcome))].join(",")}`}>{words}</a> : words}
             </li>
           );
         })}

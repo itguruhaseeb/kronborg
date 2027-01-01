@@ -673,7 +673,8 @@ impl Db {
             .map(str::trim)
             .filter(|o| !o.is_empty() && o.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
             .collect();
-        let outcome = if names.is_empty() { String::new() } else { format!(",{},", names.join(",")) };
+        // A list that was given and holds no name matches nothing. Only no list at all is no filter.
+        let outcome = if outcome.trim().is_empty() { String::new() } else { format!(",{},", names.join(",")) };
         let outcome = outcome.as_str();
         const ORDER: &str = "ORDER BY at DESC, chain DESC, seq DESC";
         let like = format!("%{}%", search.replace(['%', '_'], ""));
