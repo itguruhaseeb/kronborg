@@ -181,7 +181,9 @@ In the console, **Pause…** stands beside each agent on the Overview and under 
 
 ![The Agents page with one agent paused and all agent traffic stopped](images/agents.png)
 
-**What a stopped caller gets.** A tool call is answered with a tool error: "An operator paused this agent.", or "An operator stopped all agent traffic on this gateway." Every other request, such as asking for the list of tools, gets the same words as an error with the code `-32030`. So a paused agent sees an error and never an empty list. The caller learns nothing else: not the reason, and not whether the tool it asked for exists. Each refused call is recorded with the outcome `paused`.
+**What a stopped caller gets.** A tool call is answered with a tool error: "An operator paused this agent.", or "An operator stopped all agent traffic on this gateway." Every other request, such as asking for the list of tools, gets the same words as an error with the code `-32030`. So a paused agent sees an error and never an empty list. The caller learns nothing else: not the reason, and not whether the tool it asked for exists.
+
+**What the log holds.** A refused call is recorded with the outcome `paused`. An agent is often paused because it runs wild, and it keeps calling, so the log does not take one record for each refusal without end. On each replica, the first ten refused calls of a caller on a server in a minute get a record each. The rest of that minute are one record with `sum: true` and their number in `calls`, written when the minute is over. The metric `kronborg_tool_calls_total` with `outcome="paused"` counts every one.
 
 **How fast.** The replica that takes the stop holds it before it answers the operator. The other replicas ask the database twice a second. A call that starts more than two seconds after a stop was acknowledged is refused on every replica that reaches the database. A replica that does not reach the database cannot learn of a stop. It goes on with the configuration it has for `KRONBORG_MAX_CONFIG_AGE` seconds, 60 unless you change it, then refuses all agent traffic and reports not ready until it has read the database again. On such a replica a stop therefore holds after that time at the latest, and not after two seconds. [Deployment](deployment.md#when-things-fail) says what this means for an outage of the database.
 
@@ -195,7 +197,7 @@ In the console, **Pause…** stands beside each agent on the Overview and under 
 
 **A pause is not a revocation.** The keys stay valid, and the agent works again the moment it is resumed. To end a key for good, revoke it. An agent also has an older switch, `disabled`, which refuses its keys as if they were unknown and keeps no record of who set it or why. The console shows that switch only on an agent that has it set, so that it can be cleared. Use a pause in its place.
 
-**The record.** `agent.pause`, `agent.resume`, `user.pause`, `user.resume`, `gateway.stop` and `gateway.resume` are audit records with the operator, the time and the reason. A resume also records who had stopped it, when and why.
+**The record.** `agent.pause`, `agent.resume`, `user.pause`, `user.resume`, `gateway.stop` and `gateway.resume` are audit records with the operator, the time and the reason. A resume also records who had stopped it, when and why. The record of a resume is written before the stop is lifted. If the log cannot be written, the answer is 503 and the stop stays, so nobody runs again without a record of who allowed it.
 
 Nothing pauses an agent by itself yet. These are controls for a person.
 

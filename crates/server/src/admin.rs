@@ -1322,11 +1322,35 @@ fn label_of(app: &App, subject: &str, target: &str) -> String {
 async fn lift(app: &App, op: &Operator, subject: &str, why: &Why, action: &str, target: &str) -> Api {
     need(op, Role::Admin)?;
     let reason = why.reason()?;
-    let was = app.db.resume(subject).await?;
-    app.refresh().await?;
-    let Some(was) = was else { return Ok(Json(json!({ "already": true }))) };
+    let Some(was) = app.db.pauses().await?.into_iter().find(|p| p.subject == subject) else {
+        app.refresh().await?;
+        return Ok(Json(json!({ "already": true })));
+    };
+    // The record comes first, and is in the log before the stop goes. A caller must not run again
+    // without the log saying who let it. If the record cannot be written, the stop stays.
     let detail = json!({ "subject": subject, "reason": reason, "paused_by": was.by, "paused_at": was.at, "pause_reason": was.reason });
-    log(app, op, action, target, detail).await?;
+    let event = |outcome: &str, detail: Value| Event {
+        kind: "admin",
+        actor: op.label.clone(),
+        action: action.into(),
+        target: target.into(),
+        outcome: outcome.into(),
+        detail,
+    };
+    let written = app.audit.reserve().await?.fill_sync(event("ok", detail));
+    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(5), written).await, Ok(Ok(()))) {
+        // That record is written once the log can be written again. This one, after it, says what came of it.
+        let why = json!({ "subject": subject, "reason": "The record could not be confirmed in time, so the stop stayed in force." });
+        if let Ok(slot) = app.audit.reserve().await {
+            slot.fill(event("failed", why));
+        }
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The audit log could not be written, so nothing was resumed: nobody runs again without a record of who allowed it. Try again shortly.".into(),
+        ));
+    }
+    app.db.resume(subject).await?;
+    app.refresh().await?;
     Ok(Json(json!({ "already": false, "was": was })))
 }
 

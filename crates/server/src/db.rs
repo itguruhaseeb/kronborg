@@ -10,6 +10,7 @@ use sqlx::{AnyPool, AssertSqlSafe, Row};
 #[derive(Clone)]
 pub struct Db {
     pub pool: AnyPool,
+    sqlite: bool,
 }
 
 /// Document tables that share one shape.
@@ -106,9 +107,7 @@ impl Db {
         for q in later {
             sqlx::query(q).execute(&pool).await.context("cannot prepare the database")?;
         }
-        let db = Self { pool };
-        db.index_audit_by_actor(sqlite).await;
-        Ok(db)
+        Ok(Self { pool, sqlite })
     }
 
     pub async fn epoch(&self) -> anyhow::Result<i64> {
@@ -464,20 +463,47 @@ impl Db {
         Ok(out)
     }
 
-    /// An index that answers "when did this caller last call" without reading the whole log.
+    /// Builds the index that answers "when did this caller last call" without reading the whole log.
     ///
-    /// On PostgreSQL it is built without holding up writes to the log, so that replicas of an
-    /// earlier version keep serving while this one starts. If it cannot be built, the question is
-    /// answered more slowly and nothing else changes, so a failure here is not one of the start.
-    async fn index_audit_by_actor(&self, sqlite: bool) {
-        let q = if sqlite {
-            "CREATE INDEX IF NOT EXISTS audit_actor_at ON audit (actor, at)"
-        } else {
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_actor_at ON audit (actor, at)"
-        };
-        if let Err(e) = sqlx::query(q).execute(&self.pool).await {
+    /// Called after the start and not during it: on a large log it takes minutes, and a replica
+    /// must not wait for it to serve. Until it is there, and if it cannot be built, the question
+    /// is answered more slowly and nothing else changes.
+    pub async fn index_audit_by_actor(&self) {
+        if let Err(e) = self.build_audit_index().await {
             tracing::warn!(error = %e, "cannot index the audit log by caller; the list of agents will be slower");
         }
+    }
+
+    async fn build_audit_index(&self) -> anyhow::Result<()> {
+        if self.sqlite {
+            sqlx::query("CREATE INDEX IF NOT EXISTS audit_actor_at ON audit (actor, at)").execute(&self.pool).await?;
+            return Ok(());
+        }
+        // On PostgreSQL it is built without holding up writes to the log, so that replicas keep
+        // serving meanwhile. One replica builds it: a lock of the session says which, and is gone
+        // with that replica if it dies.
+        const LOCK: &str = "820701101";
+        let mut conn = self.pool.acquire().await?;
+        let got: bool =
+            sqlx::query(AssertSqlSafe(format!("SELECT pg_try_advisory_lock({LOCK})"))).fetch_one(&mut *conn).await?.try_get(0)?;
+        if !got {
+            return Ok(());
+        }
+        let built = async {
+            let q = "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'audit_actor_at'";
+            let valid: Option<bool> = sqlx::query(q).fetch_optional(&mut *conn).await?.map(|r| r.try_get(0)).transpose()?;
+            // A build that was cut short leaves an index that is never used and stands in the way of a new one.
+            if valid == Some(false) {
+                sqlx::query("DROP INDEX CONCURRENTLY IF EXISTS audit_actor_at").execute(&mut *conn).await?;
+            }
+            if valid != Some(true) {
+                sqlx::query("CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_actor_at ON audit (actor, at)").execute(&mut *conn).await?;
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        let _ = sqlx::query(AssertSqlSafe(format!("SELECT pg_advisory_unlock({LOCK})"))).execute(&mut *conn).await;
+        built
     }
 
     /// When each agent last made a call, by its identifier. Agents that never called are left out.
