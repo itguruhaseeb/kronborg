@@ -563,10 +563,17 @@ def main():
     gone = result["structuredContent"]["id"]
     hand.call(T("cancelOrder"), {"id": wrong})
     hand.call(T("deleteOrder"), {"id": gone})
-    _, calls = as_approver("GET", f"/runs/outside?caller={caller}")
-    on_keeper = [s for s in calls.get("steps", []) if s.get("server") == keeper]
-    cancel = next((s for s in on_keeper if s["tool"] == T("cancelOrder")), {})
-    delete = next((s for s in on_keeper if s["tool"] == T("deleteOrder")), {})
+    # A call's record is written a moment after its answer, and the list may be asked of the other replica:
+    # ask until both calls are in it, for five seconds at most.
+    in_list_by = time.time() + 5
+    while True:
+        _, calls = as_approver("GET", f"/runs/outside?caller={caller}")
+        on_keeper = [s for s in calls.get("steps", []) if s.get("server") == keeper]
+        cancel = next((s for s in on_keeper if s["tool"] == T("cancelOrder")), {})
+        delete = next((s for s in on_keeper if s["tool"] == T("deleteOrder")), {})
+        if (cancel and delete) or time.time() > in_list_by:
+            break
+        time.sleep(0.2)
     kept = cancel.get("undo", {})
     check("the cancelled order's call can be undone by an approver, and the deleted order's call cannot",
           order(wrong)["status"] == "cancelled" and kept.get("state") == "open" and kept.get("may") is True and delete.get("outcome") == "ok" and "undo" not in delete,
