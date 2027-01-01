@@ -78,6 +78,14 @@ impl Db {
             .await
             .context("cannot connect to the database")?;
         sqlx::migrate!("./migrations").run(&pool).await.context("cannot migrate the database")?;
+        // Not a migration, so that 0.1.0 still starts on this database: its replicas keep running
+        // during an upgrade, and may have to restart. It never reads or writes this table.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS watches (service_id TEXT PRIMARY KEY REFERENCES services (id) ON DELETE CASCADE, doc TEXT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .context("cannot prepare the database")?;
         Ok(Self { pool })
     }
 
@@ -155,14 +163,15 @@ impl Db {
         Ok(sqlx::query(AssertSqlSafe(q)).bind(id).execute(&self.pool).await?.rows_affected() > 0)
     }
 
+    /// A service's newest revisions, newest first, and the live one however old it is.
+    ///
+    /// Everything that compares a source with what is live reads the live revision from this list.
+    /// A source that changes often enough must not be able to push it out of sight.
     pub async fn revisions(&self, service_id: &str) -> anyhow::Result<Vec<Revision>> {
-        sqlx::query("SELECT doc FROM revisions WHERE service_id = $1 ORDER BY number DESC LIMIT 100")
-            .bind(service_id)
-            .fetch_all(&self.pool)
-            .await?
-            .iter()
-            .map(doc)
-            .collect()
+        let q = "SELECT doc FROM revisions WHERE service_id = $1 \
+                 AND (status = 'live' OR number > (SELECT COALESCE(MAX(number), 0) - 100 FROM revisions WHERE service_id = $2)) \
+                 ORDER BY number DESC";
+        sqlx::query(q).bind(service_id).bind(service_id).fetch_all(&self.pool).await?.iter().map(doc).collect()
     }
 
     pub async fn revisions_with(&self, status: Status) -> anyhow::Result<Vec<Revision>> {
@@ -396,14 +405,53 @@ impl Db {
         rows.iter().map(audit_row).collect()
     }
 
-    /// Whether this database has what the first start after 0.1.0 writes into it.
-    pub async fn has_records(&self) -> anyhow::Result<bool> {
-        Ok(sqlx::query("SELECT value FROM meta WHERE name = 'records'").fetch_optional(&self.pool).await?.is_some())
+    /// What is kept about each service's source, by service id.
+    pub async fn watches(&self) -> anyhow::Result<std::collections::HashMap<String, Watch>> {
+        let rows = sqlx::query("SELECT service_id, doc FROM watches").fetch_all(&self.pool).await?;
+        rows.iter().map(|r| Ok((r.try_get::<String, _>("service_id")?, doc(r)?))).collect()
     }
 
-    pub async fn note_records(&self) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO meta (name, value) VALUES ('records', 1) ON CONFLICT (name) DO NOTHING").execute(&self.pool).await?;
-        Ok(())
+    /// What is kept about one service's source. Nothing yet is an empty watch.
+    pub async fn watch(&self, service_id: &str) -> anyhow::Result<Watch> {
+        let row = sqlx::query("SELECT doc FROM watches WHERE service_id = $1").bind(service_id).fetch_optional(&self.pool).await?;
+        Ok(row.as_ref().map(doc).transpose()?.unwrap_or_default())
+    }
+
+    /// Changes a service's watch without losing what another request or replica wrote in between,
+    /// as `modify` does for a document. `change` returns `false` to leave it as it is.
+    pub async fn modify_watch(&self, service_id: &str, mut change: impl FnMut(&mut Watch) -> bool) -> anyhow::Result<Watch> {
+        loop {
+            let row = sqlx::query("SELECT doc FROM watches WHERE service_id = $1").bind(service_id).fetch_optional(&self.pool).await?;
+            let before: Option<String> = row.as_ref().map(|r| r.try_get("doc")).transpose()?;
+            let mut w: Watch = match &before {
+                Some(b) => serde_json::from_str(b).context("a stored document cannot be read")?,
+                None => Watch::default(),
+            };
+            if !change(&mut w) {
+                return Ok(w);
+            }
+            let after = text(&w);
+            let written = match &before {
+                Some(b) if *b == after => 1,
+                Some(b) => {
+                    let q = "UPDATE watches SET doc = $1 WHERE service_id = $2 AND doc = $3";
+                    sqlx::query(q).bind(&after).bind(service_id).bind(b).execute(&self.pool).await?.rows_affected()
+                }
+                None => {
+                    let q = "INSERT INTO watches (service_id, doc) VALUES ($1, $2) ON CONFLICT (service_id) DO NOTHING";
+                    sqlx::query(q).bind(service_id).bind(&after).execute(&self.pool).await?.rows_affected()
+                }
+            };
+            if written == 1 {
+                return Ok(w);
+            }
+        }
+    }
+
+    /// The highest revision number of each service.
+    pub async fn revision_tops(&self) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+        let rows = sqlx::query("SELECT service_id, MAX(number) AS top FROM revisions GROUP BY service_id").fetch_all(&self.pool).await?;
+        rows.iter().map(|r| Ok((r.try_get::<String, _>("service_id")?, r.try_get::<i64, _>("top")?))).collect()
     }
 
     /// Every record of one action, oldest first.

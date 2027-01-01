@@ -110,6 +110,7 @@ impl Snapshot {
         let mut live: HashMap<String, Revision> =
             db.revisions_with(Status::Live).await?.into_iter().map(|r| (r.service_id.clone(), r)).collect();
         let pending = db.revisions_with(Status::Pending).await?;
+        let watches = db.watches().await?;
         let mut secrets: HashMap<String, (String, String)> = db.secrets().await?.into_iter().map(|(id, o, s)| (id, (o, s))).collect();
 
         let mut by_id: HashMap<String, Arc<LiveService>> = HashMap::new();
@@ -117,9 +118,10 @@ impl Snapshot {
             let Some(rev) = live.remove(&s.id) else { continue };
             let mut withheld: HashSet<String> = HashSet::new();
             if s.settings.quarantine_on_drift {
-                // The record on the service holds until a reviewer decides, whatever happens to revisions.
-                withheld.extend(s.drift.iter().flat_map(|d| d.tools.iter().cloned()));
-                // A database from before 0.1.1 has no such record until the next check of the source.
+                // The record holds until a reviewer decides, whatever happens to revisions.
+                withheld.extend(watches.get(&s.id).and_then(|w| w.drift.as_ref()).into_iter().flat_map(|d| d.tools.iter().cloned()));
+                // A revision from a check that waits stands for a difference too. A replica that
+                // still runs 0.1.0 raises one without a record.
                 for p in pending.iter().filter(|p| p.service_id == s.id && p.origin == "drift") {
                     let d = diff(&rev.catalog, &p.catalog);
                     withheld.extend(d.changed.into_iter().map(|c| c.name));
@@ -337,6 +339,8 @@ impl App {
     pub async fn refresh(&self) -> anyhow::Result<()> {
         let mut confirmed = self.reload.lock().await;
         if self.db.epoch().await? != self.snap().epoch {
+            // A replica that runs an earlier version may be what changed the configuration.
+            crate::registry::reconcile(&self.db).await?;
             let next = Snapshot::load(&self.db, &self.keys).await?;
             let epoch = next.epoch;
             self.metrics.config_epoch.set(epoch);

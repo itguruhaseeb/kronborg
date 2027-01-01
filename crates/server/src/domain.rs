@@ -79,26 +79,56 @@ pub struct Service {
     pub live_revision: Option<String>,
     #[serde(default)]
     pub last_check: Option<DriftCheck>,
-    /// Who chose `source_url`. Whoever chooses where a definition is read from is an author of what is read.
-    ///
-    /// Absent only in a database that 0.1.0 wrote, until the first start of a later version works it
-    /// out from the audit log. That can leave two names, where the log does not say which of them it
-    /// was, and none, where it says nothing.
+    pub created_at: String,
+}
+
+/// What the gateway keeps about a service's source: who chose it, what a check found there, and what
+/// a reviewer decided about that.
+///
+/// It is stored apart from the service. A replica that still runs 0.1.0 during an upgrade writes a
+/// service back whole, without the fields it does not know, and it never touches this.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Watch {
+    /// Who chose the address that the service's definition is read from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_set_by: Option<Vec<String>>,
+    pub source: Option<Chosen>,
     /// Present while the source differs from the live revision and no reviewer has decided about that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift: Option<Drift>,
-    /// A reviewer's last decision to keep the live revision, whatever the source said then.
+    /// A reviewer's decision to keep the live revision, whatever the source said then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_over: Option<Kept>,
-    pub created_at: String,
+    /// The live revision that `drift` and `kept_over` are about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<String>,
+    /// Revisions up to this number are accounted for. A higher one was stored by a replica that
+    /// keeps no watch, and may be a difference that it found and let go of.
+    #[serde(default)]
+    pub seen: i64,
+}
+
+/// Who chose a source address. Whoever chooses where a definition is read from is an author of what is read.
+///
+/// `by` can hold two names, where the audit log of 0.1.0 does not say which of them it was, and
+/// none, where it says nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Chosen {
+    /// The address this is about. Once the service has another one, this says nothing any more.
+    pub url: String,
+    pub by: Vec<String>,
+}
+
+impl Watch {
+    /// Who chose the address the service has now, if that is on record.
+    pub fn chosen(&self, svc: &Service) -> Option<&Vec<String>> {
+        self.source.as_ref().filter(|c| c.url == svc.source_url).map(|c| &c.by)
+    }
 }
 
 /// A difference between a service's source and its live revision that nobody has reviewed yet.
 ///
-/// It is kept on the service and not read off the pending revision, because a revision can be
-/// replaced by another before anyone looks at it. Only a reviewer's decision ends it.
+/// It is kept in the service's watch and not read off the pending revision, because a revision can
+/// be replaced by another before anyone looks at it. Only a reviewer's decision ends it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Drift {
     /// Hash of the catalog found at the source.
@@ -111,11 +141,14 @@ pub struct Drift {
 /// A reviewer decided that the live revision stays in service, and that what the source said is not taken.
 ///
 /// This is how a recorded difference ends when no revision holds it any more. The same content is
-/// not raised again.
+/// not raised again while that revision is live.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Kept {
     /// Hash of the catalog that the source had, and that was not taken.
     pub catalog: String,
+    /// The revision that was live, and stayed. The decision says nothing about any other.
+    #[serde(default)]
+    pub live: String,
     pub by: String,
     pub at: String,
     #[serde(default)]

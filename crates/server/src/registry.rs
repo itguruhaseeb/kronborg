@@ -58,9 +58,9 @@ pub fn base_url(catalog: &Catalog, source: &str) -> Option<String> {
 /// Whoever controls where a definition comes from controls what it says, so for two-person review
 /// they are authors of everything read from there. An API's definition comes from its source URL.
 /// An MCP server's tools come from the server, which is the base URL.
-pub fn source_choosers(svc: &Service, history: &[Revision], base_url: &str) -> Vec<String> {
+pub fn source_choosers(svc: &Service, watch: &Watch, history: &[Revision], base_url: &str) -> Vec<String> {
     let mut out: Vec<String> = match svc.kind {
-        ServiceKind::Http => svc.source_set_by.clone().unwrap_or_else(|| registrar(history).into_iter().collect()),
+        ServiceKind::Http => watch.chosen(svc).cloned().unwrap_or_else(|| registrar(history).into_iter().collect()),
         ServiceKind::Mcp => history
             .iter()
             .filter(|r| r.base_url == base_url)
@@ -80,31 +80,61 @@ fn registrar(history: &[Revision]) -> Option<String> {
     history.iter().find(|r| r.number == 1).map(|r| r.created_by.clone())
 }
 
-/// Who chose the source of a service that 0.1.0 registered, as far as its audit log can say.
+/// Who chose a service's source address, as far as the audit log can say, and whether it says so.
 ///
-/// 0.1.0 logged the address after every change to a service, and not whether that change set it.
-/// So the answer can be two people, where the log cannot tell them apart, and everyone who changed
-/// the service, where the log and the service disagree.
-fn source_setters(svc: &Service, registrar: Option<String>, updates: &[AuditRow]) -> Vec<String> {
+/// This is for an address that a replica without a watch set: 0.1.0, before the upgrade or beside
+/// this version during one. 0.1.0 logged the address after every change to a service, and not
+/// whether that change set it. So the answer can be two people, where the log cannot tell them
+/// apart. Where the log and the service disagree, it is everyone the log and the watch name, and
+/// `false`: the log does not show the change that set this address.
+fn source_setters(svc: &Service, registrar: Option<String>, updates: &[AuditRow], before: Option<&Chosen>) -> (Vec<String>, bool) {
     let mine: Vec<&AuditRow> = updates.iter().filter(|u| u.target == svc.slug && u.at >= svc.created_at).collect();
     let current = |u: &&AuditRow| u.detail["source_url"].as_str() == Some(svc.source_url.as_str());
-    let everyone = || registrar.clone().into_iter().chain(mine.iter().map(|u| u.actor.clone())).collect();
-    let mut out: Vec<String> = match mine.iter().rposition(|u| !current(u)) {
+    let everyone = || {
+        let earlier = before.into_iter().flat_map(|c| c.by.iter().cloned());
+        registrar.clone().into_iter().chain(mine.iter().map(|u| u.actor.clone())).chain(earlier).collect()
+    };
+    let (mut out, shown): (Vec<String>, bool) = match mine.iter().rposition(|u| !current(u)) {
+        // The watch knows an earlier address, and the log shows no change at all.
+        None if mine.is_empty() && before.is_some() => (everyone(), false),
         // Every change shows today's address: it was registered with it, or the first change set it.
-        None => registrar.clone().into_iter().chain(mine.first().map(|u| u.actor.clone())).collect(),
+        None => (registrar.clone().into_iter().chain(mine.first().map(|u| u.actor.clone())).collect(), true),
         // The change after the last one that shows another address set today's.
-        Some(last_other) => mine.get(last_other + 1).map_or_else(everyone, |u| vec![u.actor.clone()]),
+        Some(last_other) => match mine.get(last_other + 1) {
+            Some(u) => (vec![u.actor.clone()], true),
+            None => (everyone(), false),
+        },
     };
     out.retain(|x| x != GATEWAY);
     out.sort_unstable();
     out.dedup();
-    out
+    (out, shown)
+}
+
+/// Works out from the audit log who chose the address a service has now.
+async fn who_chose(db: &crate::db::Db, svc: &Service, history: &[Revision], before: Option<&Chosen>) -> anyhow::Result<Chosen> {
+    let mut by = vec![];
+    for attempt in 0..2 {
+        let (found, shown) = source_setters(svc, registrar(history), &db.audit_of("service.update").await?, before);
+        by = found;
+        if shown {
+            break;
+        }
+        // A replica that set the address a moment ago may not have written its audit record yet.
+        if attempt == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    if by.is_empty() {
+        tracing::warn!(service = %svc.slug, "nobody is on record as having chosen this service's source, so two-person review cannot count that person");
+    }
+    Ok(Chosen { url: svc.source_url.clone(), by })
 }
 
 /// The difference that a waiting revision from a check stands for.
 ///
-/// 0.1.0 kept no record on the service: the revision was the record for as long as it waited, and
-/// a replica that still runs 0.1.0 during an upgrade works that way too.
+/// 0.1.0 kept no record of its own: the revision was the record for as long as it waited, and a
+/// replica that still runs 0.1.0 during an upgrade works that way too.
 fn waiting_difference(history: &[Revision]) -> Option<Drift> {
     let live = history.iter().find(|r| r.status == Status::Live)?;
     let found = history.iter().find(|r| r.status == Status::Pending && r.origin == "drift")?;
@@ -112,68 +142,117 @@ fn waiting_difference(history: &[Revision]) -> Option<Drift> {
 }
 
 /// Whether a check found a difference from the live revision that still waits for a reviewer.
-pub fn difference_waits(svc: &Service, history: &[Revision]) -> bool {
-    svc.drift.is_some() || waiting_difference(history).is_some()
+pub fn difference_waits(watch: &Watch, history: &[Revision]) -> bool {
+    watch.drift.is_some() || waiting_difference(history).is_some()
 }
 
-/// The difference that 0.1.0 found, raised, and let go of without a review, if there is one.
+/// What a service's watch has to say, given the service's revisions as they are now.
 ///
-/// Besides a revision from a check that still waits, that is one which another revision replaced
-/// before anyone decided about it. 0.1.0 put the changed tools back into service at that moment.
-fn unreviewed_at_upgrade(history: &[Revision]) -> Option<Drift> {
-    let live = history.iter().find(|r| r.status == Status::Live)?;
-    let open = |r: &&Revision| {
-        r.origin == "drift"
-            && r.number > live.number
-            && (r.status == Status::Pending || (r.status == Status::Superseded && r.decided_by.is_none()))
-    };
-    let found = history.iter().filter(open).max_by_key(|r| r.number)?;
-    Some(Drift { catalog: found.catalog_hash.clone(), tools: differing(&live.catalog, &found.catalog), since: found.created_at.clone() })
-}
-
-/// Gives a database that 0.1.0 wrote what this version relies on, before anything is served.
-pub async fn upgrade(db: &crate::db::Db) -> anyhow::Result<()> {
-    if !db.has_records().await? {
-        write_records(db).await?;
-        db.note_records().await?;
+/// This version keeps the watch current as it goes. A replica that runs 0.1.0 does not: it puts
+/// revisions live, and raises and replaces revisions from a check, without a word here. A database
+/// that only 0.1.0 wrote has no watch at all. So this reads off the revisions what such a replica
+/// did, and it is safe to repeat.
+fn brought_up(watch: &Watch, svc: &Service, history: &[Revision]) -> Watch {
+    let mut w = watch.clone();
+    let live = history.iter().find(|r| r.status == Status::Live);
+    // Another revision is live than the one the watch is about.
+    if w.live.as_deref() != live.map(|l| l.id.as_str()) {
+        match live {
+            Some(l) => settle_drift(&mut w, svc, l, history),
+            None => (w.drift, w.kept_over, w.live) = (None, None, None),
+        }
     }
-    Ok(())
+    if let Some(live) = live {
+        // A reviewer rejected the content that the record is about, since this revision went live.
+        let rejected =
+            |d: &Drift| history.iter().any(|r| r.status == Status::Rejected && r.catalog_hash == d.catalog && r.number > live.number);
+        if w.drift.as_ref().is_some_and(rejected) {
+            w.drift = None;
+        }
+        // A difference that 0.1.0 found and raised. It may have let go of it without a review too:
+        // when another revision replaced that one, 0.1.0 put the changed tools back into service.
+        let open = |r: &&Revision| {
+            r.number > w.seen
+                && r.number > live.number
+                && r.origin == "drift"
+                && (r.status == Status::Pending || (r.status == Status::Superseded && r.decided_by.is_none()))
+        };
+        if let Some(found) = history.iter().filter(open).max_by_key(|r| r.number) {
+            let kept = w.kept_over.as_ref().is_some_and(|k| k.catalog == found.catalog_hash);
+            let mut tools = differing(&live.catalog, &found.catalog);
+            match &mut w.drift {
+                _ if kept => {}
+                Some(d) if d.catalog == found.catalog_hash => {}
+                // Two differences, and only the next check can say which the source has now.
+                Some(d) => {
+                    tools.append(&mut d.tools);
+                    tools.sort_unstable();
+                    tools.dedup();
+                    (d.catalog, d.tools) = (found.catalog_hash.clone(), tools);
+                }
+                None => w.drift = Some(Drift { catalog: found.catalog_hash.clone(), tools, since: found.created_at.clone() }),
+            }
+        }
+    }
+    w.seen = w.seen.max(history.iter().map(|r| r.number).max().unwrap_or(0));
+    w
 }
 
-/// What the first start after 0.1.0 writes: who chose each service's source, and a record of each
-/// difference that a check found and nobody reviewed. It changes nothing that is already there.
-pub async fn write_records(db: &crate::db::Db) -> anyhow::Result<()> {
-    let services: Vec<Service> = db.list(Table::Services).await?;
-    let mut updates: Option<Vec<AuditRow>> = None;
+/// A service's watch, brought in line with the service and its revisions first. `true` says that
+/// this changed it.
+pub async fn watch_of(db: &crate::db::Db, svc: &Service, history: &[Revision]) -> anyhow::Result<(Watch, bool)> {
     let mut changed = false;
-    for s in &services {
-        let history = db.revisions(&s.id).await?;
-        let mut setters = None;
-        if s.kind == ServiceKind::Http && s.source_set_by.is_none() {
-            if updates.is_none() {
-                updates = Some(db.audit_of("service.update").await?);
-            }
-            setters = Some(source_setters(s, registrar(&history), updates.as_deref().unwrap_or_default()));
-        }
-        let difference = if s.drift.is_none() { unreviewed_at_upgrade(&history) } else { None };
-        if setters.is_none() && difference.is_none() {
-            continue;
-        }
-        if setters.as_ref().is_some_and(|who| who.is_empty()) {
-            tracing::warn!(service = %s.slug, "nobody is on record as having chosen this service's source, so two-person review cannot count that person");
-        }
-        db.modify(Table::Services, &s.id, |x: &mut Service| {
-            let (a, b) = (setters.is_some() && x.source_set_by.is_none(), difference.is_some() && x.drift.is_none());
-            if a {
-                x.source_set_by = setters.clone();
-            }
-            if b {
-                x.drift = difference.clone();
-            }
-            a || b
+    let mut w = db
+        .modify_watch(&svc.id, |w| {
+            let next = brought_up(w, svc, history);
+            let differs = next != *w;
+            *w = next;
+            changed |= differs;
+            differs
         })
         .await?;
+    // An address that a replica without a watch set, before the upgrade or beside this version.
+    if svc.kind == ServiceKind::Http && !svc.source_url.is_empty() && w.chosen(svc).is_none() {
+        let chosen = who_chose(db, svc, history, w.source.as_ref()).await?;
+        w = db
+            .modify_watch(&svc.id, |w| {
+                let missing = w.chosen(svc).is_none();
+                if missing {
+                    w.source = Some(chosen.clone());
+                }
+                missing
+            })
+            .await?;
         changed = true;
+    }
+    Ok((w, changed))
+}
+
+/// A service's watch for a request that is about to rely on it.
+pub async fn current(app: &App, svc: &Service, history: &[Revision]) -> anyhow::Result<Watch> {
+    let (w, changed) = watch_of(&app.db, svc, history).await?;
+    if changed {
+        app.commit().await?;
+    }
+    Ok(w)
+}
+
+/// Brings every watch in line with its service, where a replica without watches wrote since.
+///
+/// It runs before anything is served and before every reload of the configuration, so what 0.1.0
+/// left open counts from the first request, and what a 0.1.0 replica does during an upgrade counts
+/// as soon as this replica hears of it.
+pub async fn reconcile(db: &crate::db::Db) -> anyhow::Result<()> {
+    let services: Vec<Service> = db.list(Table::Services).await?;
+    let watches = db.watches().await?;
+    let tops = db.revision_tops().await?;
+    let mut changed = false;
+    for s in &services {
+        let w = watches.get(&s.id).cloned().unwrap_or_default();
+        let unnamed = s.kind == ServiceKind::Http && !s.source_url.is_empty() && w.chosen(s).is_none();
+        if tops.get(&s.id).copied().unwrap_or(0) > w.seen || w.live != s.live_revision || unnamed {
+            changed |= watch_of(db, s, &db.revisions(&s.id).await?).await?.1;
+        }
     }
     if changed {
         db.bump().await?;
@@ -226,17 +305,18 @@ async fn place(
         {
             return Ok((same.clone(), false));
         }
+        current(app, svc, &history).await?;
         // A waiting revision from a check is about to be replaced. What it found stays on record.
         if let Some(d) = waiting_difference(&history) {
-            let keep = |x: &mut Service| {
-                let kept = x.kept_over.as_ref().is_some_and(|k| k.catalog == d.catalog);
-                let missing = x.drift.is_none() && !kept && x.live_revision.as_deref() == live.map(|l| l.id.as_str());
+            let keep = |w: &mut Watch| {
+                let kept = w.kept_over.as_ref().is_some_and(|k| k.catalog == d.catalog);
+                let missing = w.drift.is_none() && !kept && w.live.as_deref() == live.map(|l| l.id.as_str());
                 if missing {
-                    x.drift = Some(d.clone());
+                    w.drift = Some(d.clone());
                 }
                 missing
             };
-            app.db.modify(Table::Services, &svc.id, keep).await?;
+            app.db.modify_watch(&svc.id, keep).await?;
         }
         let mut overrides = BTreeMap::new();
         if let Some(live) = live {
@@ -271,6 +351,13 @@ async fn place(
             note: note.into(),
         };
         if app.db.insert_revision(&r).await? {
+            // This revision is accounted for. One that the watch has not seen comes from a replica without watches.
+            let seen = |w: &mut Watch| {
+                let behind = w.seen < r.number;
+                w.seen = w.seen.max(r.number);
+                behind
+            };
+            app.db.modify_watch(&svc.id, seen).await?;
             app.commit().await?;
             return Ok((r, true));
         }
@@ -288,6 +375,10 @@ fn differing(live: &Catalog, found: &Catalog) -> Vec<String> {
 ///
 /// `asked_by` is the operator who asked for this check, if one did.
 pub async fn check_drift(app: &App, svc: &Service, asked_by: Option<&str>) -> anyhow::Result<DriftCheck> {
+    // A scheduled check got its copy of the service a while ago, with the source address it had then.
+    let Some(svc) = &app.db.get::<Service>(Table::Services, &svc.id).await? else {
+        anyhow::bail!("the service was deleted");
+    };
     let history = app.db.revisions(&svc.id).await?;
     let live = history.iter().find(|r| r.status == Status::Live);
     // What agents use is what has to be watched, whatever else is waiting for review. Before anything
@@ -296,6 +387,7 @@ pub async fn check_drift(app: &App, svc: &Service, asked_by: Option<&str>) -> an
         anyhow::bail!("there is no revision to compare with");
     };
     let done = |result: &str, message: String| DriftCheck { at: now(), result: result.into(), message };
+    current(app, svc, &history).await?;
     let catalog = match fetch(app, svc, &target.base_url).await {
         Ok((catalog, _)) => catalog,
         // Nothing was learned, so a recorded difference stays as it is.
@@ -307,22 +399,22 @@ pub async fn check_drift(app: &App, svc: &Service, asked_by: Option<&str>) -> an
         record_difference(app, svc, live, None).await?;
         return note_check(app, svc, done("unchanged", String::new())).await;
     }
-    // Reading the source can take a while, and a scheduled check got its copy of the service before
-    // that. What a reviewer decided in the meantime counts.
-    let Some(svc) = &app.db.get::<Service>(Table::Services, &svc.id).await? else {
-        anyhow::bail!("the service was deleted during the check");
-    };
-    // A reviewer decided against this content, by rejecting it or by keeping the live revision
-    // instead. It is not raised again.
-    let decided =
-        history.iter().filter(same).any(|r| r.status == Status::Rejected) || svc.kept_over.as_ref().is_some_and(|k| k.catalog == hash);
+    // Reading the source can take a while. What a reviewer decided in the meantime counts.
+    let watch = app.db.watch(&svc.id).await?;
+    // A reviewer decided against this content while this revision was live, by rejecting it or by
+    // keeping the live revision instead. It is not raised again. A decision from the time when
+    // another revision was live was about another difference, and says nothing here.
+    let since_live = |r: &&Revision| live.is_none_or(|l| r.number > l.number);
+    let rejected = history.iter().filter(same).filter(since_live).any(|r| r.status == Status::Rejected);
+    let kept = watch.kept_over.as_ref().is_some_and(|k| k.catalog == hash && live.is_some_and(|l| l.id == k.live));
+    let decided = rejected || kept;
     if decided {
         record_difference(app, svc, live, None).await?;
         return note_check(app, svc, done("changed", String::new())).await;
     }
     // The record comes before the revision. Whatever happens to the revision, or to the attempt to
     // store it, the changed tools are withheld from here on where the service asks for that.
-    let known = svc.drift.as_ref().filter(|d| d.catalog == hash);
+    let known = watch.drift.as_ref().filter(|d| d.catalog == hash);
     if let Some(l) = live {
         let since = known.map_or_else(now, |d| d.since.clone());
         let found = Drift { catalog: hash.clone(), tools: differing(&l.catalog, &catalog), since };
@@ -341,7 +433,7 @@ pub async fn check_drift(app: &App, svc: &Service, asked_by: Option<&str>) -> an
             format!("Revision {} is waiting for review and was left in place. The difference from the source is on record.", w.number)
         }
         _ => {
-            let mut authors = source_choosers(svc, &history, &target.base_url);
+            let mut authors = source_choosers(svc, &watch, &history, &target.base_url);
             authors.extend(asked_by.map(String::from));
             let (r, new) = place(app, svc, catalog, target.base_url.clone(), "drift", GATEWAY, "The source changed.", authors).await?;
             if new {
@@ -362,23 +454,23 @@ pub async fn check_drift(app: &App, svc: &Service, asked_by: Option<&str>) -> an
     note_check(app, svc, done("changed", message)).await
 }
 
-/// Sets or ends the service's record of an unreviewed difference from the live revision `live`.
+/// Sets or ends the record of an unreviewed difference between the source and the live revision `live`.
 ///
 /// `false` means the record is not what was asked for: another revision went live meanwhile, so
 /// the comparison was with the wrong one, or a reviewer has just decided to keep the live revision
 /// over this very content.
 async fn record_difference(app: &App, svc: &Service, live: Option<&Revision>, record: Option<Drift>) -> anyhow::Result<bool> {
     let (mut moved, mut stands) = (false, false);
-    // The service is changed as it is stored now, not as it was when the check began.
+    // The watch is changed as it is stored now, not as it was when the check began.
     app.db
-        .modify(Table::Services, &svc.id, |s: &mut Service| {
-            let still = s.live_revision.as_deref() == live.map(|l| l.id.as_str());
-            let kept = record.as_ref().is_some_and(|r| s.kept_over.as_ref().is_some_and(|k| k.catalog == r.catalog));
-            moved = still && !kept && s.drift != record;
+        .modify_watch(&svc.id, |w| {
+            let still = w.live.as_deref() == live.map(|l| l.id.as_str());
+            let kept = record.as_ref().is_some_and(|r| w.kept_over.as_ref().is_some_and(|k| k.catalog == r.catalog));
+            moved = still && !kept && w.drift != record;
             if moved {
-                s.drift = record.clone();
+                w.drift = record.clone();
             }
-            stands = s.drift == record;
+            stands = w.drift == record;
             moved
         })
         .await?;
@@ -398,18 +490,20 @@ async fn note_check(app: &App, svc: &Service, check: DriftCheck) -> anyhow::Resu
     Ok(check)
 }
 
-/// Updates the record of an unreviewed difference when a revision goes live.
+/// Makes a watch be about the revision that has gone live.
 ///
-/// It ends if the reviewer approved what the source says. It ends too when an MCP server at another
-/// address goes live, because the record was about the tools at the address that is no longer
-/// read. Otherwise the source still differs from what is now live, and the tools it differs in
-/// stay withheld.
-pub fn settle_drift(svc: &mut Service, approved: &Revision, history: &[Revision]) {
-    let Some(d) = &mut svc.drift else { return };
+/// A decision to keep the revision that was live before says nothing about this one, so it ends.
+/// The record of an unreviewed difference ends if the reviewer approved what the source says. It
+/// ends too when an MCP server at another address goes live, because the record was about the
+/// tools at the address that is no longer read. Otherwise the source still differs from what is
+/// now live, and the tools it differs in stay withheld.
+fn settle_drift(w: &mut Watch, svc: &Service, approved: &Revision, history: &[Revision]) {
+    (w.kept_over, w.live) = (None, Some(approved.id.clone()));
+    let Some(d) = &mut w.drift else { return };
     let found: Vec<&Revision> = history.iter().filter(|r| r.catalog_hash == d.catalog).collect();
     let here = found.iter().find(|r| r.base_url == approved.base_url);
     if d.catalog == approved.catalog_hash || (svc.kind == ServiceKind::Mcp && here.is_none() && !found.is_empty()) {
-        svc.drift = None;
+        w.drift = None;
     } else if let Some(found) = here.or(found.first()) {
         d.tools = differing(&approved.catalog, &found.catalog);
     }
@@ -485,34 +579,41 @@ mod tests {
         };
         let (now, then) = ("https://now.example/openapi.json", "https://then.example/openapi.json");
         let bob = || Some("operator:bob".to_string());
+        let names = |by: &[&str]| by.iter().map(|x| format!("operator:{x}")).collect::<Vec<_>>();
         // Nobody changed the service: whoever registered it chose the source.
-        assert_eq!(source_setters(&svc, bob(), &[]), ["operator:bob"]);
+        assert_eq!(source_setters(&svc, bob(), &[], None), (names(&["bob"]), true));
         // Every change shows today's address. The first may have set it, or only a setting. Both count.
         let log = [
             update("2026-12-27T10:00:00.000Z", "shop", "operator:ann", now),
             update("2026-12-28T10:00:00.000Z", "shop", "operator:cat", now),
         ];
-        assert_eq!(source_setters(&svc, bob(), &log), ["operator:ann", "operator:bob"]);
+        assert_eq!(source_setters(&svc, bob(), &log, None), (names(&["ann", "bob"]), true));
         // The log shows another address first: the change after it set today's, and nobody else did.
         let log = [
             update("2026-12-27T10:00:00.000Z", "shop", "operator:ann", then),
             update("2026-12-28T10:00:00.000Z", "shop", "operator:cat", now),
             update("2026-12-29T10:00:00.000Z", "shop", "operator:dan", now),
         ];
-        assert_eq!(source_setters(&svc, bob(), &log), ["operator:cat"]);
+        assert_eq!(source_setters(&svc, bob(), &log, None), (names(&["cat"]), true));
         // The log's last word is another address than the service has: it cannot say, so everyone counts.
         let log = [
             update("2026-12-27T10:00:00.000Z", "shop", "operator:ann", now),
             update("2026-12-28T10:00:00.000Z", "shop", "operator:cat", then),
         ];
-        assert_eq!(source_setters(&svc, bob(), &log), ["operator:ann", "operator:bob", "operator:cat"]);
+        assert_eq!(source_setters(&svc, bob(), &log, None), (names(&["ann", "bob", "cat"]), false));
         // Records of another service, and of one that had this name before, do not count.
         let log = [
             update("2026-12-27T10:00:00.000Z", "other", "operator:eve", now),
             update("2026-12-25T10:00:00.000Z", "shop", "operator:old", now),
         ];
-        assert_eq!(source_setters(&svc, bob(), &log), ["operator:bob"]);
+        assert_eq!(source_setters(&svc, bob(), &log, None), (names(&["bob"]), true));
         // Nothing to go by.
-        assert!(source_setters(&svc, None, &[]).is_empty());
+        assert_eq!(source_setters(&svc, None, &[], None), (vec![], true));
+        // The watch knows who chose an earlier address, so someone changed it since. While the log
+        // does not show that change, it cannot say who, and everyone it could have been counts.
+        let earlier = Chosen { url: then.into(), by: names(&["fay"]) };
+        assert_eq!(source_setters(&svc, bob(), &[], Some(&earlier)), (names(&["bob", "fay"]), false));
+        let log = [update("2026-12-27T10:00:00.000Z", "shop", "operator:ann", now)];
+        assert_eq!(source_setters(&svc, bob(), &log, Some(&earlier)), (names(&["ann", "bob"]), true));
     }
 }

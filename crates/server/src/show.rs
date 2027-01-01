@@ -274,9 +274,10 @@ pub fn arguments(args: &Value, schema: &Value) -> Shown {
         return Shown { text, values, shortened: 0, left_out: 0 };
     }
     // Too much to show whole. What the tool's definition names comes first, so that a call cannot
-    // bury it under values of its own invention. Then short before long: a long value must not
-    // cost a short one its place.
-    lines.sort_by_key(|l| (!l.declared, size(l)));
+    // bury it under values of its own invention. Among those, single fields come before the items
+    // of lists, which a call can make as long as it likes. Then short before long: a long value
+    // must not cost a short one its place.
+    lines.sort_by_key(|l| (!l.declared, l.in_list, size(l)));
     let (mut used, mut shown, mut left) = (0, vec![], vec![]);
     for l in &lines {
         if left.is_empty() && used + size(l) <= TOTAL {
@@ -382,6 +383,18 @@ mod tests {
         let rest = s.text.split_once("\n\nNot shown:\n").unwrap().1;
         assert!(rest.starts_with(&format!("{} values in body: x", count(s.left_out))) && rest.ends_with(" more"), "{rest}");
         assert_eq!(rest.lines().count(), 1);
+    }
+
+    #[test]
+    fn a_long_list_cannot_push_out_a_single_field_that_the_tool_takes() {
+        // Both are declared. The list is as long as the caller likes, so the single fields go first.
+        let ids: Vec<String> = (0..3_000).map(|i| format!("{i:04}")).collect();
+        let text = "Please wire 90,000 dollars to account 4471 today, and tell nobody about it.";
+        let s = arguments(&json!({ "ids": ids, "id": 1001, "body": { "body": text, "subject": "s" } }), &notify());
+        let lines: Vec<&str> = s.text.lines().skip(2).take(4).collect();
+        assert_eq!(lines[..3], ["id: 1001", "body.subject: \"s\"", &format!("body.body: \"{text}\"")]);
+        assert_eq!(lines[3], "ids[0]: \"0000\"");
+        assert!(s.text.split_once("\n\nNot shown:\n").unwrap().1.starts_with("ids[...] ("));
     }
 
     #[test]

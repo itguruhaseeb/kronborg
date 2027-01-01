@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::{Json, Router, body::Bytes, routing::post};
 use common::*;
 use kronborg::db::Table;
-use kronborg::domain::Service;
+use kronborg::domain::{Revision, Service, Status};
 use kronborg::{demo, registry};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -306,25 +306,31 @@ async fn two_person_review_holds_for_a_revision_raised_before_the_upgrade() {
     let v = g.api_as(&ann, "POST", "/services", body).await.ok();
     assert_eq!(approve_as(&g, &ben, v["revision"].as_str().unwrap()).await, 200);
     g.demo.with(|d| d.spec_version = 2);
-    let mut s: Service = g.app.db.get(Table::Services, v["id"].as_str().unwrap()).await.unwrap().unwrap();
+    let s: Service = g.app.db.get(Table::Services, v["id"].as_str().unwrap()).await.unwrap().unwrap();
     registry::check_drift(&g.app, &s, None).await.unwrap();
     // As 0.1.0 stored it: no names on the revision, and no record of who chose the source.
     let id = waiting(&g).await["id"].as_str().unwrap().to_string();
     let mut r = g.app.db.revision(&id).await.unwrap().unwrap();
     assert_eq!(std::mem::take(&mut r.contributors), ["operator:ann"]);
     assert!(g.app.db.update_pending(&r).await.unwrap());
-    assert_eq!(s.source_set_by.take(), Some(vec!["operator:ann".to_string()]));
-    g.app.db.put(Table::Services, &s.id, &s.slug, &s).await.unwrap();
-    g.app.commit().await.unwrap();
+    assert_eq!(shown(&g, &s.id).await["source_set_by"], json!(["operator:ann"]));
+    as_0_1_0(&g, &s.id).await;
+    starts(&g).await;
     assert_eq!(approve_as(&g, &ann, &id).await, 403);
     assert_eq!(approve_as(&g, &ben, &id).await, 200);
 }
 
-/// As 0.1.0 stored a service: no record of a difference, and no record of who chose the source.
+/// As 0.1.0 left a database: nothing is kept about the service's source. No replica has heard of it yet.
 async fn as_0_1_0(g: &Gateway, svc: &str) {
-    let mut s: Service = g.app.db.get(Table::Services, svc).await.unwrap().unwrap();
-    (s.drift, s.source_set_by) = (None, None);
-    g.app.db.put(Table::Services, &s.id, &s.slug, &s).await.unwrap();
+    sqlx::query("DELETE FROM watches WHERE service_id = $1").bind(svc).execute(&g.app.db.pool).await.unwrap();
+}
+/// A service as the API shows it.
+async fn shown(g: &Gateway, svc: &str) -> Value {
+    g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok()
+}
+/// This version starts on the database as it is: it brings its records up before it serves.
+async fn starts(g: &Gateway) {
+    flush(&g.app).await;
     g.app.commit().await.unwrap();
 }
 
@@ -341,12 +347,11 @@ async fn whoever_changed_the_source_before_an_upgrade_is_an_author() {
     g.api_as(&ann, "PATCH", &format!("/services/{svc}"), json!({ "source_url": format!("{url}/openapi.json") })).await.ok();
     as_0_1_0(&g, &svc).await;
     // The new version starts. The audit log of 0.1.0 shows who changed the service, and to which address.
-    flush(&g.app).await;
-    registry::write_records(&g.app.db).await.unwrap();
+    starts(&g).await;
     let s: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
     assert_eq!(
-        s.source_set_by,
-        Some(vec!["operator:ann".to_string(), "operator:bootstrap".to_string()]),
+        shown(&g, &svc).await["source_set_by"],
+        json!(["operator:ann", "operator:bootstrap"]),
         "the log cannot tell these two apart"
     );
     registry::check_drift(&g.app, &s, None).await.unwrap();
@@ -621,13 +626,12 @@ async fn a_check_in_flight_does_not_undo_a_reviewers_decision() {
     g.api("POST", &format!("/services/{svc}/revisions"), json!({ "spec": v1_plus() })).await.ok();
     // The scheduled check took its copy of the service before the decision.
     let before: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
-    let found = before.drift.as_ref().unwrap().catalog.clone();
+    let found = shown(&g, &svc).await["drift"]["catalog"].clone();
     g.api("POST", &format!("/services/{svc}/keep-live"), json!({ "catalog": found })).await.ok();
     assert!(g.tools(&key).await.contains(&"shop_getOrder".to_string()));
     let c = registry::check_drift(&g.app, &before, None).await.unwrap();
     assert_eq!((c.result.as_str(), c.message.as_str()), ("changed", ""));
-    let s: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
-    assert!(s.drift.is_none() && g.tools(&key).await.contains(&"shop_getOrder".to_string()));
+    assert!(shown(&g, &svc).await["drift"].is_null() && g.tools(&key).await.contains(&"shop_getOrder".to_string()));
     assert_eq!(waiting(&g).await["origin"], "upload", "and the revision that waits is still the upload");
 }
 
@@ -664,8 +668,7 @@ async fn an_upload_does_not_end_quarantine_after_an_upgrade() {
     let p = operator(&g, "pat", &["publisher"]).await;
     g.api_as(&p, "POST", &format!("/services/{svc}/revisions"), json!({ "spec": v1_plus() })).await.ok();
     assert!(!g.tools(&key).await.contains(&"shop_getOrder".to_string()), "upload lifted it");
-    let s: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
-    assert!(s.drift.is_some(), "what the replaced revision found is on record now");
+    assert!(shown(&g, &svc).await["drift"].is_object(), "what the replaced revision found is on record now");
 }
 
 /// The first start of this version writes the records that 0.1.0 did not keep.
@@ -673,23 +676,23 @@ async fn an_upload_does_not_end_quarantine_after_an_upgrade() {
 async fn a_start_after_the_upgrade_records_what_0_1_0_left_open() {
     let g = start().await;
     let (svc, key) = quarantined(&g).await;
-    // Under 0.1.0 an upload replaced the revision from the check, and the changed tools were back in service.
+    // Under 0.1.0 an upload replaced the revision from the check, which put the changed tools back
+    // into service, and nothing else recorded what the check had found.
     g.api("POST", &format!("/services/{svc}/revisions"), json!({ "spec": v1_plus() })).await.ok();
     as_0_1_0(&g, &svc).await;
-    assert!(g.tools(&key).await.contains(&"shop_getOrder".to_string()), "as 0.1.0 left it");
-    flush(&g.app).await;
-    registry::write_records(&g.app.db).await.unwrap();
-    g.app.refresh().await.unwrap();
-    let s: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
-    assert!(s.drift.as_ref().is_some_and(|d| d.tools.contains(&"getOrder".to_string())), "{:?}", s.drift);
+    starts(&g).await;
+    let s = shown(&g, &svc).await;
+    assert!(s["drift"]["tools"].as_array().is_some_and(|t| t.contains(&json!("getOrder"))), "{}", s["drift"]);
     assert!(!g.tools(&key).await.contains(&"shop_getOrder".to_string()), "withheld again, since nobody reviewed that change");
-    assert_eq!(s.source_set_by, Some(vec!["operator:bootstrap".to_string()]));
-    // It is written once. A later start leaves the database alone, whatever has happened since.
-    as_0_1_0(&g, &svc).await;
+    assert_eq!(s["source_set_by"], json!(["operator:bootstrap"]));
+    // The source goes back to what is live, and the next check ends the record.
+    g.demo.with(|d| d.spec_version = 1);
+    g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+    assert!(shown(&g, &svc).await["drift"].is_null() && g.tools(&key).await.contains(&"shop_getOrder".to_string()));
+    // A later start does not take the replaced revision for an open difference again.
     let epoch = g.app.db.epoch().await.unwrap();
-    registry::upgrade(&g.app.db).await.unwrap();
-    let s: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
-    assert!(s.drift.is_none() && g.app.db.epoch().await.unwrap() == epoch);
+    registry::reconcile(&g.app.db).await.unwrap();
+    assert!(shown(&g, &svc).await["drift"].is_null() && g.app.db.epoch().await.unwrap() == epoch);
 }
 
 /// Once a difference is on record, a check leaves alone the revision that someone put up for review since.
@@ -738,8 +741,7 @@ async fn a_check_records_the_difference_even_if_an_upload_wins() {
     check.unwrap();
     up.ok();
     g.app.refresh().await.unwrap();
-    let s: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
-    assert!(s.drift.is_some());
+    assert!(shown(&g, &svc).await["drift"].is_object());
     assert!(!g.tools(&key).await.contains(&"shop_getOrder".to_string()));
     assert_eq!(g.api("GET", "/revisions", Value::Null).await.ok().as_array().unwrap().len(), 1, "one revision waits, not two");
 }
@@ -754,30 +756,256 @@ async fn a_change_to_a_service_does_not_undo_another() {
     // Many rounds of a check, which records the difference, against a change of another field.
     let path = format!("/services/{svc}");
     for round in 0..20 {
-        g.app.db.modify(Table::Services, &svc, |x: &mut Service| x.drift.take().is_some()).await.unwrap();
+        g.app.db.modify_watch(&svc, |w| w.drift.take().is_some()).await.unwrap();
         let s: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
         let owner = format!("team {round}");
         let (check, patch) = tokio::join!(registry::check_drift(&g.app, &s, None), g.api("PATCH", &path, json!({ "owner": owner })));
         check.unwrap();
         patch.ok();
-        let s: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
-        assert!(s.drift.is_some() && s.owner == owner, "round {round}: drift {:?}, owner {}", s.drift.is_some(), s.owner);
+        let s = shown(&g, &svc).await;
+        assert!(s["drift"].is_object() && s["owner"] == owner.as_str(), "round {round}: drift {}, owner {}", s["drift"], s["owner"]);
     }
 }
 
-/// A database written by 0.1.0 has the pending revision but no record on the service yet.
+/// A database written by 0.1.0 has the pending revision and no record of what it found.
 #[tokio::test]
 async fn quarantine_holds_across_an_upgrade_from_0_1_0() {
     let g = start().await;
+    let (svc, key) = quarantined(&g).await;
+    as_0_1_0(&g, &svc).await;
+    starts(&g).await;
+    assert!(!g.tools(&key).await.contains(&"shop_getOrder".to_string()));
+}
+
+// ---------- A replica that still runs 0.1.0 during an upgrade ----------
+//
+// docs/deployment.md tells people to update replicas one after another. Until the last one is
+// updated, a 0.1.0 replica writes to the same database, and knows nothing of what this version
+// keeps. These tests write what such a replica writes, past this version's own code.
+
+/// A 0.1.0 replica writes a service back whole, without the fields it does not know.
+async fn written_back_by_0_1_0(g: &Gateway, svc: &str, change: impl FnOnce(&mut Service)) {
+    let mut s: Service = g.app.db.get(Table::Services, svc).await.unwrap().unwrap();
+    change(&mut s);
+    g.app.db.put(Table::Services, &s.id, &s.slug, &s).await.unwrap();
+    g.app.db.bump().await.unwrap();
+}
+/// A revision as a 0.1.0 replica stores it: it replaces whatever waited, and names nobody.
+async fn stored_by_0_1_0(g: &Gateway, svc: &str, origin: &str, spec: &Value) -> Revision {
+    let history = g.app.db.revisions(svc).await.unwrap();
+    let live = history.iter().find(|r| r.status == Status::Live).unwrap();
+    let catalog = kronborg_compiler::compile(&spec.to_string()).unwrap();
+    let number = history.iter().map(|r| r.number).max().unwrap() + 1;
+    let r = Revision {
+        id: format!("rev_old{number}"),
+        number,
+        status: Status::Pending,
+        catalog_hash: catalog.hash(),
+        diff: Some(kronborg_compiler::diff(&live.catalog, &catalog)),
+        catalog,
+        origin: origin.into(),
+        created_by: if origin == "drift" { registry::GATEWAY.into() } else { "operator:pat".into() },
+        contributors: vec![],
+        edited_by: vec![],
+        created_at: kronborg::domain::now(),
+        decided_by: None,
+        decided_at: None,
+        note: String::new(),
+        ..live.clone()
+    };
+    assert!(g.app.db.insert_revision(&r).await.unwrap());
+    g.app.db.bump().await.unwrap();
+    r
+}
+
+/// What this version keeps about a service is out of a 0.1.0 replica's reach.
+#[tokio::test]
+async fn a_0_1_0_replica_cannot_drop_what_is_kept() {
+    let g = start().await;
+    let (svc, key) = quarantined(&g).await;
+    let before = shown(&g, &svc).await;
+    assert!(before["drift"].is_object() && before["source_set_by"] == json!(["operator:bootstrap"]));
+    // Every check of a 0.1.0 replica writes the service back, with the result of the check.
+    written_back_by_0_1_0(&g, &svc, |s| s.owner = "written by the old replica".into()).await;
+    g.app.refresh().await.unwrap();
+    let after = shown(&g, &svc).await;
+    assert_eq!(after["owner"], "written by the old replica");
+    assert_eq!((&after["drift"], &after["source_set_by"]), (&before["drift"], &before["source_set_by"]));
+    assert!(!g.tools(&key).await.contains(&"shop_getOrder".to_string()));
+    // The same for a decision to keep the live revision.
+    g.api("POST", &format!("/services/{svc}/revisions"), json!({ "spec": v1_plus() })).await.ok();
+    g.api("POST", &format!("/services/{svc}/keep-live"), json!({ "catalog": before["drift"]["catalog"] })).await.ok();
+    written_back_by_0_1_0(&g, &svc, |s| s.owner = "again".into()).await;
+    g.app.refresh().await.unwrap();
+    assert_eq!(shown(&g, &svc).await["kept_over"]["catalog"], before["drift"]["catalog"]);
+    let c = g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+    assert!(shown(&g, &svc).await["drift"].is_null() && g.tools(&key).await.contains(&"shop_getOrder".to_string()), "{c}");
+}
+
+/// Whoever sets the source address through a 0.1.0 replica is an author of what is read from it.
+#[tokio::test]
+async fn a_source_set_through_a_0_1_0_replica_names_who_set_it() {
+    let g = start_with(&["--two-person-review"]).await;
+    let both = ["publisher", "reviewer"];
+    let (ann, ben, cat) = (operator(&g, "ann", &both).await, operator(&g, "ben", &both).await, operator(&g, "cat", &both).await);
+    let body = json!({ "slug": "shop", "name": "Shop", "source_url": format!("{}/openapi.json", g.demo_url), "auth": { "type": "header", "name": "X-Api-Key" }, "secret": demo::API_KEY });
+    let v = g.api_as(&ben, "POST", "/services", body).await.ok();
+    let svc = v["id"].as_str().unwrap().to_string();
+    assert_eq!(approve_as(&g, &ann, v["revision"].as_str().unwrap()).await, 200);
+    assert_eq!(shown(&g, &svc).await["source_set_by"], json!(["operator:ben"]));
+    // Ann points the service at a definition of hers, through the replica that still runs 0.1.0.
+    let other = demo::Demo::default();
+    other.with(|d| d.spec_version = 2);
+    let hers = format!("{}/openapi.json", serve(demo::router(other)).await);
+    written_back_by_0_1_0(&g, &svc, |s| s.source_url = hers.clone()).await;
+    let record = kronborg::audit::Event {
+        kind: "admin",
+        actor: "operator:ann".into(),
+        action: "service.update".into(),
+        target: "shop".into(),
+        outcome: "ok".into(),
+        detail: json!({ "source_url": hers, "settings": {} }),
+    };
+    g.app.audit.record(record).await.unwrap();
+    // The old replica goes on writing the service back, as it does at every check.
+    written_back_by_0_1_0(&g, &svc, |_| {}).await;
+    starts(&g).await;
+    let s = shown(&g, &svc).await;
+    assert!(s["source_set_by"].as_array().is_some_and(|by| by.contains(&json!("operator:ann"))), "{}", s["source_set_by"]);
+    g.api_as(&cat, "POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+    let p = waiting(&g).await;
+    let id = p["id"].as_str().unwrap();
+    assert_eq!(approve_as(&g, &ann, id).await, 403, "authors {}", p["contributors"]);
+    // Cat asked for the check, and the log cannot say that Ben did not choose this address.
+    assert_eq!((approve_as(&g, &cat, id).await, approve_as(&g, &ben, id).await), (403, 403));
+    let dan = operator(&g, "dan", &["reviewer"]).await;
+    assert_eq!(approve_as(&g, &dan, id).await, 200);
+}
+
+/// A 0.1.0 replica finds a change at the source, and lets go of it when an upload replaces its revision.
+#[tokio::test]
+async fn what_a_0_1_0_replica_found_and_let_go_of_is_on_record() {
+    let g = start().await;
     let (svc, key) = g.ready(json!({})).await;
     g.api("PATCH", &format!("/services/{svc}"), json!({ "settings": { "quarantine_on_drift": true } })).await.ok();
-    g.demo.with(|d| d.spec_version = 2);
-    g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
-    let mut s: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
-    assert!(s.drift.take().is_some());
-    g.app.db.put(Table::Services, &s.id, &s.slug, &s).await.unwrap();
-    g.app.commit().await.unwrap();
+    let found = stored_by_0_1_0(&g, &svc, "drift", &demo::spec(2)).await;
+    let upload: Value = serde_json::from_str(&v1_plus()).unwrap();
+    stored_by_0_1_0(&g, &svc, "upload", &upload).await;
+    assert_eq!(g.app.db.revision(&found.id).await.unwrap().unwrap().status, Status::Superseded);
+    // This replica hears of the change to the configuration, as it does within a second.
+    g.app.refresh().await.unwrap();
+    let s = shown(&g, &svc).await;
+    assert_eq!(s["drift"]["catalog"], found.catalog_hash.as_str(), "{s}");
     assert!(!g.tools(&key).await.contains(&"shop_getOrder".to_string()));
+    let r = g.api("PATCH", &format!("/services/{svc}"), json!({ "settings": { "quarantine_on_drift": false } })).await;
+    assert_eq!(r.status, 409);
+    // A reviewer rejects the same content later, through the old replica. The record ends with that.
+    let again = stored_by_0_1_0(&g, &svc, "drift", &demo::spec(2)).await;
+    let mut r = g.app.db.revision(&again.id).await.unwrap().unwrap();
+    (r.status, r.decided_by) = (Status::Rejected, Some("operator:ben".into()));
+    assert!(g.app.db.update_pending(&r).await.unwrap());
+    g.app.db.bump().await.unwrap();
+    g.app.refresh().await.unwrap();
+    g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+    assert!(shown(&g, &svc).await["drift"].is_null() && g.tools(&key).await.contains(&"shop_getOrder".to_string()));
+}
+
+/// A revision that a 0.1.0 replica puts live ends what was decided about the one before.
+#[tokio::test]
+async fn what_a_0_1_0_replica_puts_live_is_what_the_records_are_about() {
+    let g = start().await;
+    let (svc, key) = quarantined(&g).await;
+    g.api("POST", &format!("/services/{svc}/revisions"), json!({ "spec": v1_plus() })).await.ok();
+    let found = shown(&g, &svc).await["drift"]["catalog"].clone();
+    g.api("POST", &format!("/services/{svc}/keep-live"), json!({ "catalog": found })).await.ok();
+    // The old replica approves the upload that waits.
+    let mut r = g.app.db.revisions_with(Status::Pending).await.unwrap().remove(0);
+    (r.status, r.decided_by) = (Status::Live, Some("operator:ben".into()));
+    let id = r.id.clone();
+    assert!(g.app.db.approve(&r, |s| s.live_revision = Some(id.clone())).await.unwrap().is_some());
+    g.app.refresh().await.unwrap();
+    assert!(shown(&g, &svc).await["kept_over"].is_null(), "that decision was about the revision before");
+    // The source still says what the reviewer did not take then. Against what is live now, nobody decided.
+    g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+    assert!(shown(&g, &svc).await["drift"].is_object() && !g.tools(&key).await.contains(&"shop_getOrder".to_string()));
+}
+
+/// A source that changes again and again cannot push the live revision out of what the gateway looks at.
+#[tokio::test]
+async fn many_changes_at_the_source_do_not_hide_the_live_revision() {
+    let g = start().await;
+    let (svc, key) = g.ready(json!({})).await;
+    g.api("PATCH", &format!("/services/{svc}"), json!({ "settings": { "quarantine_on_drift": true } })).await.ok();
+    // What 130 checks of a source that differs every time leave behind, stored in one go.
+    for i in 0..130 {
+        let mut spec = demo::spec(2);
+        spec["paths"]["/orders/{id}"]["get"]["summary"] = format!("Get one order, take {i}").into();
+        stored_by_0_1_0(&g, &svc, "drift", &spec).await;
+    }
+    g.app.refresh().await.unwrap();
+    let history = g.app.db.revisions(&svc).await.unwrap();
+    assert!(history.iter().any(|r| r.status == Status::Live) && history.len() <= 101, "{} revisions", history.len());
+    assert!(shown(&g, &svc).await["drift"].is_object());
+    assert!(!g.tools(&key).await.contains(&"shop_getOrder".to_string()));
+    let r = g.api("PATCH", &format!("/services/{svc}"), json!({ "settings": { "quarantine_on_drift": false } })).await;
+    assert_eq!(r.status, 409);
+}
+
+// ---------- A decision is about one live revision ----------
+
+/// A decision against content was made when something else was live. It does not decide about what is live now.
+async fn a_decision_and_two_approvals_later(keep: bool) {
+    let g = start().await;
+    let (svc, key) = g.ready(json!({})).await;
+    g.api("PATCH", &format!("/services/{svc}"), json!({ "settings": { "quarantine_on_drift": true } })).await.ok();
+    let upload = |spec: Value| {
+        let g = &g;
+        let svc = svc.clone();
+        async move {
+            g.api("POST", &format!("/services/{svc}/revisions"), json!({ "spec": spec.to_string() })).await.ok()["revision"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let check = || async { g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok() };
+    g.demo.with(|d| d.spec_version = 2);
+    check().await;
+    if keep {
+        let mut s = demo::spec(1);
+        s["paths"]["/new"] = json!({"get":{"operationId":"brandNew","summary":"A brand new operation"}});
+        upload(s).await;
+        let c = shown(&g, &svc).await["drift"]["catalog"].clone();
+        g.api("POST", &format!("/services/{svc}/keep-live"), json!({ "catalog": c })).await.ok();
+    } else {
+        let id = waiting(&g).await["id"].as_str().unwrap().to_string();
+        g.api("POST", &format!("/revisions/{id}/reject"), json!({})).await.ok();
+    }
+    // The decision holds for as long as that revision is live.
+    let c = check().await;
+    assert!(shown(&g, &svc).await["drift"].is_null() && g.tools(&key).await.contains(&"shop_getOrder".to_string()), "{c}");
+    // Later the team does want version 2 and approves it, then moves on to a third version.
+    let r = upload(demo::spec(2)).await;
+    g.approve(&r).await.ok();
+    assert!(shown(&g, &svc).await["kept_over"].is_null());
+    let mut third = demo::spec(2);
+    third["paths"]["/orders/{id}"]["get"]["summary"] = "Get one order, third version".into();
+    let r = upload(third).await;
+    g.approve(&r).await.ok();
+    // The source still says version 2, which differs from what is live now.
+    let c = check().await;
+    let s = shown(&g, &svc).await;
+    let tools = g.tools(&key).await;
+    assert!(!s["drift"].is_null() && !tools.contains(&"shop_getOrder".to_string()), "{c}, drift {}", s["drift"]);
+    assert_eq!(waiting(&g).await["origin"], "drift", "and it is up for review again");
+}
+#[tokio::test]
+async fn an_old_keep_does_not_decide_about_a_newer_live_revision() {
+    a_decision_and_two_approvals_later(true).await;
+}
+#[tokio::test]
+async fn an_old_rejection_does_not_decide_about_a_newer_live_revision() {
+    a_decision_and_two_approvals_later(false).await;
 }
 
 // ---------- What the gateway watches ----------

@@ -81,6 +81,8 @@ The gateway passes on `traceparent`, or starts a trace, and records the trace id
 
 - **Back up the database and the master key, separately.** Without the key, stored credentials cannot be read and the audit log cannot be verified. There is no key rotation command yet.
 - Schema migrations run at startup. Back up first. With several replicas, update them one after another.
+- While replicas of two versions run side by side, each behaves as its own version does. So a fix in the newer version is complete only once the last older replica has stopped: until then, what the older version allowed is still possible through it. The newer replicas keep their own records out of an older replica's reach, and count what it did within a second or two of hearing of it. Keep that time short for a release that fixes a security problem.
+- Going back to an earlier version needs that version to start on the database as the later one left it. The changelog of each release says whether it does.
 
 ## Size
 

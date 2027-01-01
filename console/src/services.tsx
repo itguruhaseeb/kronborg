@@ -387,7 +387,7 @@ export function ServicePage({ id }: { id: string }) {
       {!s.drift && s.kept_over && s.last_check?.result === "changed" && (
         <p className="note">
           The source differs from the live revision. On {when(s.kept_over.at)}, {s.kept_over.by} decided to keep the live revision, so that content is not
-          put up for review again.
+          put up for review again while this revision is live.
         </p>
       )}
       {t && (
