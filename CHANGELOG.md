@@ -2,7 +2,9 @@
 
 This project follows [semantic versioning](https://semver.org). Before 1.0, a minor version can contain breaking changes, which are listed here.
 
-## Unreleased
+## 0.1.2, 2027-01-01
+
+The rest of what the review behind 0.1.1 found, and a console that can be used on a phone. Everyone should upgrade. Nothing has to be run, and the notes on upgrading are at the end of the list.
 
 - Sign-in with more than one issuer. Two issuers can give two people the same subject and two groups the same name, so with more than one issuer a name says which issuer it is from: `user:https://login.example.com#alice`. Access rules, limits, reviews and the audit log use that form. With one issuer nothing changes, and the long form works there too. Read the note on upgrading below the list.
   - A rule for a user or a group that names no issuer matches nobody once there are several. A new rule that can match nobody is refused (400). A stored one is listed for its server under `unmatched` with the reason, and the console marks the server as needing attention.
