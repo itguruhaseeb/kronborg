@@ -128,6 +128,8 @@ People who sign in through your identity provider are not in this list. They hav
 
 Agents were called consumers before 0.2. The management API still answers at `/api/consumers`, and a rule written as `consumer:<id>` still matches. The audit log names an agent's calls `consumer:<identifier>` as before, so that records from before and after the change read alike.
 
+Each agent has a page of its own in the console, reached from its name under **Agents**: owner and purpose, its state with **Pause…** and **Resume…**, its keys, the tools it may use on each MCP server and the models on each route, what it used of its model budget today, and its recent [runs](#runs). What it may use is worked out by the rules that serve its requests, so the page and the agent's own `tools/list` agree. Keys are made and revoked by an administrator, and runs are shown to auditors and approvers, as elsewhere.
+
 ## Access rules
 
 An MCP server has a list of rules. A caller gets a tool if any one rule allows it. No rule means no access.

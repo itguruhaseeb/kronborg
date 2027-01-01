@@ -474,7 +474,7 @@ export function Agents({ me }: { me: Me }) {
           key={c.id}
           title={
             <>
-              {c.name} <StatusOf agent={c} />
+              <a href={`#/agents/${c.id}`}>{c.name}</a> <StatusOf agent={c} />
             </>
           }
           note={about(c)}

@@ -113,6 +113,7 @@ pub fn router() -> Router<App> {
     Router::new()
         .merge(crate::models::admin_router())
         .merge(crate::runs::router())
+        .merge(crate::agent_page::router())
         .route("/session", post(sign_in).delete(sign_out))
         .route("/me", get(me))
         .route("/overview", get(overview))

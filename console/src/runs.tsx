@@ -11,7 +11,7 @@ interface Totals {
   waiting_for_approval: number;
 }
 
-interface RunRow {
+export interface RunRow {
   caller: string;
   by: "run" | "trace";
   id: string;
@@ -103,6 +103,50 @@ const HOW = (
   </>
 );
 
+/** Runs as rows: when each began, how long it took and what it used. */
+export function RunTable({ runs, withAgent }: { runs: RunRow[]; withAgent?: boolean }) {
+  return (
+    <div className="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Run</th>
+            {withAgent && <th>Agent</th>}
+            <th>Started</th>
+            <th className="n">Lasted</th>
+            <th className="n">Tool calls</th>
+            <th className="n">Model calls</th>
+            <th className="n">Tokens</th>
+            <th className="n">Cost</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {runs.map((r) => (
+            <tr key={`${r.caller} ${r.by} ${r.id}`}>
+              <td>
+                <a className="mono" href={link(r)}>
+                  {r.by === "trace" ? `trace ${r.id.slice(0, 8)}…` : r.id}
+                </a>
+              </td>
+              {withAgent && <td>{agent(r.caller)}</td>}
+              <td>{when(r.first)}</td>
+              <td className="n nowrap">{span(r)}</td>
+              <td className="n">{num(r.totals.tools)}</td>
+              <td className="n">{num(r.totals.models)}</td>
+              <td className="n">{r.totals.models ? num(r.totals.input_tokens + r.totals.output_tokens) : ""}</td>
+              <td className="n">{r.totals.cost_micro ? money(r.totals.cost_micro) : ""}</td>
+              <td className="wide">
+                <Numbers t={r.totals} />
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 function List() {
   const { data, error, reload } = useApi<RunList>("/runs");
   return (
@@ -123,44 +167,7 @@ function List() {
       )}
       {data && data.runs.length > 0 && (
         <Panel note={data.more_before ? `From the newest ${num(data.from_calls)} calls. A run that began before them shows in full on its own page.` : undefined}>
-          <div className="scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Run</th>
-                  <th>Agent</th>
-                  <th>Started</th>
-                  <th className="n">Lasted</th>
-                  <th className="n">Tool calls</th>
-                  <th className="n">Model calls</th>
-                  <th className="n">Tokens</th>
-                  <th className="n">Cost</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {data.runs.map((r) => (
-                  <tr key={`${r.caller} ${r.by} ${r.id}`}>
-                    <td>
-                      <a className="mono" href={link(r)}>
-                        {r.by === "trace" ? `trace ${r.id.slice(0, 8)}…` : r.id}
-                      </a>
-                    </td>
-                    <td>{agent(r.caller)}</td>
-                    <td>{when(r.first)}</td>
-                    <td className="n nowrap">{span(r)}</td>
-                    <td className="n">{num(r.totals.tools)}</td>
-                    <td className="n">{num(r.totals.models)}</td>
-                    <td className="n">{r.totals.models ? num(r.totals.input_tokens + r.totals.output_tokens) : ""}</td>
-                    <td className="n">{r.totals.cost_micro ? money(r.totals.cost_micro) : ""}</td>
-                    <td className="wide">
-                      <Numbers t={r.totals} />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <RunTable runs={data.runs} withAgent />
         </Panel>
       )}
       {data && data.outside.length > 0 && (

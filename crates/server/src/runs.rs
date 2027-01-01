@@ -30,6 +30,12 @@ const LOOSE: usize = 200;
 
 pub struct Fail(StatusCode, String);
 
+impl Fail {
+    pub fn new(status: StatusCode, message: &str) -> Self {
+        Self(status, message.into())
+    }
+}
+
 type Api = Result<Json<Value>, Fail>;
 
 impl IntoResponse for Fail {
@@ -288,6 +294,47 @@ async fn list(State(app): State<App>, op: Operator, Query(q): Query<ListQuery>) 
     // The window was full, so older calls exist. The next page starts before the oldest one read.
     let more = if rows.len() as i64 == WINDOW { rows.last().map(|r| format!("{},{},{}", r.at, r.chain, r.seq)) } else { None };
     Ok(Json(json!({ "runs": out, "outside": outside, "from_calls": rows.len(), "more_before": more })))
+}
+
+/// The newest runs of one caller and how many of its newest calls belong to no run, for the
+/// agent's own page. Read through the index by caller.
+pub async fn recent_of(app: &App, caller: &str, most: usize) -> anyhow::Result<Value> {
+    let rows = app.db.calls_of(caller, WINDOW).await?;
+    // A run's kind and id, and with them its first call, its last call and its numbers.
+    type Found = ((&'static str, String), (String, String, Sums));
+    let mut runs: Vec<Found> = vec![];
+    let mut outside = 0;
+    for r in &rows {
+        let Some((by, id)) = run_of(&r.detail) else {
+            outside += 1;
+            continue;
+        };
+        // Newest first, so a run's place is that of its newest call.
+        match runs.iter_mut().find(|(k, _)| k.0 == by && k.1 == id) {
+            Some((_, e)) => {
+                e.0 = r.at.clone();
+                e.2.add(r);
+            }
+            None => {
+                let mut sums = Sums::default();
+                sums.add(r);
+                runs.push(((by, id.to_string()), (r.at.clone(), r.at.clone(), sums)));
+            }
+        }
+    }
+    // What was decided about this caller's requests, so that none counts as waiting after its decision.
+    if let Some(oldest) = rows.last() {
+        for d in app.db.decisions_since(&oldest.at).await?.iter().filter(|d| d.detail["caller"].as_str() == Some(caller)) {
+            let by = if d.detail["run"].as_str().is_some_and(name_ok) { "run" } else { "trace" };
+            if let Some((_, e)) = runs.iter_mut().find(|(k, _)| k.0 == by && Some(k.1.as_str()) == d.detail[by].as_str()) {
+                e.2.add(d);
+            }
+        }
+    }
+    let total = runs.len();
+    let list: Vec<Value> =
+        runs.into_iter().take(most).map(|((by, id), (first, last, sums))| json!({ "caller": caller, "by": by, "id": id, "first": first, "last": last, "totals": sums.json() })).collect();
+    Ok(json!({ "runs": list, "more": total.saturating_sub(most), "outside": outside, "last_call": rows.first().map(|r| r.at.clone()) }))
 }
 
 #[derive(Deserialize)]

@@ -1,6 +1,7 @@
 import { StrictMode, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Audit, Operators } from "./access";
+import { AgentPage } from "./agent";
 import { Agents, AgentsPanel, StopBanner, StopButton, useFresh } from "./agents";
 import { Models } from "./models";
 import { type Me, type Overview, api } from "./api";
@@ -177,6 +178,7 @@ function App() {
     if (section === "runs") return <Runs key={path} path={path} />;
     if (id && section === "services") return <ServicePage key={id} id={id} me={me} />;
     if (id && section === "revisions") return <RevisionPage key={id} id={id} me={me} />;
+    if (id && section === "agents") return <AgentPage key={id} id={id} me={me} />;
     if (id && section === "servers") return <ServerPage key={id} slug={id} me={me} />;
     if (section === "services") return <Services />;
     if (section === "reviews") return <Reviews />;
