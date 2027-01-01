@@ -4,7 +4,8 @@
 //
 // First, by the API: no server of the sample data needs attention. Then, on every page, at every
 // size: no script errors, no warning about the sample data, and the page is not wider than the
-// screen. A bar that holds a decision is on the screen without scrolling. On the phone, nothing has
+// screen. On the way it pauses an agent from the Overview in at most three clicks, stops all agent
+// traffic and resumes both, so that those pages are looked at as well and nothing is left stopped. A bar that holds a decision is on the screen without scrolling. On the phone, nothing has
 // to be scrolled sideways to be read, a table included, and no name is broken in the middle of a
 // word while there is room for it. On the desktop, the Tab key reaches every control, each shows
 // where the focus is, and nothing can be clicked that the keyboard cannot reach.
@@ -21,14 +22,14 @@ const CONTROLS = "a[href], button:not([disabled]), input:not([disabled]), select
 const problems = [];
 let views = 0;
 
-/** What is wrong with the page as it is shown now, in words. */
-async function look(page, where, keyboard) {
+/** What is wrong with the page as it is shown now, in words. `stopped` says that the walk has paused or stopped something, so the page says so in red. */
+async function look(page, where, keyboard, stopped = false) {
   views += 1;
-  const found = await page.evaluate(({ controls, phone }) => {
+  const found = await page.evaluate(({ controls, phone, stopped }) => {
     const out = [];
     if (phone) {
       // A part that scrolls sideways keeps the page narrow and hides what is in it all the same.
-      for (const e of document.querySelectorAll("main *, nav *, dialog *")) {
+      for (const e of document.querySelectorAll("main *, nav *, dialog *, .banner *")) {
         const how = getComputedStyle(e).overflowX;
         if ((how === "auto" || how === "scroll") && e.scrollWidth > e.clientWidth + 1) {
           const inside = e.querySelector("table") ? "a table" : `<${e.tagName.toLowerCase()} class="${e.className}">`;
@@ -63,7 +64,7 @@ async function look(page, where, keyboard) {
     }
     const shown = (e) => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
     // The sample data is in order, so a first visitor must not meet a warning about it.
-    for (const e of document.querySelectorAll("main .notice.bad, main .badge.bad")) {
+    for (const e of stopped ? [] : document.querySelectorAll("main .notice.bad, main .badge.bad")) {
       const says = (e.textContent ?? "").trim();
       if (shown(e) && (e.matches(".notice") || /attention/.test(says))) out.push(`the sample data is marked as faulty: ${says.slice(0, 80)}`);
     }
@@ -80,7 +81,7 @@ async function look(page, where, keyboard) {
       }
     }
     return out;
-  }, { controls: CONTROLS, phone: !keyboard });
+  }, { controls: CONTROLS, phone: !keyboard, stopped });
   for (const f of found) problems.push(`${where}: ${f}`);
   if (!keyboard) return;
 
@@ -134,6 +135,9 @@ else {
     if (faults.length) problems.push(`the sample server "${s.name}" needs attention: ${faults.join("; ")}`);
   }
 }
+/** What is paused or stopped on the gateway, in words. The sample data has nothing, and the walk leaves nothing. */
+const stops = async () => (await (await fetch(`${url}/api/pauses`, { headers: { authorization: `Bearer ${token}` } })).json()).map((p) => p.subject);
+if ((await stops()).length) problems.push(`the sample data has something paused or stopped before the walk: ${(await stops()).join(", ")}`);
 
 const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL });
 const phone = { ...devices["iPhone 13"], defaultBrowserType: undefined };
@@ -186,9 +190,15 @@ for (const [size, options, keyboard, larger] of sizes) {
     await settled(path);
     if ((await page.locator(shows).count()) === 0) problems.push(`${size}, ${path}: the page was opened and never showed its content (${shows})`);
   };
-  const seen = async (name) => {
+  const seen = async (name, stopped = false) => {
     await settled(name);
-    await look(page, `${size}, ${name}`, keyboard);
+    await look(page, `${size}, ${name}`, keyboard, stopped);
+  };
+  /** Fills the fields of the open dialog in their order and sends it. The fields are filled without a click: the count of clicks is kept apart. */
+  const answer = async (...values) => {
+    for (const [i, v] of values.entries()) await page.locator("dialog[open] input").nth(i).fill(v);
+    await page.click("dialog[open] button[type=submit]");
+    await page.waitForSelector("dialog[open]", { state: "detached" });
   };
 
   // Signing in, with the keyboard alone.
@@ -230,8 +240,63 @@ for (const [size, options, keyboard, larger] of sizes) {
   await seen("servers");
   await open("servers/support");
   await seen("a server");
-  await open("consumers");
-  await seen("consumers");
+
+  // Agents, and the controls that stop them. Every step is undone, so that the next size starts from the same data.
+  await open("");
+  await page.click("main .panel:has(h2:text-is('Agents')) button:has-text('Pause')");
+  await page.waitForSelector("dialog[open]");
+  // From the Overview, pausing an agent takes at most three clicks: this one, and the one that sends
+  // the dialog. That holds only if the reason can be typed without a click of its own.
+  if (!(await page.evaluate(() => document.activeElement?.matches("dialog[open] input") ?? false))) {
+    problems.push(`${size}: the dialog that pauses an agent does not open with the focus in the reason, so pausing from the Overview takes a click more`);
+  }
+  await seen("pause an agent");
+  await answer("The console check pauses it for a moment");
+  await page.waitForSelector("main .badge:has-text('paused')");
+  await seen("overview, an agent paused");
+  // The page was called Consumers at first, and a link to it still leads to the agents.
+  await open("consumers", "main .panel table");
+  if ((await page.textContent("main h1")) !== "Agents") problems.push(`${size}: the old address #/consumers does not show the agents`);
+  await open("agents", "main .panel table");
+  if ((await page.locator("main .notice:has-text('Paused by')").count()) !== 1) problems.push(`${size}, agents: the page does not say who paused the agent and why`);
+  await seen("agents, one paused", true);
+
+  await page.click("main button:has-text('Stop all agents')");
+  await page.waitForSelector("dialog[open]");
+  await settled("stop everything");
+  if ((await page.locator("dialog[open] [data-at-upstream]:not([data-at-upstream=''])").count()) !== 1) {
+    problems.push(`${size}: the dialog that stops everything does not say how many calls are at upstream APIs`);
+  }
+  await page.locator("dialog[open] input").nth(0).fill("The console check stops everything for a moment");
+  if (!(await page.locator("dialog[open] button[type=submit]").isDisabled())) problems.push(`${size}: everything can be stopped without typing the words that confirm it`);
+  await seen("stop everything", true);
+  await answer("The console check stops everything for a moment", "stop everything");
+  await page.waitForSelector(".banner");
+  await seen("agents, all stopped", true);
+  // The banner is on every page while the stop is on.
+  await open("services");
+  if ((await page.locator(".banner").count()) !== 1) problems.push(`${size}, services: no banner says that all agent traffic is stopped`);
+  await seen("services, all stopped");
+  await page.click(".banner button");
+  await page.waitForSelector("dialog[open]");
+  await seen("resume everything");
+  await answer("The console check is over");
+  await page.waitForSelector(".banner", { state: "detached" });
+
+  await open("agents", "main .panel table");
+  await page.click("main button:has-text('Resume')");
+  await page.waitForSelector("dialog[open]");
+  await seen("resume an agent", true);
+  await answer("The console check is over");
+  await page.waitForSelector("main .badge:has-text('paused')", { state: "detached" });
+  await seen("agents");
+  await page.click("text=Add an agent");
+  await page.waitForSelector("dialog[open]");
+  await seen("add an agent");
+  await page.keyboard.press("Escape");
+  const left = await stops();
+  if (left.length) problems.push(`${size}: the walk left something paused or stopped: ${left.join(", ")}`);
+
   await open("operators");
   await seen("operators");
   await open("audit");

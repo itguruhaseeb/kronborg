@@ -54,6 +54,13 @@ nav footer { margin-top: auto; padding: 0 0.7rem; display: grid; gap: 0.15rem; j
 nav footer button { margin: 0.2rem 0 0.5rem -0.5rem; }
 .brand { display: flex; align-items: center; gap: 0.6rem; padding: 0 0.7rem; font: 600 1.3rem/1 var(--display); letter-spacing: -0.01em; color: var(--ink); text-decoration: none; }
 
+.content { min-width: 0; }
+/* Shown on every page while all agent traffic is stopped. White on this red is 6.4 to 1 in the light scheme and 5.0 to 1 in the dark one. */
+.banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; padding: 0.7rem clamp(1rem, 3vw, 2.5rem); background: light-dark(#b62324, #c93c3d); color: #fff; }
+.banner p { overflow-wrap: anywhere; }
+.banner small { color: inherit; }
+.banner button { background: #fff; color: #7d1416; border-color: transparent; font-weight: 550; }
+.banner :focus-visible { outline-color: #fff; }
 main { padding: 1.75rem clamp(1rem, 3vw, 2.5rem) 4rem; display: grid; gap: 1.25rem; align-content: start; max-width: 1240px; width: 100%; }
 main > form { display: grid; gap: 1.25rem; }
 main > .danger, main > .confirm { justify-self: start; }
@@ -228,6 +235,10 @@ dialog footer .note { margin-right: auto; font-size: 0.88rem; }
   table.fits .nowrap { white-space: normal; }
   .panel > table:first-child > tbody > tr:first-child, .panel > .scroll:first-child > table > tbody > tr:first-child { border-top: 0; }
   tr.open { background: var(--page); }
+
+  /* What a change waits for and its date stand side by side while there is room, and one under the other when there is not. */
+  table.waiting > tbody > tr { display: flex; flex-wrap: wrap; justify-content: space-between; }
+  table.waiting > tbody > tr > td:first-child { flex: 0 0 100%; }
 
   /* The switch of a tool stands beside its name, not above it. */
   table.tools > tbody > tr:not(.open) { position: relative; padding-left: 2.9rem; }

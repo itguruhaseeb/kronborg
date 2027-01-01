@@ -1,6 +1,6 @@
 export type Risk = "read" | "write" | "destructive";
 export type DataClass = "credential" | "financial" | "personal";
-export type Role = "admin" | "publisher" | "reviewer" | "auditor";
+export type Role = "admin" | "approver" | "publisher" | "reviewer" | "auditor";
 
 export type Auth =
   | { type: "none" | "bearer" | "basic" }
@@ -195,15 +195,44 @@ export interface Key {
   revoked_at: string | null;
   active: boolean;
 }
-export interface Consumer {
+/** A stop that an operator put on one agent, on one person, or on all agent traffic. */
+export interface Pause {
+  subject: string;
+  by: string;
+  at: string;
+  reason: string;
+}
+/** An agent or application that connects with a key. The API called it a consumer at first, and still answers to that. */
+export interface Agent {
   id: string;
   slug: string;
   name: string;
   owner: string;
+  purpose?: string;
   disabled: boolean;
   daily_quota: number;
   created_at: string;
   keys: Key[];
+  status: "active" | "paused";
+  paused_by?: string;
+  paused_at?: string;
+  pause_reason?: string;
+  last_seen: string | null;
+  /** Its calls that are at an upstream API right now. A pause does not take these back. */
+  at_upstream: number;
+}
+export type Consumer = Agent;
+/** Whether all agent traffic is stopped, and what a stop would not take back. */
+export interface StopState {
+  stop: Pause | null;
+  paused: number;
+  at_upstream: number;
+  current: boolean;
+}
+export interface PauseRow extends Pause {
+  kind: "agent" | "user" | "everything";
+  agent: { id: string; slug: string; name: string } | null;
+  at_upstream: number;
 }
 export type OperatorRow = Key & { roles: Role[] };
 export interface AuditRow {
@@ -224,6 +253,9 @@ export interface Overview {
   servers: number;
   tools: number;
   consumers: number;
+  agents: number;
+  paused: number;
+  stop: Pause | null;
   pending: { id: string; number: number; origin: string; created_at: string; created_by: string; service: string; tools: number }[];
   hours: { hour: string; outcome: string; calls: number }[];
   top_tools: { tool: string; calls: number }[];

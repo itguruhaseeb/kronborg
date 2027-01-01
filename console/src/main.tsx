@@ -1,6 +1,7 @@
 import { StrictMode, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Audit, Consumers, Operators } from "./access";
+import { Audit, Operators } from "./access";
+import { Agents, AgentsPanel, StopBanner, StopButton, useFresh } from "./agents";
 import { type Me, type Overview, api } from "./api";
 import { CallsChart } from "./chart";
 import { RevisionPage, Reviews } from "./review";
@@ -37,7 +38,8 @@ function SignIn({ onDone }: { onDone: () => void }) {
 }
 
 function Home({ me }: { me: Me }) {
-  const { data: o, error } = useApi<Overview>("/overview");
+  const { data: o, error, reload } = useApi<Overview>("/overview");
+  useFresh(reload);
   if (!o) return <Page title="Overview"><Problem text={error} /></Page>;
   const calls = o.hours.reduce((a, h) => a + h.calls, 0);
   const max = Math.max(...o.top_tools.map((t) => t.calls), 1);
@@ -45,10 +47,10 @@ function Home({ me }: { me: Me }) {
     { done: o.services > 0, text: "Register a service", href: "#/services" },
     { done: o.live_services > 0, text: "Approve its tools", href: "#/reviews" },
     { done: o.servers > 0, text: "Publish an MCP server", href: "#/servers" },
-    { done: o.consumers > 0 || me.issuers.length > 0, text: "Give an agent a key", href: "#/consumers" },
+    { done: o.agents > 0 || me.issuers.length > 0, text: "Give an agent a key", href: "#/agents" },
   ];
   return (
-    <Page title="Overview">
+    <Page title="Overview" actions={<StopButton me={me} />}>
       {steps.some((s) => !s.done) && (
         <Panel title="Get an agent connected">
           <ol className="steps">
@@ -74,9 +76,9 @@ function Home({ me }: { me: Me }) {
           </small>
         </div>
         <div>
-          <span>Consumers</span>
-          <b>{num(o.consumers)}</b>
-          <small>with their own keys</small>
+          <span>Agents</span>
+          <b>{num(o.agents)}</b>
+          <small>{o.stop ? "all stopped" : o.paused > 0 ? `${num(o.paused)} paused` : "with their own keys"}</small>
         </div>
         <div>
           <span>Calls, last 24 hours</span>
@@ -86,7 +88,7 @@ function Home({ me }: { me: Me }) {
       </div>
       {o.pending.length > 0 && (
         <Panel title="Waiting for review">
-          <table>
+          <table className="waiting">
             <tbody>
               {o.pending.map((p) => (
                 <tr key={p.id}>
@@ -105,6 +107,7 @@ function Home({ me }: { me: Me }) {
           </table>
         </Panel>
       )}
+      <AgentsPanel me={me} />
       <Panel title="Tool calls per hour">
         <CallsChart hours={o.hours} />
       </Panel>
@@ -136,7 +139,7 @@ const NAV: [string, string, string[]][] = [
   ["services", "Services", []],
   ["reviews", "Reviews", []],
   ["servers", "MCP servers", []],
-  ["consumers", "Consumers", []],
+  ["agents", "Agents", []],
   ["audit", "Audit log", ["auditor"]],
   ["operators", "Operators", ["none"]],
 ];
@@ -173,13 +176,14 @@ function App() {
     if (section === "services") return <Services />;
     if (section === "reviews") return <Reviews />;
     if (section === "servers") return <Servers />;
-    if (section === "consumers") return <Consumers />;
+    // The page was called Consumers at first, and old links still lead here.
+    if (section === "agents" || section === "consumers") return <Agents me={me} />;
     if (section === "operators") return <Operators />;
     // A link can carry the words to search for, as in #/audit/service.credential.
     if (section === "audit") return <Audit key={id ?? ""} search={decodeURIComponent(id ?? "")} />;
     return <Home me={me} />;
   };
-  const current = section === "revisions" ? "reviews" : section;
+  const current = section === "revisions" ? "reviews" : section === "consumers" ? "agents" : section;
   return (
     <div className="shell">
       <nav>
@@ -212,7 +216,10 @@ function App() {
           <small>Version {me.version}</small>
         </footer>
       </nav>
-      {page()}
+      <div className="content">
+        <StopBanner me={me} />
+        {page()}
+      </div>
     </div>
   );
 }

@@ -269,7 +269,8 @@ function Editor({
                     <div className="pair">
                       <select
                         aria-label="Caller"
-                        value={custom(a.subject) ? `${a.subject.split(":")[0]}:` : a.subject}
+                        // A rule may name an agent as agent:<id> or, as at first, consumer:<id>. Both are the same agent.
+                        value={custom(a.subject) ? `${a.subject.split(":")[0]}:` : a.subject.replace(/^agent:/, "consumer:")}
                         onChange={(e) =>
                           set({
                             access: at(
@@ -282,7 +283,7 @@ function Editor({
                           })
                         }
                       >
-                        <optgroup label="Consumers with a key">
+                        <optgroup label="Agents with a key">
                           {consumers.map((c) => (
                             <option key={c.id} value={`consumer:${c.id}`}>
                               {c.name}
@@ -468,7 +469,7 @@ export function ServerPage({ slug, me }: { slug: string; me: Me }) {
           <select aria-label="View as" value={as} onChange={(e) => setAs(e.target.value)}>
             <option value="">View as…</option>
             {consumers.map((c) => (
-              <option key={c.id} value={`consumer:${c.id},authenticated,public`}>
+              <option key={c.id} value={`agent:${c.id},consumer:${c.id},authenticated,public`}>
                 {c.name}
               </option>
             ))}

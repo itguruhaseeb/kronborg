@@ -1,174 +1,10 @@
 import { useState } from "react";
-import { type AuditRow, type Consumer, type OperatorRow, type Role, api } from "./api";
-import { Badge, Confirm, Empty, Field, Modal, Page, Panel, Problem, Secret, num, slugify, useAction, useApi, when } from "./ui";
-
-export function Consumers() {
-  const { data, error, reload } = useApi<Consumer[]>("/consumers");
-  const [edit, setEdit] = useState<Partial<Consumer> | null>(null);
-  const [keyFor, setKeyFor] = useState<Consumer | null>(null);
-  const [days, setDays] = useState("90");
-  const [label, setLabel] = useState("");
-  const [token, setToken] = useState("");
-  const act = useAction();
-  return (
-    <Page
-      title="Consumers"
-      note="Agents and applications that connect with a key. People can sign in through your identity provider instead."
-      actions={
-        <button type="button" className="primary" onClick={() => setEdit({ name: "", owner: "", daily_quota: 0 })}>
-          Add a consumer
-        </button>
-      }
-    >
-      <Problem text={error || act.error} />
-      {data?.length === 0 && <Empty><p>No consumers yet. Add one for each agent or application, so its calls can be told apart and cut off alone.</p></Empty>}
-      {data?.map((c) => (
-        <Panel
-          key={c.id}
-          title={
-            <>
-              {c.name} {c.disabled && <Badge tone="bad">disabled</Badge>}
-            </>
-          }
-          note={`${c.owner ? `${c.owner}. ` : ""}${c.daily_quota ? `Up to ${num(c.daily_quota)} calls a day.` : "No daily limit."}`}
-          actions={
-            <>
-              <button type="button" className="quiet" onClick={() => setEdit(c)}>
-                Edit
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setLabel("");
-                  setKeyFor(c);
-                }}
-              >
-                Create a key
-              </button>
-            </>
-          }
-        >
-          {c.keys.length > 0 && (
-            <div className="scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Key</th>
-                    <th>State</th>
-                    <th>Created</th>
-                    <th>Expires</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {c.keys.map((k) => (
-                    <tr key={k.id} className={k.active ? "" : "off"}>
-                      <td>
-                        {k.name}
-                        <small className="mono">{k.hint}</small>
-                      </td>
-                      <td>{k.active ? <Badge tone="good">active</Badge> : <Badge>{k.revoked_at ? "revoked" : "expired"}</Badge>}</td>
-                      <td>{when(k.created_at)}</td>
-                      <td>{when(k.expires_at)}</td>
-                      <td className="n">
-                        {k.active && (
-                          <Confirm
-                            label="Revoke"
-                            sure="Stops working at once."
-                            onYes={async () => {
-                              await api("DELETE", `/credentials/${k.id}`);
-                              await reload();
-                            }}
-                          />
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </Panel>
-      ))}
-      {edit && (
-        <Modal title={edit.id ? "Edit consumer" : "Add a consumer"} onClose={() => setEdit(null)}>
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              const { keys: _k, ...c } = edit;
-              const body = { ...c, slug: c.slug || slugify(c.name ?? "") };
-              if (await act.run(() => (edit.id ? api("PUT", `/consumers/${edit.id}`, body) : api("POST", "/consumers", body)))) {
-                setEdit(null);
-                await reload();
-              }
-            }}
-          >
-            <Field label="Name">
-              <input value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} placeholder="Support copilot" required autoFocus />
-            </Field>
-            <Field label="Owner">
-              <input value={edit.owner} onChange={(e) => setEdit({ ...edit, owner: e.target.value })} />
-            </Field>
-            <Field label="Calls per day" hint="0 means no limit.">
-              <input type="number" min={0} value={edit.daily_quota} onChange={(e) => setEdit({ ...edit, daily_quota: Number(e.target.value) })} />
-            </Field>
-            {edit.id && (
-              <label className="check">
-                <input type="checkbox" checked={edit.disabled} onChange={(e) => setEdit({ ...edit, disabled: e.target.checked })} />
-                <span>Refuse all its keys for now</span>
-              </label>
-            )}
-            <Problem text={act.error} />
-            <footer>
-              <button type="submit" className="primary" disabled={act.busy}>
-                Save
-              </button>
-            </footer>
-          </form>
-        </Modal>
-      )}
-      {keyFor && (
-        <Modal title={`New key for ${keyFor.name}`} onClose={() => setKeyFor(null)}>
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              const ok = await act.run(async () => {
-                const r = await api<{ token: string }>("POST", `/consumers/${keyFor.id}/keys`, { name: label, expires_days: days ? Number(days) : null });
-                setToken(r.token);
-              });
-              if (ok) {
-                setKeyFor(null);
-                await reload();
-              }
-            }}
-          >
-            <Field label="Label">
-              <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="production" required autoFocus />
-            </Field>
-            <Field label="Expires">
-              <select value={days} onChange={(e) => setDays(e.target.value)}>
-                <option value="30">In 30 days</option>
-                <option value="90">In 90 days</option>
-                <option value="365">In a year</option>
-                <option value="">Never</option>
-              </select>
-            </Field>
-            <Problem text={act.error} />
-            <footer>
-              <button type="submit" className="primary" disabled={act.busy}>
-                Create key
-              </button>
-            </footer>
-          </form>
-        </Modal>
-      )}
-      {token && <Secret token={token} what="Your new key" onClose={() => setToken("")} />}
-    </Page>
-  );
-}
+import { type AuditRow, type OperatorRow, type Role, api } from "./api";
+import { Badge, Confirm, Field, Modal, Page, Panel, Problem, Secret, num, useAction, useApi, when } from "./ui";
 
 const ROLES: [Role, string][] = [
   ["admin", "Does everything, including servers, access and operators"],
+  ["approver", "Pauses agents and stops all agent traffic"],
   ["publisher", "Registers services and submits changes"],
   ["reviewer", "Approves and rejects changes"],
   ["auditor", "Reads the audit log"],
@@ -281,7 +117,7 @@ export function Operators() {
   );
 }
 
-const tone = (o: string) => (o === "ok" ? "good" : o === "denied" || o === "unknown_tool" || o === "declined" ? "bad" : o.startsWith("confirmation_") ? "plain" : "warn");
+const tone = (o: string) => (o === "ok" ? "good" : o === "denied" || o === "unknown_tool" || o === "declined" || o === "paused" ? "bad" : o.startsWith("confirmation_") ? "plain" : "warn");
 
 export function Audit({ search = "" }: { search?: string }) {
   const [kind, setKind] = useState("");

@@ -166,6 +166,9 @@ export function Modal({ title, onClose, children, wide }: { title: string; onClo
   useEffect(() => {
     const d = ref.current;
     d?.showModal();
+    // A dialog opens with the focus on its first control, which is the button that closes it.
+    // Typing is to start at once, so the first field takes the focus when there is one.
+    d?.querySelector<HTMLElement>("input:not([type='checkbox']), select, textarea")?.focus();
     return () => d?.close();
   }, []);
   return (
