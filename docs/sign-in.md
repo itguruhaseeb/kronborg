@@ -59,6 +59,8 @@ An operator token does not end when its holder leaves the company. Once people s
 
 Switching them off is only possible from a console session that came through the provider, as an administrator. That shows the provider sign-in works for an administrator before tokens stop working, so nobody locks the company out. Switching them on again takes any administrator, the first administrator's token included.
 
+Switch them off only once every replica runs a version with this setting. A replica of an earlier version does not know it and goes on taking operator tokens.
+
 If you revoked the first administrator's token earlier, as the quick start suggests, there is no token left once they are off: the way back is then an administrator who signs in through the provider.
 
 ## Keycloak
