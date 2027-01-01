@@ -56,7 +56,7 @@ async fn uses(State(app): State<App>, op: Operator, Path(id): Path<String>) -> R
             s.server.access.iter().map(|r| r.subject.as_str()).filter(|r| caller.subjects.iter().any(|c| c == r)).collect();
         let through: Vec<&str> =
             through.into_iter().map(|r| if r.starts_with("agent:") || r.starts_with("consumer:") { "by name" } else { r }).collect();
-        servers.push(json!({ "slug": s.server.slug, "name": s.server.name, "enabled": s.server.enabled, "of": s.tools.len(), "through": through, "tools": tools }));
+        servers.push(json!({ "slug": s.server.slug, "name": s.server.name, "enabled": s.server.enabled, "of": s.tools.len(), "through": through, "asks": s.server.confirm_by, "tools": tools }));
     }
     servers.sort_by(|a, b| a["slug"].as_str().cmp(&b["slug"].as_str()));
 

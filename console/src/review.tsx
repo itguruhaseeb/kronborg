@@ -1,6 +1,6 @@
 import { Fragment, type ReactNode, useMemo, useState } from "react";
 import { type Auth, type Declared, type Me, type Override, type Revision, type Risk, type Tool, api } from "./api";
-import { Badge, Empty, Page, Panel, Problem, RiskBadge, StatusBadge, go, num, useAction, useApi, when } from "./ui";
+import { Badge, Empty, Page, Panel, Problem, RiskBadge, StatusBadge, count, go, num, useAction, useApi, when } from "./ui";
 
 interface Row {
   id: string;
@@ -14,7 +14,7 @@ interface Row {
 }
 
 const summary = (r: Row) => {
-  if (!r.diff) return `First version, ${r.tools} tools`;
+  if (!r.diff) return `First version, ${count(r.tools, "tool")}`;
   const p = [
     [r.diff.added.length, "added"],
     [r.diff.changed.length, "changed"],

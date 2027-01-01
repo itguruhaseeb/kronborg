@@ -80,6 +80,9 @@ async fn the_page_lists_the_tools_and_models_the_agent_is_served_and_its_runs_fo
         (Some(true), Some(true), true),
         "{refund}"
     );
+    // The page also says who that person is, which is the server's setting. A new server asks the
+    // person at the client if the client can show the question, and an approver if it cannot.
+    assert_eq!(servers[1]["asks"], "client_or_inbox", "{page}");
     let get = servers[1]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "shop_getOrder").unwrap();
     assert_eq!((get["risk"].as_str(), get["asks_first"].as_bool()), (Some("read"), Some(false)));
     assert_eq!(

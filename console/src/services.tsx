@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { type Auth, type Me, type Service, type Settings, api } from "./api";
-import { Badge, Confirm, Empty, Field, Modal, Page, Panel, Problem, StatusBadge, go, num, slugify, useAction, useApi, when } from "./ui";
+import { Badge, Confirm, Empty, Field, Modal, Page, Panel, Problem, StatusBadge, count, go, num, slugify, useAction, useApi, when } from "./ui";
 
 export function AuthFields({ auth, secret, onAuth, onSecret }: { auth: Auth; secret: string; onAuth: (a: Auth) => void; onSecret: (s: string) => void }) {
   const pick = (type: string) => {
@@ -451,7 +451,7 @@ export function ServicePage({ id, me }: { id: string; me: Me }) {
                 <tr key={r.id}>
                   <td>
                     <a href={`#/revisions/${r.id}`}>
-                      {r.number} ({r.tools} tools)
+                      {r.number} ({count(r.tools, "tool")})
                     </a>
                   </td>
                   <td>
