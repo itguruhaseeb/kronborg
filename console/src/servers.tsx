@@ -448,6 +448,18 @@ function Editor({
               </label>
             ))}
           </fieldset>
+          <label className="check" data-keep-for-undo>
+            <input type="checkbox" checked={!!s.keep_for_undo} onChange={(e) => set({ keep_for_undo: e.target.checked })} />
+            <span>
+              Keep arguments for undo
+              <small>
+                When a call runs that its API says can be undone, the gateway keeps the call's arguments, so that an approver can take the call back from its run.
+                They are encrypted with the master key, kept for as long as the API says the call can be undone (7 days where it names no time, never more than 30)
+                and erased then, when the call is undone or when you turn this off. Only approvers can read them. Answers are not kept. Off keeps no argument
+                value anywhere.
+              </small>
+            </span>
+          </label>
           <Field label="Instructions for agents" hint="Sent when a client connects.">
             <textarea rows={3} value={s.instructions} onChange={(e) => set({ instructions: e.target.value })} />
           </Field>

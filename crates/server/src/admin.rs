@@ -151,6 +151,7 @@ pub fn router() -> Router<App> {
         .route("/audit", get(read_audit))
         .route("/audit/verify", get(verify_audit))
         .merge(crate::approvals::router())
+        .merge(crate::undo::router())
         .fallback(|| async { missing("endpoint") })
 }
 
@@ -1257,6 +1258,7 @@ async fn put_server(State(app): State<App>, op: Operator, Path(id): Path<String>
     need(&op, Role::Admin)?;
     // A client of 0.1 sends a server back without the settings it does not know. They stay as they are.
     let (names_who_confirms, names_the_wait) = (body.get("confirm_by").is_some(), body.get("approval_wait_seconds").is_some());
+    let names_the_keeping = body.get("keep_for_undo").is_some();
     let mut s = server_from(body)?;
     let old = find_server(&app, &id).await?;
     (s.id, s.created_at) = (old.id.clone(), old.created_at.clone());
@@ -1266,8 +1268,15 @@ async fn put_server(State(app): State<App>, op: Operator, Path(id): Path<String>
     if !names_the_wait {
         s.approval_wait_seconds = old.approval_wait_seconds;
     }
+    if !names_the_keeping {
+        s.keep_for_undo = old.keep_for_undo;
+    }
     check_server(&app, &s, Some(&old)).await?;
     app.db.put(Table::Servers, &s.id, &s.slug, &s).await?;
+    // A server that stops keeping arguments for undo has none the moment it says so.
+    if old.keep_for_undo && !s.keep_for_undo {
+        app.db.erase_undo_of(&s.id).await?;
+    }
     app.commit().await?;
     log(&app, &op, "server.update", &s.slug, json!({ "before": old, "after": s })).await?;
     Ok(Json(json!(s)))
@@ -1277,6 +1286,7 @@ async fn delete_server(State(app): State<App>, op: Operator, Path(id): Path<Stri
     need(&op, Role::Admin)?;
     let s = find_server(&app, &id).await?;
     app.db.delete(Table::Servers, &s.id).await?;
+    app.db.erase_undo_of(&s.id).await?;
     app.commit().await?;
     log(&app, &op, "server.delete", &s.slug, json!(s)).await?;
     Ok(StatusCode::NO_CONTENT)

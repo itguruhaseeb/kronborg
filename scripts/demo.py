@@ -98,6 +98,8 @@ SUPPORT = {
                {"subject": "group:support", "max_risk": "write"}],
     # Calls that cannot be undone wait for an approver in the console, under Approvals.
     "confirm_by": "inbox",
+    # The arguments of a call that can be undone are kept, so that an approver can take it back from its run.
+    "keep_for_undo": True,
     "redact": ["credential", "financial", "personal"], "rate_per_minute": 600}
 # While this script makes its traffic, a call that waits is answered at once. At the end the server gets the
 # usual setting, which holds such a call open for 20 seconds in case an approver decides in that time.
@@ -160,9 +162,10 @@ ask("support-copilot", "mock-large", "Write a long apology to a customer.")
 # Pieces of work that carry a name, so that each is one run in the console. A ticket of the support copilot: it
 # asks its model, reads the order and the customer, and then wants to do something that cannot be undone. That
 # call waits for an approver. There are four of them, whatever the traffic above was, and the first ticket
-# needed no approval.
+# needed no approval: it cancelled an order, which the API says can be taken back, and an approver can undo it
+# from that run.
 TICKETS = (
-    ("ticket-4811", 1003, 1, None, None),
+    ("ticket-4811", 1003, 1, "orders_cancelOrder", {"id": 1003}),
     ("ticket-4812", 1002, 2, "orders_refundOrder", {"id": 1002, "body": {"reason": "Damaged on arrival"}}),
     ("ticket-4813", 1003, 1, "orders_refundOrder", {"id": 1003, "body": {"reason": "Charged twice"}}),
     ("ticket-4814", 1001, 1, "orders_deleteOrder", {"id": 1001}),

@@ -479,6 +479,10 @@ pub struct Server {
     /// again, in seconds. 0 answers at once.
     #[serde(default = "default_wait")]
     pub approval_wait_seconds: u32,
+    /// Keeps the arguments of a call that can be undone, sealed, until the time to undo it is
+    /// over, so that an approver can take the call back. Off keeps no argument value anywhere.
+    #[serde(default)]
+    pub keep_for_undo: bool,
     /// Data classes masked in responses.
     #[serde(default = "default_redact")]
     pub redact: Vec<DataClass>,

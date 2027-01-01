@@ -4,6 +4,7 @@ import { Audit, Operators } from "./access";
 import { AgentPage } from "./agent";
 import { Agents, StopBanner, useStop } from "./agents";
 import { ApprovalPage, Approvals } from "./approvals";
+import { UndoPage } from "./undo";
 import { Models } from "./models";
 import { type Me, api } from "./api";
 import { Home } from "./overview";
@@ -127,6 +128,7 @@ function App() {
     if (id && section === "servers") return <ServerPage key={id} slug={id} me={me} />;
     if (id && section === "approvals") return <ApprovalPage key={id} id={id} />;
     if (section === "approvals") return <Approvals />;
+    if (id && section === "undo") return <UndoPage key={id} id={id} />;
     if (section === "services") return <Services />;
     if (section === "reviews") return <Reviews />;
     if (section === "servers") return <Servers />;

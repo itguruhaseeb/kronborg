@@ -80,7 +80,7 @@ fn may_read(op: &Operator) -> Result<(), Fail> {
 
 /// Which run a call's record belongs to: the name the agent gave, or else the trace the agent
 /// started. A trace that the gateway started for a single call is no run.
-fn run_of(detail: &Value) -> Option<(&'static str, &str)> {
+pub(crate) fn run_of(detail: &Value) -> Option<(&'static str, &str)> {
     if let Some(name) = detail["run"].as_str().filter(|n| name_ok(n)) {
         return Some(("run", name));
     }
@@ -122,6 +122,10 @@ fn step(r: &AuditRow) -> Option<Value> {
                 let mut a = Map::new();
                 copy(&mut a, &d["approval"], &["id", "by", "by_key_issuer"]);
                 s.insert("approval".into(), a.into());
+            }
+            // The call's arguments are kept for an undo. What became of that is added for the page.
+            if let Some(id) = d["undo"]["id"].as_str() {
+                s.insert("undo".into(), json!({ "id": id }));
             }
         }
         ("model", _) => {
@@ -386,7 +390,8 @@ async fn one(State(app): State<App>, op: Operator, Query(q): Query<OneQuery>) ->
     // Of a run that is cut short, nothing is shown that happened after its last step here.
     rows.retain(|r| shown_to.is_empty() || r.at <= shown_to);
     rows.sort_by(|a, b| (&a.at, &a.chain, a.seq).cmp(&(&b.at, &b.chain, b.seq)));
-    let steps: Vec<Value> = rows.iter().filter_map(step).collect();
+    let mut steps: Vec<Value> = rows.iter().filter_map(step).collect();
+    crate::undo::mark(&app, &op, &mut steps).await;
     let replicas: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.chain.as_str()).collect();
     let totals = sums.json();
     Ok(Json(json!({ "caller": q.caller, "by": by, "id": id, "first": first, "last": last, "totals": totals, "calls": calls,
@@ -402,7 +407,8 @@ struct OutsideQuery {
 async fn outside(State(app): State<App>, op: Operator, Query(q): Query<OutsideQuery>) -> Api {
     may_read(&op)?;
     let rows = app.db.calls_of(&q.caller, WINDOW).await?;
-    let steps: Vec<Value> = rows.iter().filter(|r| run_of(&r.detail).is_none()).filter_map(step).take(LOOSE).collect();
+    let mut steps: Vec<Value> = rows.iter().filter(|r| run_of(&r.detail).is_none()).filter_map(step).take(LOOSE).collect();
+    crate::undo::mark(&app, &op, &mut steps).await;
     Ok(Json(json!({ "caller": q.caller, "steps": steps })))
 }
 

@@ -68,6 +68,91 @@ pub struct AuditRow {
     pub hash: String,
 }
 
+/// A call that can be taken back, or could.
+#[derive(Debug, Clone)]
+pub struct UndoRow {
+    pub id: String,
+    pub caller: String,
+    /// The id of the MCP server the call was made on.
+    pub server: String,
+    /// `open`, `claimed` while an undo is at the API, `done` or `unknown`.
+    pub status: String,
+    pub created_at: i64,
+    /// Until when the call can be undone. The arguments are erased then.
+    pub expires_at: i64,
+    pub claimed_at: i64,
+    pub doc: String,
+    /// The arguments, sealed. Empty once the call is undone, its time is over or the server stops keeping them.
+    pub sealed: String,
+}
+
+fn undo_row(r: &sqlx::any::AnyRow) -> anyhow::Result<UndoRow> {
+    Ok(UndoRow {
+        id: r.try_get("id")?,
+        caller: r.try_get("caller")?,
+        server: r.try_get("server")?,
+        status: r.try_get("status")?,
+        created_at: r.try_get("created_at")?,
+        expires_at: r.try_get("expires_at")?,
+        claimed_at: r.try_get("claimed_at")?,
+        doc: r.try_get("doc")?,
+        sealed: r.try_get("sealed")?,
+    })
+}
+
+impl Db {
+    pub async fn keep_undo(&self, r: &UndoRow) -> anyhow::Result<()> {
+        let q = "INSERT INTO undoables (id, caller, server, status, created_at, expires_at, claimed_at, doc, sealed) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)";
+        let q = sqlx::query(q).bind(&r.id).bind(&r.caller).bind(&r.server).bind(&r.status).bind(r.created_at).bind(r.expires_at);
+        q.bind(r.claimed_at).bind(&r.doc).bind(&r.sealed).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn undoable(&self, id: &str) -> anyhow::Result<Option<UndoRow>> {
+        sqlx::query("SELECT * FROM undoables WHERE id = $1").bind(id).fetch_optional(&self.pool).await?.as_ref().map(undo_row).transpose()
+    }
+
+    /// Erases the kept arguments of calls whose time is over. Returns how many.
+    pub async fn erase_undo_overdue(&self, now: i64) -> anyhow::Result<u64> {
+        let q = "UPDATE undoables SET sealed = '' WHERE sealed <> '' AND expires_at < $1";
+        Ok(sqlx::query(q).bind(now).execute(&self.pool).await?.rows_affected())
+    }
+
+    /// Erases the kept arguments of one server's calls. Returns how many.
+    pub async fn erase_undo_of(&self, server: &str) -> anyhow::Result<u64> {
+        let q = "UPDATE undoables SET sealed = '' WHERE sealed <> '' AND server = $1";
+        Ok(sqlx::query(q).bind(server).execute(&self.pool).await?.rows_affected())
+    }
+
+    /// The servers that have kept arguments now.
+    pub async fn undo_servers(&self) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT DISTINCT server FROM undoables WHERE sealed <> ''").fetch_all(&self.pool).await?)
+    }
+
+    /// The rows of these ids that exist, for a page that shows many calls.
+    pub async fn undoables(&self, ids: &[String]) -> anyhow::Result<Vec<UndoRow>> {
+        let mut out = vec![];
+        for part in ids.chunks(200) {
+            let marks: Vec<String> = (1..=part.len()).map(|i| format!("${i}")).collect();
+            let q = format!("SELECT * FROM undoables WHERE id IN ({})", marks.join(", "));
+            let mut q = sqlx::query(AssertSqlSafe(q));
+            for id in part {
+                q = q.bind(id);
+            }
+            for r in q.fetch_all(&self.pool).await? {
+                out.push(undo_row(&r)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn forget_undo(&self, before: i64) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM undoables WHERE expires_at < $1").bind(before).execute(&self.pool).await?;
+        Ok(())
+    }
+}
+
 /// A call that waits, or waited, for an approver.
 #[derive(Debug, Clone)]
 pub struct ApprovalRow {
@@ -181,6 +266,12 @@ impl Db {
             "CREATE TABLE IF NOT EXISTS approval_callers (caller TEXT PRIMARY KEY, n BIGINT NOT NULL)",
             // Counts decisions, so that a replica that holds a call open hears of one taken elsewhere.
             "INSERT INTO meta (name, value) VALUES ('approvals', 0) ON CONFLICT (name) DO NOTHING",
+            // Calls that an approver can take back. `sealed` holds the arguments and is emptied when
+            // the call is undone, its time is over or its server stops keeping them.
+            "CREATE TABLE IF NOT EXISTS undoables (id TEXT PRIMARY KEY, caller TEXT NOT NULL, server TEXT NOT NULL, \
+             status TEXT NOT NULL, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, claimed_at BIGINT NOT NULL, \
+             doc TEXT NOT NULL, sealed TEXT NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS undoables_expiry ON undoables (expires_at)",
         ];
         for q in later {
             sqlx::query(q).execute(&pool).await.context("cannot prepare the database")?;
@@ -635,6 +726,27 @@ impl Db {
             crate::audit::Together::Expiry { id, now } => {
                 let q = "UPDATE approvals SET status = 'expired', sealed = '' WHERE id = $1 AND status IN ('waiting', 'approved') AND expires_at < $2";
                 sqlx::query(q).bind(id).bind(now).execute(&mut *tx).await?.rows_affected() == 1
+            }
+            crate::audit::Together::UndoStart { id, doc, now, again } => {
+                // One statement decides who goes on. A call whose undo was started and never ended
+                // counts as one with an unknown end once the upstream's time is surely over.
+                let q = if *again {
+                    "UPDATE undoables SET status = 'claimed', claimed_at = $1, doc = $2 WHERE id = $3 AND sealed <> '' AND expires_at >= $4 \
+                     AND (status IN ('open', 'unknown') OR (status = 'claimed' AND claimed_at < $5))"
+                } else {
+                    "UPDATE undoables SET status = 'claimed', claimed_at = $1, doc = $2 WHERE id = $3 AND sealed <> '' AND expires_at >= $4 \
+                     AND status = 'open' AND $5 > 0"
+                };
+                let stale = (now - crate::undo::CLAIM_SECONDS).max(1);
+                sqlx::query(q).bind(now).bind(doc).bind(id).bind(now).bind(stale).execute(&mut *tx).await?.rows_affected() == 1
+            }
+            crate::audit::Together::UndoEnd { id, doc, status } => {
+                let q = if *status == "done" {
+                    "UPDATE undoables SET status = $1, doc = $2, sealed = '' WHERE id = $3 AND status = 'claimed'"
+                } else {
+                    "UPDATE undoables SET status = $1, doc = $2 WHERE id = $3 AND status = 'claimed'"
+                };
+                sqlx::query(q).bind(*status).bind(doc).bind(id).execute(&mut *tx).await?.rows_affected() == 1
             }
         };
         if !applied {

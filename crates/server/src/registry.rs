@@ -653,6 +653,10 @@ pub async fn background(app: App) {
         if n.is_multiple_of(5) {
             crate::approvals::sweep(&app, n.is_multiple_of(3600)).await;
         }
+        // Kept arguments whose time ended while no replica ran are erased as soon as one starts.
+        if n == 1 || n.is_multiple_of(5) {
+            crate::undo::sweep(&app, n.is_multiple_of(3600)).await;
+        }
         if n.is_multiple_of(60) {
             let _ = app.db.forget_replicas(now - 300).await;
             app.limiter.sweep(now);

@@ -37,6 +37,12 @@ pub enum Together {
     Decision { id: String, approve: bool, doc: String, now: i64, until: i64 },
     /// The end of a request whose time is over.
     Expiry { id: String, now: i64 },
+    /// An approver starts to take a call back. It applies only while nobody else has, so that of
+    /// many who press at once one goes on. `again` also takes a call whose last undo has no known end.
+    UndoStart { id: String, doc: String, now: i64, again: bool },
+    /// What became of an undo that was started: `done`, `open` for one that may be tried again, or
+    /// `unknown`. A finished one empties the kept arguments.
+    UndoEnd { id: String, doc: String, status: &'static str },
 }
 
 /// What became of a change that was to be stored with its record.
