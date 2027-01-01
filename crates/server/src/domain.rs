@@ -360,7 +360,7 @@ pub struct Member {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessRule {
-    /// `consumer:<id>`, `user:<subject>`, `group:<name>`, `authenticated` or `public`.
+    /// `agent:<id>` (or `consumer:<id>`, its name in 0.1), `user:<subject>`, `group:<name>`, `authenticated` or `public`.
     pub subject: String,
     #[serde(default = "read")]
     pub max_risk: Risk,
@@ -426,6 +426,9 @@ pub struct Consumer {
     pub name: String,
     #[serde(default)]
     pub owner: String,
+    /// What the agent is for, in a sentence. For the people who have to decide about it later.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub purpose: String,
     #[serde(default)]
     pub disabled: bool,
     /// Calls per UTC day across all servers. 0 is unlimited.
@@ -435,11 +438,34 @@ pub struct Consumer {
     pub created_at: String,
 }
 
+/// A stop that an operator put on one caller, or on all agent traffic.
+///
+/// It is kept in a table of its own and not in the agent's document. A replica that runs an earlier
+/// version writes an agent back whole, without the fields it does not know, and a stop must not be
+/// lost that way.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pause {
+    /// `agent:<id>`, `user:<name>`, or `everything`.
+    pub subject: String,
+    pub by: String,
+    pub at: String,
+    /// For operators. A caller is never told it.
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl Pause {
+    /// The subject of the stop on all agent traffic.
+    pub const EVERYTHING: &'static str = "everything";
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     /// Everything.
     Admin,
+    /// Pauses agents and stops all agent traffic. Resuming is an administrator's.
+    Approver,
     /// Registers services and submits revisions.
     Publisher,
     /// Approves and rejects revisions.
@@ -448,11 +474,63 @@ pub enum Role {
     Auditor,
 }
 
+impl Role {
+    /// Whether version 0.1 knows this role. It cannot read a credential that names one it does not.
+    fn in_first_version(self) -> bool {
+        !matches!(self, Role::Approver)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(from = "StoredHolder", into = "StoredHolder")]
 pub enum Holder {
     Consumer { consumer_id: String },
     Operator { roles: Vec<Role> },
+}
+
+/// A holder as it is stored.
+///
+/// A replica that runs an earlier version reads every credential when it loads the configuration,
+/// and one role it does not know would stop it from loading any of it. So `roles` holds only the
+/// roles of the first version, and later ones are stored beside them, where an earlier version
+/// does not look. To such a replica an operator with only later roles is one who may read.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum StoredHolder {
+    Consumer {
+        consumer_id: String,
+    },
+    Operator {
+        roles: Vec<Role>,
+        /// Names, not roles: a role that a later version adds is passed over here, not an error.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        later_roles: Vec<String>,
+    },
+}
+
+impl From<StoredHolder> for Holder {
+    fn from(s: StoredHolder) -> Self {
+        match s {
+            StoredHolder::Consumer { consumer_id } => Holder::Consumer { consumer_id },
+            StoredHolder::Operator { mut roles, later_roles } => {
+                roles.extend(later_roles.into_iter().filter_map(|r| serde_json::from_value::<Role>(r.into()).ok()));
+                Holder::Operator { roles }
+            }
+        }
+    }
+}
+
+impl From<Holder> for StoredHolder {
+    fn from(h: Holder) -> Self {
+        match h {
+            Holder::Consumer { consumer_id } => StoredHolder::Consumer { consumer_id },
+            Holder::Operator { roles } => {
+                let (roles, later): (Vec<Role>, Vec<Role>) = roles.into_iter().partition(|r| r.in_first_version());
+                let name = |r: &Role| serde_json::to_value(r).ok().and_then(|v| v.as_str().map(String::from));
+                StoredHolder::Operator { roles, later_roles: later.iter().filter_map(name).collect() }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -511,6 +589,43 @@ mod tests {
     fn globs() {
         assert!(glob("*", "x") && glob("a*c", "abc") && glob("a*b*c", "aXbYc") && glob("abc", "abc"));
         assert!(!glob("abc", "abcd") && !glob("a*c", "ab") && !glob("ab*ba", "aba"));
+    }
+
+    /// An earlier version must be able to read every stored credential, whatever roles it names.
+    #[test]
+    fn a_later_role_is_stored_where_an_earlier_version_does_not_look() {
+        /// What versions 0.1.0 and 0.1.1 read a holder as.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "lowercase")]
+        #[allow(dead_code)]
+        enum First {
+            Consumer { consumer_id: String },
+            Operator { roles: Vec<FirstRole> },
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum FirstRole {
+            Admin,
+            Publisher,
+            Reviewer,
+            Auditor,
+        }
+        let holder = Holder::Operator { roles: vec![Role::Reviewer, Role::Approver] };
+        let stored = serde_json::to_value(&holder).unwrap();
+        assert_eq!(stored, serde_json::json!({ "kind": "operator", "roles": ["reviewer"], "later_roles": ["approver"] }));
+        let First::Operator { roles } = serde_json::from_value(stored.clone()).unwrap() else { panic!("an operator") };
+        assert_eq!(roles, [FirstRole::Reviewer]);
+        assert_eq!(serde_json::from_value::<Holder>(stored).unwrap(), holder);
+        // What the first version stored reads as before, and is written back as it was.
+        let old = serde_json::json!({ "kind": "operator", "roles": ["admin", "auditor"] });
+        let read: Holder = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(read, Holder::Operator { roles: vec![Role::Admin, Role::Auditor] });
+        assert_eq!(serde_json::to_value(&read).unwrap(), old);
+        // A role that a later version adds is passed over, and the credential is still read.
+        let later = serde_json::json!({ "kind": "operator", "roles": [], "later_roles": ["approver", "something-new"] });
+        assert_eq!(serde_json::from_value::<Holder>(later).unwrap(), Holder::Operator { roles: vec![Role::Approver] });
+        let key = serde_json::json!({ "kind": "consumer", "consumer_id": "con_1" });
+        assert_eq!(serde_json::to_value(serde_json::from_value::<Holder>(key.clone()).unwrap()).unwrap(), key);
     }
 
     #[test]

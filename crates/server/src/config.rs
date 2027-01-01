@@ -50,7 +50,7 @@ pub struct Config {
     #[arg(long, env = "KRONBORG_OIDC_GROUPS_CLAIM", default_value = "groups")]
     pub oidc_groups_claim: String,
 
-    /// Groups named `<prefix>admin`, `<prefix>publisher`, `<prefix>reviewer` and `<prefix>auditor` get that role.
+    /// Groups named `<prefix>admin`, `<prefix>approver`, `<prefix>publisher`, `<prefix>reviewer` and `<prefix>auditor` get that role.
     #[arg(long, env = "KRONBORG_ROLE_GROUP_PREFIX", default_value = "kronborg-")]
     pub role_group_prefix: String,
 
@@ -73,6 +73,11 @@ pub struct Config {
     /// Seconds between checks of registered sources for changes. 0 disables them.
     #[arg(long, env = "KRONBORG_DRIFT_INTERVAL", default_value_t = 900)]
     pub drift_interval: u64,
+
+    /// A replica that could not confirm its configuration for this many seconds refuses agent
+    /// traffic and reports not ready, because a stop may not have reached it. 0 disables that.
+    #[arg(long, env = "KRONBORG_MAX_CONFIG_AGE", default_value_t = 60)]
+    pub max_config_age: u64,
 
     /// Wait for the audit record to be committed before returning a tool result.
     #[arg(long, env = "KRONBORG_AUDIT_SYNC", default_value_t = false)]

@@ -581,23 +581,66 @@ fn settle_drift(w: &mut Watch, svc: &Service, approved: &Revision, history: &[Re
     }
 }
 
+/// How often a replica asks the database for stops and for a newer configuration. A stop that one
+/// replica took holds on the others after at most this long and the time the question takes.
+const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Keeps this replica current. It does nothing else, so that no other work can hold up a stop.
+async fn keep_current(app: App) {
+    let mut tick = tokio::time::interval(REFRESH_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (mut failing, mut stale) = (false, false);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = app.shutdown.cancelled() => return,
+        }
+        match app.refresh().await {
+            Ok(()) => failing = false,
+            // Said once for each outage, not twice a second.
+            Err(e) if !failing => {
+                failing = true;
+                tracing::warn!(error = %e, "cannot check for stops and configuration changes; serving the last known state for a while");
+            }
+            Err(_) => {}
+        }
+        app.note_config_age().await;
+        if app.stale() != stale {
+            stale = !stale;
+            if stale {
+                let limit = app.config.max_config_age;
+                tracing::error!(
+                    limit,
+                    "the configuration could not be confirmed for longer than the limit; refusing agent traffic until it can"
+                );
+                app.note_stale();
+            }
+        }
+    }
+}
+
 /// Keeps this replica current and runs the periodic work.
 pub async fn background(app: App) {
+    tokio::spawn(keep_current(app.clone()));
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut n: u64 = 0;
+    let mut reported = false;
     loop {
         tokio::select! {
             _ = tick.tick() => {}
             _ = app.shutdown.cancelled() => return,
         }
         n += 1;
-        if let Err(e) = app.refresh().await {
-            tracing::warn!(error = %e, "cannot check for configuration changes; serving the last known one");
-        }
-        app.note_config_age().await;
         let now = chrono::Utc::now().timestamp();
+        // The calls this replica has at upstreams, for an operator who stops an agent on another one.
+        let mine = app.at_upstreams();
+        if !mine.is_empty() || reported {
+            let _ = app.db.report(&app.replica, now, &json!({ "at_upstream": mine }).to_string()).await;
+            reported = !mine.is_empty();
+        }
         if n.is_multiple_of(60) {
+            let _ = app.db.forget_replicas(now - 300).await;
             app.limiter.sweep(now);
             if let Err(e) = app.db.sweep(now).await {
                 tracing::warn!(error = %e, "cleanup failed");

@@ -30,6 +30,10 @@ const INTERNAL: i64 = -32603;
 const HEADER_MISMATCH: i64 = -32020;
 const MISSING_CAPABILITY: i64 = -32021;
 const UNSUPPORTED_VERSION: i64 = -32022;
+/// An operator stopped this caller, or all agent traffic.
+const PAUSED: i64 = -32030;
+/// This replica cannot tell whether its configuration is current, so it serves no agent.
+const NOT_CURRENT: i64 = -32031;
 
 const META: &str = "io.modelcontextprotocol/";
 const PAGE: usize = 250;
@@ -170,6 +174,11 @@ async fn serve(app: &App, slug: &str, headers: &HeaderMap, body: &[u8]) -> Respo
     if !origin_allowed(app, headers) {
         return error_response(None, fail(StatusCode::FORBIDDEN, INVALID_REQUEST, "This origin is not allowed."));
     }
+    // A stop may not have reached a replica that has lost the database, so it serves nobody then.
+    if app.stale() {
+        let m = "This gateway cannot confirm that its configuration is current, so it is not serving agents. Try again shortly.";
+        return error_response(None, fail(StatusCode::SERVICE_UNAVAILABLE, NOT_CURRENT, m));
+    }
     let snap = app.snap();
     let server = snap.servers.get(slug).cloned();
     let token = auth::bearer(headers);
@@ -210,6 +219,14 @@ async fn serve(app: &App, slug: &str, headers: &HeaderMap, body: &[u8]) -> Respo
         Err(e) => return error_response(Some(id), e),
     };
     let ctx = Ctx { app, server, caller, params, modern: matches!(era, Era::Modern) };
+    // A stopped caller gets the same answer to everything, and not an empty list of tools, which
+    // would look like a change of access. A call takes its own way, because it is recorded.
+    if method != "tools/call"
+        && let Some(stop) = app.stopped(&ctx.caller)
+    {
+        let status = if ctx.modern { StatusCode::FORBIDDEN } else { StatusCode::OK };
+        return error_response(Some(id), fail(status, PAUSED, stop.message()));
+    }
     if ctx.modern && method == "subscriptions/listen" {
         return listen(app.clone(), slug.to_string(), token.map(String::from), ctx, id.clone());
     }
@@ -472,6 +489,7 @@ fn listen(app: App, slug: String, token: Option<String>, ctx: Ctx<'_>, id: Value
     let meta = json!({ "io.modelcontextprotocol/subscriptionId": id });
     let send = |v: Value| Ok::<_, Infallible>(Event::default().data(v.to_string()));
     let mut changed = app.changed.subscribe();
+    let mut stops = app.pauses.subscribe();
     // Check once straight away, in case something changed since the snapshot was read.
     changed.mark_changed();
     let stream = async_stream::stream! {
@@ -485,6 +503,7 @@ fn listen(app: App, slug: String, token: Option<String>, ctx: Ctx<'_>, id: Value
                     break;
                 }
                 r = changed.changed() => if r.is_err() { break },
+                r = stops.changed() => if r.is_err() { break },
             }
             // The configuration changed, so check again that this caller still has access.
             let snap = app.snap();
@@ -496,7 +515,9 @@ fn listen(app: App, slug: String, token: Option<String>, ctx: Ctx<'_>, id: Value
                     Err(_) => break,
                 },
             };
-            if !server.admits(&caller) {
+            // A stop ends what is held open, and does not wait for it. So does not knowing
+            // whether there is one.
+            if !server.admits(&caller) || app.stopped(&caller).is_some() || app.stale() {
                 break;
             }
             let now = fingerprint(server, &caller);

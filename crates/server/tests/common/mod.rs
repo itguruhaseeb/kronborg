@@ -147,9 +147,14 @@ impl Gateway {
     }
 
     pub async fn send(&self, slug: &str, token: &str, headers: &[(&str, &str)], body: String) -> Reply {
+        self.send_to(&self.url, slug, token, headers, body).await
+    }
+
+    /// The same request to another replica, which serves at `base`.
+    pub async fn send_to(&self, base: &str, slug: &str, token: &str, headers: &[(&str, &str)], body: String) -> Reply {
         let mut r = self
             .http
-            .post(format!("{}/mcp/{slug}", self.url))
+            .post(format!("{base}/mcp/{slug}"))
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .body(body);
@@ -164,7 +169,12 @@ impl Gateway {
     }
 
     /// A stateless-protocol request with correct headers.
-    pub async fn rpc(&self, token: &str, method: &str, mut params: Value) -> Reply {
+    pub async fn rpc(&self, token: &str, method: &str, params: Value) -> Reply {
+        self.rpc_to(&self.url, token, method, params).await
+    }
+
+    /// The same request to another replica, which serves at `base`.
+    pub async fn rpc_to(&self, base: &str, token: &str, method: &str, mut params: Value) -> Reply {
         if params["_meta"]["io.modelcontextprotocol/clientCapabilities"].is_null() {
             params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({});
         }
@@ -175,7 +185,19 @@ impl Gateway {
         if let Some(n) = &name {
             h.push(("mcp-name", n));
         }
-        self.send("ops", token, &h, json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string()).await
+        self.send_to(base, "ops", token, &h, json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string()).await
+    }
+
+    /// An operator token with the given roles.
+    pub async fn operator(&self, name: &str, roles: &[&str]) -> String {
+        self.api("POST", "/operators", json!({ "name": name, "roles": roles })).await.ok()["token"].as_str().unwrap().into()
+    }
+
+    /// A second replica on the same database. Returns it and the address it serves at.
+    pub async fn second(&self, extra: &[&str]) -> (App, String) {
+        let app = replica(&self.url, &self.db, extra).await;
+        let url = serve(app::router(app.clone())).await;
+        (app, url)
     }
 
     pub async fn call(&self, token: &str, tool: &str, args: Value) -> Value {

@@ -128,9 +128,21 @@ pub fn router() -> Router<App> {
         .route("/revisions/{id}/reject", post(reject))
         .route("/servers", get(list_servers).post(create_server))
         .route("/servers/{id}", get(get_server).put(put_server).delete(delete_server))
+        // An agent was called a consumer in 0.1. Both names lead to the same thing.
         .route("/consumers", get(list_consumers).post(create_consumer))
-        .route("/consumers/{id}", put(put_consumer).delete(delete_consumer))
+        .route("/consumers/{id}", get(get_consumer).put(put_consumer).delete(delete_consumer))
         .route("/consumers/{id}/keys", post(create_key))
+        .route("/consumers/{id}/pause", post(pause_agent))
+        .route("/consumers/{id}/resume", post(resume_agent))
+        .route("/agents", get(list_consumers).post(create_consumer))
+        .route("/agents/{id}", get(get_consumer).put(put_consumer).delete(delete_consumer))
+        .route("/agents/{id}/keys", post(create_key))
+        .route("/agents/{id}/pause", post(pause_agent))
+        .route("/agents/{id}/resume", post(resume_agent))
+        .route("/pauses", get(list_pauses).post(pause_person))
+        .route("/pauses/resume", post(resume_person))
+        .route("/stop", get(stop_state).post(stop_everything))
+        .route("/stop/resume", post(resume_everything))
         .route("/operators", get(list_operators).post(create_operator))
         .route("/credentials/{id}", delete(revoke))
         .route("/audit", get(read_audit))
@@ -180,6 +192,7 @@ async fn overview(State(app): State<App>, _op: Operator) -> Api {
     let from = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let services: Vec<Service> = app.db.list(Table::Services).await?;
     let pending = app.db.revisions_with(Status::Pending).await?;
+    let stops = app.db.pauses().await?;
     let hours: Vec<Value> =
         app.db.calls_by_hour(&from).await?.into_iter().map(|(h, o, n)| json!({ "hour": h, "outcome": o, "calls": n })).collect();
     let top: Vec<Value> = app.db.busiest_tools(&from).await?.into_iter().map(|(t, n)| json!({ "tool": t, "calls": n })).collect();
@@ -189,6 +202,9 @@ async fn overview(State(app): State<App>, _op: Operator) -> Api {
         "servers": snap.servers.len(),
         "tools": snap.servers.values().flat_map(|s| s.tools.keys()).collect::<std::collections::HashSet<_>>().len(),
         "consumers": snap.consumers.len(),
+        "agents": snap.consumers.len(),
+        "paused": stops.iter().filter(|p| p.subject != Pause::EVERYTHING).count(),
+        "stop": stops.iter().find(|p| p.subject == Pause::EVERYTHING),
         "pending": pending.iter().map(|r| json!({
             "id": r.id, "number": r.number, "origin": r.origin, "created_at": r.created_at, "created_by": r.created_by,
             "service": services.iter().find(|s| s.id == r.service_id).map(|s| &s.name), "tools": r.catalog.tools.len(),
@@ -1013,7 +1029,7 @@ async fn check_server(app: &App, s: &Server, old: Option<&Server>) -> Result<(),
         )));
     }
     for r in &s.access {
-        let named = ["consumer:", "user:", "group:"].iter().any(|p| r.subject.strip_prefix(p).is_some_and(|x| !x.is_empty()));
+        let named = ["agent:", "consumer:", "user:", "group:"].iter().any(|p| r.subject.strip_prefix(p).is_some_and(|x| !x.is_empty()));
         if !named && r.subject != "authenticated" && r.subject != "public" {
             return Err(bad(format!("\"{}\" is not a valid subject.", r.subject)));
         }
@@ -1113,32 +1129,84 @@ async fn delete_server(State(app): State<App>, op: Operator, Path(id): Path<Stri
 
 // ---------- Consumers and credentials ----------
 
-async fn list_consumers(State(app): State<App>, _op: Operator) -> Api {
-    let creds = app.db.credentials().await?;
-    let out: Vec<Value> = app
-        .db
-        .list::<Consumer>(Table::Consumers)
-        .await?
-        .iter()
-        .map(|c| {
-            let mut v = json!(c);
-            v["keys"] = creds
-                .iter()
-                .filter(|(_, k)| matches!(&k.holder, Holder::Consumer { consumer_id } if *consumer_id == c.id))
-                .map(|(_, k)| {
-                    json!({ "id": k.id, "name": k.name, "hint": k.hint, "created_at": k.created_at,
-                                       "expires_at": k.expires_at, "revoked_at": k.revoked_at, "active": k.active() })
-                })
-                .collect();
-            v
+/// The calls that are at an upstream right now, on every replica, by caller.
+///
+/// A stop does not take these back. Each replica says once a second what it has out while it has
+/// any, and what the others said in the last few seconds is added to what this one has.
+async fn at_upstreams(app: &App) -> HashMap<String, i64> {
+    let mut all: HashMap<String, i64> = app.at_upstreams();
+    let fresh = chrono::Utc::now().timestamp() - 5;
+    for doc in app.db.reports(&app.replica, fresh).await.unwrap_or_default() {
+        let said: Value = serde_json::from_str(&doc).unwrap_or_default();
+        for (who, n) in said["at_upstream"].as_object().into_iter().flatten() {
+            *all.entry(who.clone()).or_default() += n.as_i64().unwrap_or(0);
+        }
+    }
+    all
+}
+
+/// What the API says about agents, read once for a whole answer.
+struct Agents {
+    keys: Vec<(String, Credential)>,
+    stops: HashMap<String, Pause>,
+    seen: HashMap<String, String>,
+    busy: HashMap<String, i64>,
+}
+
+impl Agents {
+    async fn read(app: &App) -> Result<Self, ApiError> {
+        Ok(Self {
+            keys: app.db.credentials().await?,
+            // From the database, not from this replica's memory, which can be half a second behind.
+            stops: app.db.pauses().await?.into_iter().map(|p| (p.subject.clone(), p)).collect(),
+            seen: app.db.last_calls().await?,
+            busy: at_upstreams(app).await,
         })
-        .collect();
+    }
+
+    /// An agent as the API shows it: what is stored, its keys, and what the gateway knows about it.
+    fn view(&self, c: &Consumer) -> Value {
+        let mut v = json!(c);
+        v["keys"] = self
+            .keys
+            .iter()
+            .filter(|(_, k)| matches!(&k.holder, Holder::Consumer { consumer_id } if *consumer_id == c.id))
+            .map(|(_, k)| {
+                json!({ "id": k.id, "name": k.name, "hint": k.hint, "created_at": k.created_at,
+                        "expires_at": k.expires_at, "revoked_at": k.revoked_at, "active": k.active() })
+            })
+            .collect();
+        let stop = self.stops.get(&agent_subject(c));
+        v["status"] = if stop.is_some() { "paused" } else { "active" }.into();
+        if let Some(p) = stop {
+            (v["paused_by"], v["paused_at"], v["pause_reason"]) = (json!(p.by), json!(p.at), json!(p.reason));
+        }
+        v["last_seen"] = json!(self.seen.get(&c.slug));
+        v["at_upstream"] = json!(self.busy.get(&format!("consumer:{}", c.slug)).copied().unwrap_or(0));
+        v
+    }
+}
+
+/// The name a stop on this agent is kept under. Its identifier never changes, so the stop holds
+/// when the agent is renamed.
+fn agent_subject(c: &Consumer) -> String {
+    format!("agent:{}", c.id)
+}
+
+async fn list_consumers(State(app): State<App>, _op: Operator) -> Api {
+    let agents = Agents::read(&app).await?;
+    let out: Vec<Value> = app.db.list::<Consumer>(Table::Consumers).await?.iter().map(|c| agents.view(c)).collect();
     Ok(Json(json!(out)))
+}
+
+async fn get_consumer(State(app): State<App>, _op: Operator, Path(id): Path<String>) -> Api {
+    let c = find_consumer(&app, &id).await?;
+    Ok(Json(Agents::read(&app).await?.view(&c)))
 }
 
 fn check_consumer(c: &Consumer) -> Result<(), ApiError> {
     if !valid_slug(&c.slug) || c.name.trim().is_empty() {
-        return Err(bad("A consumer needs a name and an identifier of lowercase letters, digits and hyphens."));
+        return Err(bad("An agent needs a name and an identifier of lowercase letters, digits and hyphens."));
     }
     Ok(())
 }
@@ -1150,12 +1218,13 @@ async fn create_consumer(State(app): State<App>, op: Operator, Json(mut c): Json
     app.db.put(Table::Consumers, &c.id, &c.slug, &c).await?;
     app.commit().await?;
     log(&app, &op, "consumer.create", &c.slug, json!(c)).await?;
-    Ok((StatusCode::CREATED, Json(json!(c))).into_response())
+    // The answer shows the agent as a list would, so that it can be read in one way everywhere.
+    Ok((StatusCode::CREATED, Json(Agents::read(&app).await?.view(&c))).into_response())
 }
 
 async fn find_consumer(app: &App, id: &str) -> Result<Consumer, ApiError> {
     let all: Vec<Consumer> = app.db.list(Table::Consumers).await?;
-    all.into_iter().find(|c| c.id == id || c.slug == id).ok_or_else(|| missing("consumer"))
+    all.into_iter().find(|c| c.id == id || c.slug == id).ok_or_else(|| missing("agent"))
 }
 
 async fn put_consumer(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(mut c): Json<Consumer>) -> Api {
@@ -1166,7 +1235,7 @@ async fn put_consumer(State(app): State<App>, op: Operator, Path(id): Path<Strin
     app.db.put(Table::Consumers, &c.id, &c.slug, &c).await?;
     app.commit().await?;
     log(&app, &op, "consumer.update", &c.slug, json!(c)).await?;
-    Ok(Json(json!(c)))
+    Ok(Json(Agents::read(&app).await?.view(&c)))
 }
 
 async fn delete_consumer(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api<StatusCode> {
@@ -1179,9 +1248,168 @@ async fn delete_consumer(State(app): State<App>, op: Operator, Path(id): Path<St
         }
     }
     app.db.delete(Table::Consumers, &c.id).await?;
+    // Its keys are gone, so a stop on it has nothing left to hold.
+    let was_paused = app.db.resume(&agent_subject(&c)).await?.is_some();
     app.commit().await?;
-    log(&app, &op, "consumer.delete", &c.slug, json!({})).await?;
+    log(&app, &op, "consumer.delete", &c.slug, json!({ "was_paused": was_paused })).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------- Pausing an agent or a person, and stopping everything ----------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Why {
+    #[serde(default)]
+    reason: String,
+    /// For a person: `user:<subject>`.
+    #[serde(default)]
+    subject: String,
+    /// For the stop on everything: the words that confirm it.
+    #[serde(default)]
+    confirm: String,
+}
+
+/// What an operator types to stop all agent traffic.
+const STOP_WORDS: &str = "stop everything";
+
+impl Why {
+    /// The reason is for the record and for colleagues. A caller is never told it.
+    fn reason(&self) -> Result<String, ApiError> {
+        let r = self.reason.trim();
+        match r.chars().count() {
+            0 => Err(bad("Give a reason. It goes into the audit log, and the agent is not told it.")),
+            1..=500 => Ok(r.to_string()),
+            _ => Err(bad("The reason can have up to 500 characters.")),
+        }
+    }
+}
+
+/// Puts a stop in force and records it. Pausing twice changes nothing and is said to be so.
+async fn stop(app: &App, op: &Operator, subject: String, why: &Why, action: &str, target: &str) -> Api {
+    need(op, Role::Approver)?;
+    let reason = why.reason()?;
+    let busy = at_upstreams(app).await;
+    let new = Pause { subject, by: op.label.clone(), at: now(), reason };
+    let stored = app.db.pause(&new).await?;
+    // This replica holds the stop from here on. The others ask the database twice a second.
+    app.refresh().await?;
+    if !stored {
+        let was = app.db.pauses().await?.into_iter().find(|p| p.subject == new.subject);
+        return Ok(Json(json!({ "already": true, "pause": was })));
+    }
+    // What is at an upstream now cannot be taken back, so the record says how much that was.
+    let out: i64 = if new.subject == Pause::EVERYTHING {
+        busy.values().sum()
+    } else {
+        busy.get(&label_of(app, &new.subject, target)).copied().unwrap_or(0)
+    };
+    log(app, op, action, target, json!({ "subject": new.subject, "reason": new.reason, "at_upstream": out })).await?;
+    Ok(Json(json!({ "already": false, "pause": new, "at_upstream": out })))
+}
+
+/// The name that calls by the holder of a stop carry in the audit log.
+fn label_of(app: &App, subject: &str, target: &str) -> String {
+    match subject.strip_prefix("user:") {
+        // With one issuer a person's calls carry the short name, with several the long one.
+        Some(long) if !app.config.several_issuers() => format!("user:{}", long.split_once('#').map_or(long, |(_, name)| name)),
+        Some(_) => subject.to_string(),
+        None => format!("consumer:{target}"),
+    }
+}
+
+/// Lifts a stop and records it. Only an administrator does this.
+async fn lift(app: &App, op: &Operator, subject: &str, why: &Why, action: &str, target: &str) -> Api {
+    need(op, Role::Admin)?;
+    let reason = why.reason()?;
+    let was = app.db.resume(subject).await?;
+    app.refresh().await?;
+    let Some(was) = was else { return Ok(Json(json!({ "already": true }))) };
+    let detail = json!({ "subject": subject, "reason": reason, "paused_by": was.by, "paused_at": was.at, "pause_reason": was.reason });
+    log(app, op, action, target, detail).await?;
+    Ok(Json(json!({ "already": false, "was": was })))
+}
+
+async fn pause_agent(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<Why>) -> Api {
+    need(&op, Role::Approver)?;
+    let c = find_consumer(&app, &id).await?;
+    stop(&app, &op, agent_subject(&c), &b, "agent.pause", &c.slug).await
+}
+
+async fn resume_agent(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<Why>) -> Api {
+    need(&op, Role::Admin)?;
+    let c = find_consumer(&app, &id).await?;
+    lift(&app, &op, &agent_subject(&c), &b, "agent.resume", &c.slug).await
+}
+
+async fn pause_person(State(app): State<App>, op: Operator, Json(b): Json<Why>) -> Api {
+    need(&op, Role::Approver)?;
+    let subject = auth::person(&app.config, b.subject.trim()).map_err(bad)?;
+    stop(&app, &op, subject.clone(), &b, "user.pause", &subject).await
+}
+
+async fn resume_person(State(app): State<App>, op: Operator, Json(b): Json<Why>) -> Api {
+    need(&op, Role::Admin)?;
+    // A stop is lifted under the name it is kept under, also after the issuers changed.
+    let given = b.subject.trim();
+    let subject = match app.db.pauses().await?.iter().any(|p| p.subject == given && given.starts_with("user:")) {
+        true => given.to_string(),
+        false => auth::person(&app.config, given).map_err(bad)?,
+    };
+    lift(&app, &op, &subject, &b, "user.resume", &subject).await
+}
+
+async fn stop_everything(State(app): State<App>, op: Operator, Json(b): Json<Why>) -> Api {
+    need(&op, Role::Approver)?;
+    if b.confirm.trim().to_lowercase() != STOP_WORDS {
+        return Err(bad(format!("This refuses every agent on this gateway. To confirm, send the words \"{STOP_WORDS}\" as confirm.")));
+    }
+    stop(&app, &op, Pause::EVERYTHING.into(), &b, "gateway.stop", Pause::EVERYTHING).await
+}
+
+async fn resume_everything(State(app): State<App>, op: Operator, Json(b): Json<Why>) -> Api {
+    lift(&app, &op, Pause::EVERYTHING, &b, "gateway.resume", Pause::EVERYTHING).await
+}
+
+/// Whether all agent traffic is stopped, and how much is at upstreams. The console asks this on every page.
+async fn stop_state(State(app): State<App>, _op: Operator) -> Api {
+    let stops = app.db.pauses().await?;
+    let busy: i64 = at_upstreams(&app).await.values().sum();
+    Ok(Json(json!({
+        "stop": stops.iter().find(|p| p.subject == Pause::EVERYTHING),
+        "paused": stops.iter().filter(|p| p.subject != Pause::EVERYTHING).count(),
+        "at_upstream": busy,
+        "current": !app.stale(),
+    })))
+}
+
+/// Every stop in force: on agents, on people, and on everything.
+async fn list_pauses(State(app): State<App>, _op: Operator) -> Api {
+    let agents: Vec<Consumer> = app.db.list(Table::Consumers).await?;
+    let busy = at_upstreams(&app).await;
+    let out: Vec<Value> = app
+        .db
+        .pauses()
+        .await?
+        .iter()
+        .map(|p| {
+            let agent = agents.iter().find(|c| agent_subject(c) == p.subject);
+            let kind = if p.subject == Pause::EVERYTHING {
+                "everything"
+            } else if p.subject.starts_with("user:") {
+                "user"
+            } else {
+                "agent"
+            };
+            let at_upstream: i64 = match kind {
+                "everything" => busy.values().sum(),
+                _ => busy.get(&label_of(&app, &p.subject, agent.map_or("", |c| &c.slug))).copied().unwrap_or(0),
+            };
+            json!({ "subject": p.subject, "kind": kind, "agent": agent.map(|c| json!({ "id": c.id, "slug": c.slug, "name": c.name })),
+                    "by": p.by, "at": p.at, "reason": p.reason, "at_upstream": at_upstream })
+        })
+        .collect();
+    Ok(Json(json!(out)))
 }
 
 fn expiry(days: Option<i64>) -> Result<Option<String>, ApiError> {
@@ -1270,8 +1498,14 @@ async fn create_operator(State(app): State<App>, op: Operator, Json(b): Json<New
     }
     let (c, token) = issue(&app.db, name, Holder::Operator { roles: b.roles }, expiry(b.expires_days)?, None).await?;
     app.commit().await?;
-    log(&app, &op, "operator.create", name, json!({ "holder": c.holder, "expires_at": c.expires_at })).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "operator": c, "token": token }))).into_response())
+    // The API and the audit log name every role in one list. That the database keeps the roles of
+    // later versions apart, for the sake of earlier replicas, is not theirs to show.
+    let mut shown = json!(c);
+    if let Holder::Operator { roles } = &c.holder {
+        shown["holder"] = json!({ "kind": "operator", "roles": roles });
+    }
+    log(&app, &op, "operator.create", name, json!({ "holder": shown["holder"], "expires_at": c.expires_at })).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "operator": shown, "token": token }))).into_response())
 }
 
 async fn revoke(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api<StatusCode> {

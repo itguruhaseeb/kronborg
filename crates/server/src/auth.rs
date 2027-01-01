@@ -217,6 +217,33 @@ pub fn same_person(a: &str, b: &str) -> bool {
     x == y || ends(x, y) || ends(y, x)
 }
 
+/// The name under which a stop on a person is kept: the one with the issuer, which a caller from
+/// that issuer carries however many issuers are trusted. So a stop keeps holding when a second
+/// issuer is added later. The error says why the name given is nobody's.
+pub fn person(cfg: &Config, subject: &str) -> Result<String, String> {
+    let name = subject
+        .strip_prefix("user:")
+        .filter(|n| !n.trim().is_empty())
+        .ok_or("Name a person as user:<subject>, with the subject that the audit log shows.")?;
+    let issuers: Vec<&str> = cfg.issuers().collect();
+    let Some(first) = issuers.first() else {
+        return Err(
+            "No issuer is trusted, so nobody signs in and there is nobody to pause. Agents with a key are paused by their name.".into()
+        );
+    };
+    if issuers.iter().any(|i| name.strip_prefix(i).is_some_and(|rest| rest.len() > 1 && rest.starts_with('#'))) {
+        return Ok(subject.to_string());
+    }
+    if reads_as_long(name) {
+        let written = name.split('#').next().unwrap_or_default();
+        return Err(format!("This names the issuer {written}, which is not among the trusted ones, so it is nobody."));
+    }
+    if issuers.len() > 1 {
+        return Err(format!("More than one issuer is trusted. Say which one this person signs in through, as user:{first}#{name}."));
+    }
+    Ok(format!("user:{first}#{name}"))
+}
+
 /// Why an access rule for this subject matches nobody although people can sign in, if that is so:
 /// it names an issuer that is not trusted, or names none where several are.
 ///
@@ -253,7 +280,7 @@ pub async fn caller(cfg: &Config, oidc: &Oidc, snap: &Snapshot, slug: &str, toke
             snap.consumers.get(consumer_id).filter(|c| !c.disabled).ok_or_else(|| AuthError::Invalid("the consumer is disabled".into()))?;
         return Ok(Caller {
             label: format!("consumer:{}", consumer.slug),
-            subjects: vec![format!("consumer:{}", consumer.id), "authenticated".into(), "public".into()],
+            subjects: vec![format!("agent:{}", consumer.id), format!("consumer:{}", consumer.id), "authenticated".into(), "public".into()],
             daily_quota: consumer.daily_quota,
         });
     }
@@ -317,12 +344,17 @@ pub async fn operator(cfg: &Config, oidc: &Oidc, snap: &Snapshot, token: &str) -
         }
     }
     let names = groups(&claims[&cfg.oidc_groups_claim]);
-    let roles: Vec<Role> =
-        [(Role::Admin, "admin"), (Role::Publisher, "publisher"), (Role::Reviewer, "reviewer"), (Role::Auditor, "auditor")]
-            .into_iter()
-            .filter(|(_, n)| names.contains(&format!("{}{n}", cfg.role_group_prefix)))
-            .map(|(r, _)| r)
-            .collect();
+    let roles: Vec<Role> = [
+        (Role::Admin, "admin"),
+        (Role::Approver, "approver"),
+        (Role::Publisher, "publisher"),
+        (Role::Reviewer, "reviewer"),
+        (Role::Auditor, "auditor"),
+    ]
+    .into_iter()
+    .filter(|(_, n)| names.contains(&format!("{}{n}", cfg.role_group_prefix)))
+    .map(|(r, _)| r)
+    .collect();
     if roles.is_empty() {
         return Err(AuthError::Invalid("the token carries no Kronborg role".into()));
     }

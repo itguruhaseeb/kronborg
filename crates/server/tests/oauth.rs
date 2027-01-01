@@ -282,6 +282,119 @@ async fn without_an_issuer_a_rule_for_people_waits_and_is_no_fault() {
     assert!(!g.tools(&key).await.is_empty());
 }
 
+const PAUSED: &str = "An operator paused this agent.";
+
+/// Whether this caller is refused as a paused one: the call, and the list of tools.
+async fn is_paused(g: &Gateway, base: &str, token: &str) -> bool {
+    let call = g.rpc_to(base, token, "tools/call", json!({ "name": "shop_getOrder", "arguments": { "id": 1001 } })).await.ok();
+    let list = g.rpc_to(base, token, "tools/list", json!({})).await;
+    let refused = call["result"]["isError"] == true && text(&call["result"]) == PAUSED;
+    assert_eq!(refused, list.status == 403 && list.body["error"]["code"] == -32030, "the call and the list agree: {call} {}", list.body);
+    assert!(refused || call["result"]["isError"] == false, "{call}");
+    refused
+}
+
+/// A person who signs in is paused like an agent with a key. The stop is kept under the name with
+/// the issuer, which that person carries however many issuers are trusted.
+#[tokio::test]
+async fn a_person_who_signs_in_can_be_paused() {
+    let idp = issuer().await;
+    let g = start_with(&["--oidc-issuers", &idp.url]).await;
+    g.ready(json!({})).await;
+    rules(&g, &[&format!("group:{}#support", idp.url)]).await.ok();
+    let aud = format!("{}/mcp/ops", g.url);
+    let (alice, bob) = (idp.token(json!({ "aud": aud })), idp.token(json!({ "aud": aud, "sub": "bob" })));
+    assert!(!is_paused(&g, &g.url, &alice).await && !is_paused(&g, &g.url, &bob).await);
+
+    let long = format!("user:{}#alice", idp.url);
+    let p = g.api("POST", "/pauses", json!({ "subject": "user:alice", "reason": "Left the team" })).await.ok();
+    assert_eq!((p["already"].clone(), p["pause"]["subject"].as_str()), (json!(false), Some(long.as_str())));
+    let before = g.demo.with(|d| d.received);
+    assert!(is_paused(&g, &g.url, &alice).await);
+    assert!(
+        is_paused(&g, &g.url, &idp.token(json!({ "aud": aud, "groups": ["support", "sales"] }))).await,
+        "a new token is the same person"
+    );
+    assert_eq!(g.demo.with(|d| d.received), before);
+    assert!(!is_paused(&g, &g.url, &bob).await);
+
+    let all = g.api("GET", "/pauses", Value::Null).await.ok();
+    assert_eq!(
+        (all[0]["kind"].as_str(), all[0]["subject"].as_str(), all[0]["agent"].clone()),
+        (Some("user"), Some(long.as_str()), Value::Null)
+    );
+    let log = g.audit("").await;
+    let rec = log.iter().find(|r| r["action"] == "user.pause").expect("a record of the pause");
+    assert_eq!(
+        (rec["actor"].as_str(), rec["target"].as_str(), rec["detail"]["reason"].as_str()),
+        (Some("operator:bootstrap"), Some(long.as_str()), Some("Left the team"))
+    );
+    assert_eq!(log.iter().find(|r| r["kind"] == "call" && r["outcome"] == "paused").expect("the refused call")["actor"], "user:alice");
+    // Pausing under the other form of the name is pausing the same person again.
+    assert_eq!(g.api("POST", "/pauses", json!({ "subject": long, "reason": "Again" })).await.ok()["already"], true);
+
+    // An operator who signs in gets the approver role from a group, stops and does not start again.
+    let api = format!("{}/api", g.url);
+    let approver = idp.token(json!({ "aud": api, "sub": "carol", "groups": ["kronborg-approver"] }));
+    assert_eq!(g.api_as(&approver, "GET", "/me", Value::Null).await.ok()["roles"], json!(["approver"]));
+    let why = json!({ "subject": "user:bob", "reason": "Asked to by the owner" });
+    g.api_as(&approver, "POST", "/pauses", why.clone()).await.ok();
+    assert_eq!(g.api_as(&approver, "POST", "/pauses/resume", why.clone()).await.status, 403);
+    assert!(is_paused(&g, &g.url, &bob).await);
+
+    // What is not a person who signs in here is refused, with the reason. In particular this is
+    // no way around the typed confirmation of the stop on everything.
+    for nobody in [
+        "alice",
+        "user:",
+        "user: ",
+        "group:support",
+        "agent:con_1",
+        "consumer:bot",
+        "everything",
+        "user:https://login.elsewhere.example#alice",
+    ] {
+        let r = g.api("POST", "/pauses", json!({ "subject": nobody, "reason": "x" })).await;
+        assert_eq!(r.status, 400, "{nobody}: {}", r.body);
+    }
+    assert_eq!(g.api("POST", "/pauses", json!({ "subject": "user:dave" })).await.status, 400, "a reason is needed");
+    assert_eq!(g.api("GET", "/pauses", Value::Null).await.ok().as_array().unwrap().len(), 2);
+
+    // A second issuer is trusted later, on a replica that starts then. The stop still holds there.
+    let other = issuer().await;
+    let (_later, url) = g.second(&["--oidc-issuers", &format!("{},{}", idp.url, other.url)]).await;
+    assert!(is_paused(&g, &url, &alice).await);
+
+    // An administrator lifts it, under either form of the name.
+    let r = g.api("POST", "/pauses/resume", json!({ "subject": "user:alice", "reason": "Back" })).await.ok();
+    assert_eq!((r["already"].clone(), r["was"]["reason"].as_str()), (json!(false), Some("Left the team")));
+    g.api("POST", "/pauses/resume", json!({ "subject": format!("user:{}#bob", idp.url), "reason": "Back" })).await.ok();
+    assert!(!is_paused(&g, &g.url, &alice).await && !is_paused(&g, &g.url, &bob).await);
+    assert_eq!(g.audit("").await.iter().filter(|r| r["action"] == "user.resume").count(), 2);
+}
+
+/// With several issuers a stop says whose person it means, and holds for that one only.
+#[tokio::test]
+async fn with_two_issuers_a_pause_is_for_one_issuers_person() {
+    let (one, two) = (issuer().await, issuer().await);
+    let g = start_with(&["--oidc-issuers", &format!("{},{}", one.url, two.url)]).await;
+    g.ready(json!({})).await;
+    rules(&g, &[&format!("group:{}#support", one.url), &format!("group:{}#support", two.url)]).await.ok();
+    let aud = format!("{}/mcp/ops", g.url);
+    let (first, second) = (one.token(json!({ "aud": aud })), two.token(json!({ "aud": aud })));
+
+    let r = g.api("POST", "/pauses", json!({ "subject": "user:alice", "reason": "Which one?" })).await;
+    assert!(r.status == 400 && r.body["error"].as_str().unwrap().contains(&format!("user:{}#alice", one.url)), "{}", r.body);
+    assert!(!is_paused(&g, &g.url, &first).await && !is_paused(&g, &g.url, &second).await);
+
+    g.api("POST", "/pauses", json!({ "subject": format!("user:{}#alice", two.url), "reason": "The second one" })).await.ok();
+    assert!(!is_paused(&g, &g.url, &first).await && is_paused(&g, &g.url, &second).await);
+    assert_eq!(g.audit("kind=call&outcome=paused").await[0]["actor"], format!("user:{}#alice", two.url));
+    // Nobody is paused, or gets around a pause, by having a subject that reads like another name.
+    let posing = one.token(json!({ "aud": aud, "sub": format!("{}#alice", two.url) }));
+    assert!(!is_paused(&g, &g.url, &posing).await);
+}
+
 /// A role is a group name, and a group name means what one issuer says it means.
 #[tokio::test]
 async fn with_two_issuers_one_of_them_signs_operators_in() {

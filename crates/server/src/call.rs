@@ -139,6 +139,10 @@ pub async fn search(app: &App, server: &Arc<LiveServer>, caller: &Caller, args: 
         detail: json!({ "client": client, "arguments": args.keys().collect::<Vec<_>>() }),
     };
     rec.detail["arguments_digest"] = app.keys.digest(&canonical(&Value::Object(args.clone()))).into();
+    if let Some(stop) = app.stopped(caller) {
+        rec.detail["stopped"] = stop.scope().into();
+        return rec.done("paused", error(stop.message())).await;
+    }
     let now = chrono::Utc::now().timestamp();
     let key = format!("{}|{}", server.server.slug, caller.label);
     if let Verdict::Limited(s) = app.limiter.per_minute(&key, server.server.rate_per_minute, now).await {
@@ -184,6 +188,13 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
         tool: found.map_or("unknown".into(), |t| t.name.clone()),
         detail: json!({ "trace": trace_id, "client": rq.client }),
     };
+    // A stop comes before everything else: before access, so that a stopped caller learns nothing
+    // new, and before a confirmation, so that one given earlier cannot be used now. It is read from
+    // the configuration as it is at this moment, not as it was when the request came in.
+    if let Some(stop) = app.stopped(rq.caller) {
+        rec.detail["stopped"] = stop.scope().into();
+        return rec.done("paused", error(stop.message())).await;
+    }
     let grant = found.and_then(|t| rq.server.grant(rq.caller, &t.name, t.tool.risk));
     let (Some(tool), Some(grant)) = (found, grant) else {
         // The reply is the same whether the tool is missing or forbidden. The log knows which.
@@ -277,8 +288,28 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
         Verdict::Unavailable => stop!("quota_unavailable", "The gateway cannot check the daily quota right now. Try again shortly."),
     }
 
+    // Asked once more at the last moment before the call leaves: checking the arguments, a person's
+    // confirmation and the limits all took time, and a stop may have arrived meanwhile. From here on
+    // the call is at the upstream, and no stop can take it back.
+    if let Some(stop) = app.stopped(rq.caller) {
+        rec.detail["stopped"] = stop.scope().into();
+        stop!("paused", stop.message())
+    }
+    let at_upstream = app.at_upstream(&rq.caller.label);
     let args = args.as_object().cloned().unwrap_or_default();
-    let reply = match upstream::call(app, &tool.service, &tool.tool, &args, &traceparent).await {
+    let sent = tokio::select! {
+        r = upstream::call(app, &tool.service, &tool.tool, &args, &traceparent) => r,
+        stop = app.until_stopped(rq.caller) => {
+            // The call is at the upstream, which may have acted on it or may yet. What it answers
+            // is not passed on, and the record says that the call had left.
+            drop(at_upstream);
+            rec.detail["stopped"] = stop.scope().into();
+            rec.detail["sent"] = true.into();
+            stop!("paused", stop.message())
+        }
+    };
+    drop(at_upstream);
+    let reply = match sent {
         Ok(r) => r,
         Err(e) => {
             if let upstream::UpstreamError::Unreachable(why) = &e {

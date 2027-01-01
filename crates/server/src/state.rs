@@ -38,6 +38,17 @@ pub struct Inner {
     pub changed: watch::Sender<i64>,
     pub shutdown: tokio_util::sync::CancellationToken,
     reload: tokio::sync::Mutex<Instant>,
+    /// Every stop in force, by its subject. It is kept apart from the snapshot, because it is read
+    /// from the database on its own and far more often, and must not wait for a reload.
+    pub pauses: watch::Sender<Arc<HashMap<String, Pause>>>,
+    started: Instant,
+    /// When this replica last knew that its configuration was the stored one, in milliseconds
+    /// since it started.
+    confirmed: std::sync::atomic::AtomicU64,
+    /// Calls that are at an upstream right now, by caller. Nothing can take those back.
+    pub in_flight: DashMap<String, Arc<std::sync::atomic::AtomicI64>>,
+    /// Names this process among the replicas, for as long as it runs.
+    pub replica: String,
 }
 
 #[derive(Clone)]
@@ -173,6 +184,29 @@ pub struct Snapshot {
     pub servers: HashMap<String, Arc<LiveServer>>,
     pub consumers: HashMap<String, Consumer>,
     pub credentials: HashMap<String, Credential>,
+}
+
+/// The stop that applies to a caller, and whether it is the caller's own or the one on everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    Caller,
+    Everything,
+}
+
+impl Stopped {
+    /// What the caller is told. The operator's reason stays with the operators.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Caller => "An operator paused this agent.",
+            Self::Everything => "An operator stopped all agent traffic on this gateway.",
+        }
+    }
+    pub fn scope(self) -> &'static str {
+        match self {
+            Self::Caller => "caller",
+            Self::Everything => "everything",
+        }
+    }
 }
 
 /// The name agents see. The service prefix keeps two services' `search` tools apart.
@@ -390,6 +424,15 @@ impl LiveServer {
     }
 }
 
+/// A call that is at an upstream. Dropping it says that it is back.
+pub struct AtUpstream(Arc<std::sync::atomic::AtomicI64>);
+
+impl Drop for AtUpstream {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Grant {
     pub skip_confirmation: bool,
@@ -399,6 +442,8 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(config: Config, db: Db, keys: Keys, audit: Audit, egress: Egress) -> anyhow::Result<Self> {
         let snapshot = Snapshot::load(&db, &keys).await?;
+        // Read before the first request is served, so that a stop holds across a restart.
+        let pauses: HashMap<String, Pause> = db.pauses().await?.into_iter().map(|p| (p.subject.clone(), p)).collect();
         let metrics = Metrics::new();
         metrics.config_epoch.set(snapshot.epoch);
         let app = Self(Arc::new(Inner {
@@ -409,6 +454,11 @@ impl App {
             runtimes: DashMap::new(),
             shutdown: Default::default(),
             reload: tokio::sync::Mutex::new(Instant::now()),
+            pauses: watch::Sender::new(Arc::new(pauses)),
+            started: Instant::now(),
+            confirmed: std::sync::atomic::AtomicU64::new(0),
+            in_flight: DashMap::new(),
+            replica: new_id("rep"),
             config,
             db,
             keys,
@@ -423,10 +473,48 @@ impl App {
         self.snapshot.load_full()
     }
 
-    /// Reloads if the stored epoch differs from the one being served.
+    /// Whether an operator has stopped this caller, or everything.
+    ///
+    /// A stop on an agent is stored as `agent:<id>`, and one on a person under the name with the
+    /// issuer, which every caller from that issuer carries however many issuers there are.
+    pub fn stopped(&self, caller: &Caller) -> Option<Stopped> {
+        let pauses = self.pauses.borrow();
+        if pauses.is_empty() {
+            return None;
+        }
+        if pauses.contains_key(Pause::EVERYTHING) {
+            return Some(Stopped::Everything);
+        }
+        let named = |s: &&String| s.starts_with("agent:") || s.starts_with("user:");
+        caller.subjects.iter().filter(named).any(|s| pauses.contains_key(s)).then_some(Stopped::Caller)
+    }
+
+    /// Takes the stops as they are stored. Whoever waits on them hears of a change.
+    fn take_stops(&self, stored: Vec<Pause>) {
+        let next: HashMap<String, Pause> = stored.into_iter().map(|p| (p.subject.clone(), p)).collect();
+        self.pauses.send_if_modified(|now| {
+            let changed = **now != next;
+            if changed {
+                *now = Arc::new(next);
+            }
+            changed
+        });
+        self.metrics.pauses.set(self.pauses.borrow().len() as i64);
+    }
+
+    /// Brings this replica up to date with what is stored: the stops, always, and the rest of the
+    /// configuration if its epoch differs from the one being served.
+    ///
+    /// The stops come first and do not wait for the reload, which can take a while. One pass runs
+    /// at a time, so a pass that read earlier never overwrites what a later one found.
     pub async fn refresh(&self) -> anyhow::Result<()> {
         let mut confirmed = self.reload.lock().await;
-        if self.db.epoch().await? != self.snap().epoch {
+        // A question this small is answered at once or not at all. Without a limit, a connection
+        // that has gone silent would hold every later pass up behind this one.
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(5), self.db.epoch_and_pauses());
+        let (epoch, stops) = asked.await.map_err(|_| anyhow::anyhow!("the database did not answer within 5 seconds"))??;
+        self.take_stops(stops);
+        if epoch != self.snap().epoch {
             // A replica that runs an earlier version may be what changed the configuration.
             crate::registry::reconcile(&self.db).await?;
             let next = Snapshot::load(&self.db, &self.keys).await?;
@@ -436,7 +524,55 @@ impl App {
             self.changed.send_replace(epoch);
         }
         *confirmed = Instant::now();
+        let was_stale = self.stale();
+        self.confirmed.store(self.started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        if was_stale {
+            tracing::info!("the configuration is known to be current again; serving agents");
+            self.pauses.send_modify(|_| {});
+        }
         Ok(())
+    }
+
+    /// Whether this replica has gone too long without knowing that its configuration is the stored
+    /// one. A stop may then not have reached it, so it refuses agent traffic until it knows again.
+    pub fn stale(&self) -> bool {
+        let limit = self.config.max_config_age * 1000;
+        let age = (self.started.elapsed().as_millis() as u64).saturating_sub(self.confirmed.load(std::sync::atomic::Ordering::Relaxed));
+        limit > 0 && age > limit
+    }
+
+    /// Tells whoever holds work open that this replica no longer knows whether it is current.
+    pub fn note_stale(&self) {
+        self.pauses.send_modify(|_| {});
+    }
+
+    /// Counts a call as being at an upstream until the returned guard is dropped.
+    pub fn at_upstream(&self, caller: &str) -> AtUpstream {
+        let n = self.in_flight.entry(caller.to_string()).or_default().clone();
+        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        AtUpstream(n)
+    }
+
+    /// The calls this replica has at upstreams right now, by caller.
+    pub fn at_upstreams(&self) -> HashMap<String, i64> {
+        let count = |e: dashmap::mapref::multiple::RefMulti<'_, String, Arc<std::sync::atomic::AtomicI64>>| {
+            (e.key().clone(), e.value().load(std::sync::atomic::Ordering::Relaxed))
+        };
+        self.in_flight.iter().map(count).filter(|(_, n)| *n > 0).collect()
+    }
+
+    /// Resolves once an operator has stopped this caller, or everything. For work that is held
+    /// open: a stop ends it, and does not wait for it.
+    pub async fn until_stopped(&self, caller: &Caller) -> Stopped {
+        let mut changed = self.pauses.subscribe();
+        loop {
+            if let Some(s) = self.stopped(caller) {
+                return s;
+            }
+            if changed.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
     }
 
     pub async fn note_config_age(&self) {

@@ -11,6 +11,7 @@ pub struct Metrics {
     pub config_epoch: IntGauge,
     pub config_age: IntGauge,
     pub pending_revisions: IntGauge,
+    pub pauses: IntGauge,
 }
 
 const BUCKETS: &[f64] = &[0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
@@ -50,6 +51,7 @@ impl Metrics {
             config_epoch: gauge("kronborg_config_epoch", "Configuration version this replica serves."),
             config_age: gauge("kronborg_config_age_seconds", "Seconds since this replica last confirmed its configuration."),
             pending_revisions: gauge("kronborg_pending_revisions", "Revisions waiting for review."),
+            pauses: gauge("kronborg_pauses", "Stops in force: paused agents and people, and the stop on all agent traffic."),
             registry,
         }
     }

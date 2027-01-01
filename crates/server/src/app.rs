@@ -135,11 +135,17 @@ pub fn router(app: App) -> Router {
         .with_state(app)
 }
 
-/// Ready as long as a configuration is loaded. A database outage does not take the data plane down.
+/// Ready while the configuration is known to be current, or was a short while ago.
+///
+/// A short database outage does not take the data plane down. A long one does: a replica that has
+/// not been able to read the configuration for `KRONBORG_MAX_CONFIG_AGE` may have missed a stop, so
+/// it serves no agent and says here that traffic should go elsewhere.
 async fn ready(State(app): State<App>) -> Response {
-    let db = app.db.epoch().await.is_ok();
-    let body = serde_json::json!({ "ready": !app.shutdown.is_cancelled(), "database": db, "epoch": app.snap().epoch });
-    let status = if app.shutdown.is_cancelled() { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+    // A probe wants its answer now, also when the database has gone silent.
+    let db = matches!(tokio::time::timeout(std::time::Duration::from_secs(1), app.db.epoch()).await, Ok(Ok(_)));
+    let ready = !app.shutdown.is_cancelled() && !app.stale();
+    let body = serde_json::json!({ "ready": ready, "database": db, "epoch": app.snap().epoch, "config_current": !app.stale() });
+    let status = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     (status, axum::Json(body)).into_response()
 }
 

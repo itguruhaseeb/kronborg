@@ -98,7 +98,17 @@ impl Db {
         .execute(&pool)
         .await
         .context("cannot prepare the database")?;
-        Ok(Self { pool })
+        // The same holds for these: earlier versions never touch them.
+        let later = [
+            "CREATE TABLE IF NOT EXISTS pauses (subject TEXT PRIMARY KEY, doc TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS replicas (id TEXT PRIMARY KEY, at BIGINT NOT NULL, doc TEXT NOT NULL)",
+        ];
+        for q in later {
+            sqlx::query(q).execute(&pool).await.context("cannot prepare the database")?;
+        }
+        let db = Self { pool };
+        db.index_audit_by_actor(sqlite).await;
+        Ok(db)
     }
 
     pub async fn epoch(&self) -> anyhow::Result<i64> {
@@ -452,6 +462,89 @@ impl Db {
             }
         }
         Ok(out)
+    }
+
+    /// An index that answers "when did this caller last call" without reading the whole log.
+    ///
+    /// On PostgreSQL it is built without holding up writes to the log, so that replicas of an
+    /// earlier version keep serving while this one starts. If it cannot be built, the question is
+    /// answered more slowly and nothing else changes, so a failure here is not one of the start.
+    async fn index_audit_by_actor(&self, sqlite: bool) {
+        let q = if sqlite {
+            "CREATE INDEX IF NOT EXISTS audit_actor_at ON audit (actor, at)"
+        } else {
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_actor_at ON audit (actor, at)"
+        };
+        if let Err(e) = sqlx::query(q).execute(&self.pool).await {
+            tracing::warn!(error = %e, "cannot index the audit log by caller; the list of agents will be slower");
+        }
+    }
+
+    /// When each agent last made a call, by its identifier. Agents that never called are left out.
+    ///
+    /// Read from the audit log through the index by caller, one step for each agent.
+    pub async fn last_calls(&self) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let q = "SELECT c.slug, (SELECT MAX(a.at) FROM audit a WHERE a.actor = 'consumer:' || c.slug AND a.kind = 'call') FROM consumers c";
+        let rows = sqlx::query(q).fetch_all(&self.pool).await?;
+        Ok(rows.iter().filter_map(|r| Some((r.try_get::<String, _>(0).ok()?, r.try_get::<Option<String>, _>(1).ok()??))).collect())
+    }
+
+    /// The stored epoch and every stop in force, in one question and from one moment.
+    ///
+    /// Every replica asks this twice a second. It is what carries a stop from one to the others.
+    pub async fn epoch_and_pauses(&self) -> anyhow::Result<(i64, Vec<Pause>)> {
+        let q =
+            "SELECT 'epoch' AS what, CAST(value AS TEXT) AS doc FROM meta WHERE name = 'epoch' UNION ALL SELECT 'pause', doc FROM pauses";
+        let (mut epoch, mut pauses) = (None, vec![]);
+        for row in sqlx::query(q).fetch_all(&self.pool).await? {
+            let text: String = row.try_get("doc")?;
+            if row.try_get::<String, _>("what")? == "epoch" {
+                epoch = Some(text.trim().parse()?);
+            } else {
+                pauses.push(serde_json::from_str(&text)?);
+            }
+        }
+        Ok((epoch.context("the database has no epoch")?, pauses))
+    }
+
+    /// Every stop that is in force.
+    pub async fn pauses(&self) -> anyhow::Result<Vec<Pause>> {
+        sqlx::query("SELECT doc FROM pauses ORDER BY subject").fetch_all(&self.pool).await?.iter().map(doc).collect()
+    }
+
+    /// Stores a stop. `false` says that one was in force already, and that it was left as it was.
+    pub async fn pause(&self, p: &Pause) -> anyhow::Result<bool> {
+        let q = "INSERT INTO pauses (subject, doc) VALUES ($1, $2) ON CONFLICT (subject) DO NOTHING";
+        Ok(sqlx::query(q).bind(&p.subject).bind(text(p)).execute(&self.pool).await?.rows_affected() == 1)
+    }
+
+    /// Lifts a stop and returns it, if there was one.
+    pub async fn resume(&self, subject: &str) -> anyhow::Result<Option<Pause>> {
+        let row = sqlx::query("SELECT doc FROM pauses WHERE subject = $1").bind(subject).fetch_optional(&self.pool).await?;
+        let Some(was) = row.as_ref().map(doc::<Pause>).transpose()? else { return Ok(None) };
+        let gone = sqlx::query("DELETE FROM pauses WHERE subject = $1").bind(subject).execute(&self.pool).await?.rows_affected();
+        Ok((gone == 1).then_some(was))
+    }
+
+    /// What this replica says about itself, for the others to read: the calls it has at upstreams.
+    pub async fn report(&self, replica: &str, now: i64, doc: &str) -> anyhow::Result<()> {
+        let q =
+            "INSERT INTO replicas (id, at, doc) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET at = excluded.at, doc = excluded.doc";
+        sqlx::query(q).bind(replica).bind(now).bind(doc).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// What the other replicas said about themselves since `since`.
+    pub async fn reports(&self, except: &str, since: i64) -> anyhow::Result<Vec<String>> {
+        let rows =
+            sqlx::query("SELECT doc FROM replicas WHERE id <> $1 AND at >= $2").bind(except).bind(since).fetch_all(&self.pool).await?;
+        rows.iter().map(|r| Ok(r.try_get::<String, _>(0)?)).collect()
+    }
+
+    /// Forgets replicas that have said nothing for a while.
+    pub async fn forget_replicas(&self, before: i64) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM replicas WHERE at < $1").bind(before).execute(&self.pool).await?;
+        Ok(())
     }
 
     /// What is kept about each service's source, by service id.
