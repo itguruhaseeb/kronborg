@@ -125,15 +125,18 @@ def tool(name, arguments):
 
 
 def with_approval(name, arguments):
-    """A tool call that a person may have to approve. Sends the same call again until it is decided."""
+    """A tool call that a person may have to approve. Sends the same call again until it is decided.
+
+    Returns `ok` when it ran after a wait, `unasked` when it ran at once, `refused` or `failed`."""
     say(f"  tool   {name} {json.dumps(arguments)}")
-    say("         This cannot be undone, so the gateway asks an approver first and holds the call meanwhile.")
+    say("         This cannot be undone. Where the server asks an approver first, the gateway holds the call until one decides.")
     say(f"         Approve or refuse it in the console:  {gateway}/#/approvals")
-    until, told = time.time() + args.wait, False
+    began, until, told = time.time(), time.time() + args.wait, False
     while True:
         what, answer = call_tool(name, arguments)
         if what != "waiting":
-            return what, answer
+            # An answer at once means that nobody was asked: this server does not hold this call.
+            return ("unasked" if what == "ok" and not told and time.time() - began < 1 else what), answer
         if not told:
             told = True
             say("         Nobody has decided yet, and nothing has run. The agent sends the same call again until somebody does.")
@@ -160,6 +163,9 @@ def job():
     elif what == "refused":
         say(f"         {answer}")
         ask_model(f"The refund of order {args.order} was refused by a person. Write one sentence for the customer.")
+    elif what == "unasked":
+        say(f"         the refund ran at once: {json.dumps(answer)[:90]}")
+        say(f"         Nobody was asked. On the server `{args.server}`, set Ask a person before and Who is asked to see a call wait.")
     else:
         say(f"         the refund did not run: {answer}")
     say()
