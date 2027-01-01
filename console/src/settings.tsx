@@ -205,7 +205,7 @@ export function SignInSettings({ me }: { me: Me }) {
                       <td>
                         {of[0].name ? (
                           <>
-                            <b>{of[0].name}</b> <small className="mono">{p}</small>
+                            <b><bdi>{of[0].name}</bdi></b> <small className="mono">{p}</small>
                           </>
                         ) : (
                           <b>{p}</b>

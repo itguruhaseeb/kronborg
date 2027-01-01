@@ -258,15 +258,22 @@ async fn callback(State(app): State<App>, headers: HeaderMap, Query(q): Query<Ha
 }
 
 /// What the provider calls the person: the `name` claim, or else `preferred_username`. It is shown
-/// beside issuer and subject and nothing else is done with it, so it is cut short and kept to one line.
+/// beside issuer and subject and nothing else is done with it, so it is cut short and kept to one
+/// line. Characters that draw nothing or turn the direction of the text are taken out first, so a
+/// name cannot be drawn as something it does not say; a name of only such characters is no name.
 fn display_name(claims: &Value) -> String {
-    let said = ["name", "preferred_username"]
+    ["name", "preferred_username"]
         .iter()
         .filter_map(|c| claims[*c].as_str())
-        .map(str::trim)
+        .map(|n| n.chars().filter(|c| !c.is_control() && !unseen(*c)).collect::<String>())
+        .map(|n| n.trim().chars().take(80).collect::<String>().trim_end().to_string())
         .find(|n| !n.is_empty())
-        .unwrap_or_default();
-    said.chars().filter(|c| !c.is_control()).take(80).collect()
+        .unwrap_or_default()
+}
+
+/// Zero-width characters, direction marks and direction overrides.
+fn unseen(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{061c}')
 }
 
 /// When a session has to be renewed next: when its ID token runs out, and after an hour at the latest.
@@ -667,6 +674,10 @@ mod tests {
         assert_eq!(display_name(&json!({ "name": 7 })), "");
         assert_eq!(display_name(&json!({ "name": "Dana\nadmin\u{1b}[31m" })), "Danaadmin[31m");
         assert_eq!(display_name(&json!({ "name": "x".repeat(500) })).chars().count(), 80);
+        assert_eq!(display_name(&json!({ "name": "Vic\u{202e})nimda( ada-bus:resu" })), "Vic)nimda( ada-bus:resu");
+        assert_eq!(display_name(&json!({ "name": "\u{200b}\u{200b}", "preferred_username": "dana" })), "dana");
+        assert_eq!(display_name(&json!({ "name": " \u{feff}\u{2066} \u{061c}" })), "");
+        assert_eq!(display_name(&json!({ "name": "\u{200f}Dana\u{2069} \u{200d}Example\u{2060}" })), "Dana Example");
     }
 
     #[test]
