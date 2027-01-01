@@ -86,10 +86,16 @@ def demo(method="GET", path="/demo/state"):
 
 
 def settle():
-    """Waits until every replica serves the newest configuration. One instance settles at once."""
+    """Waits until every replica serves the newest configuration. One instance settles at once.
+
+    A replica does not say which one it is, so this asks often enough to have met each. Behind a
+    balancer that takes turns, a few requests would do. A Kubernetes service picks at random: eight
+    requests all reach the one of two replicas that is behind once in 256 times, and the checks that
+    follow then fail on it. Thirty-two make that once in four thousand million.
+    """
     deadline = time.time() + 20
     while time.time() < deadline:
-        epochs = [http("GET", f"{URL}/readyz")[2].get("epoch") for _ in range(8)]
+        epochs = [http("GET", f"{URL}/readyz")[2].get("epoch") for _ in range(32)]
         if len(set(epochs)) == 1 and epochs[0] >= settle.newest:
             settle.newest = epochs[0]
             return
