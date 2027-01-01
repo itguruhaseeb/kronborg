@@ -42,7 +42,11 @@ helm install kronborg deploy/helm/kronborg \
   --set ingress.enabled=true --set ingress.host=mcp.example.com
 ```
 
-The chart uses the released image of its own version. To take the image from your own registry, set `image.repository`. The chart sets probes, a disruption budget, and a restricted security context. Autoscaling and a Prometheus `ServiceMonitor` are options in [values.yaml](../deploy/helm/kronborg/values.yaml). The chart is linted and rendered in tests. It has not been run on a live cluster yet.
+The chart uses the released image of its own version. To take the image from your own registry, set `image.repository`. The chart sets probes, a disruption budget, and a restricted security context. Autoscaling and a Prometheus `ServiceMonitor` are options in [values.yaml](../deploy/helm/kronborg/values.yaml), and so are the approval notices (`approvals.webhook`), the limits for requests to models (`models`) and the export of spans (`otlp`). Any other setting of `kronborg serve --help` goes into `extraEnv`.
+
+With an ingress in front, let it accept requests as large as `models.maxRequestBytes` and wait as long as `models.timeoutSeconds`, or requests to models with images and long streamed answers end at the ingress. For ingress-nginx that is `nginx.ingress.kubernetes.io/proxy-body-size` and `proxy-read-timeout` under `ingress.annotations`.
+
+Each change is tested by installing the chart on a [kind](https://kind.sigs.k8s.io/) cluster with two replicas and a PostgreSQL, and running the end-to-end test against it. The ingress, autoscaling and the `ServiceMonitor` are rendered there and not run.
 
 ## Check the settings: `kronborg doctor`
 

@@ -62,6 +62,7 @@ Agents with an owner, and the controls that stop them.
   - The run page links a call that is held to its request under Approvals, and the agent page says what waits for approval.
   - The sample data has a mock model provider, the route `assistants` with a budget, and six named runs, four of which end in a call that waits for an approver.
   - With 100,000 audit records of one day the Overview answers in about a third of a second on SQLite and faster on PostgreSQL.
+- **Helm chart.** New values for what came with this version: `models` (request size, tokens reserved for an image, requests at once, timeout), `oidc.modelScope`, `otlp` (endpoint, service name, headers from the secret) and `service.nodePort`. The chart is now installed on a kind cluster in CI, with two replicas and a PostgreSQL, and the end-to-end test runs against it.
 
 ## 0.1.2, 2027-01-01
 
