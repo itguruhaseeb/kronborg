@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { type Auth, type Service, type Settings, api } from "./api";
+import { type Auth, type Me, type Service, type Settings, api } from "./api";
 import { Badge, Confirm, Empty, Field, Modal, Page, Panel, Problem, StatusBadge, go, num, slugify, useAction, useApi, when } from "./ui";
 
 export function AuthFields({ auth, secret, onAuth, onSecret }: { auth: Auth; secret: string; onAuth: (a: Auth) => void; onSecret: (s: string) => void }) {
@@ -229,7 +229,7 @@ function CredentialForm({ s, onDone }: { s: Service; onDone: () => void }) {
   const [secret, setSecret] = useState("");
   const { busy, error, run } = useAction();
   return (
-    <Modal title="Replace the credential" onClose={onDone}>
+    <Modal title={hasCredential(s) ? "Replace the credential" : "Set the credential"} onClose={onDone}>
       <form
         onSubmit={async (e) => {
           e.preventDefault();
@@ -300,12 +300,30 @@ function SettingsForm({ s, onDone }: { s: Service; onDone: () => void }) {
   );
 }
 
-export function ServicePage({ id }: { id: string }) {
+const hasCredential = (s: Service) => s.auth.type !== "none" || !!s.credential_origin;
+
+/** Who last changed the credential, as far as the gateway has it on record. */
+function CredentialChange({ s }: { s: Service }) {
+  const c = s.credential_changed;
+  if (!c) return null;
+  const verb = c.stored ? "Last stored" : "Removed";
+  if (c.by) return <> {verb} by {c.by} on {when(c.at)}.</>;
+  return (
+    <>
+      {" "}
+      {verb} on {when(c.at)}. The version that stored it did not note who did. <a href="#/audit/service.credential">The audit log</a> has the record.
+    </>
+  );
+}
+
+export function ServicePage({ id, me }: { id: string; me: Me }) {
   const { data: s, error, reload } = useApi<Service>(`/services/${id}`);
   const act = useAction();
   const [cred, setCred] = useState(false);
   const [note, setNote] = useState("");
   if (!s) return <Page title="Service"><Problem text={error} /></Page>;
+  // With two-person review on, one publisher does not swap the credential under tools in use.
+  const adminOnly = me.two_person_review && !!s.live && hasCredential(s) && !me.roles.includes("admin");
   const t = s.live?.tools;
   // Whether the revision that waits is the one to decide about the difference from the source.
   const held = !!s.pending && (s.pending.origin === "drift" || s.pending.catalog === s.drift?.catalog);
@@ -452,14 +470,20 @@ export function ServicePage({ id }: { id: string }) {
       <Panel
         title="Credential"
         note={
-          s.auth.type === "none"
-            ? "Calls go out without a credential."
-            : `Sent as ${s.auth.type.replace("_", " ")}, only to ${s.credential_origin ?? "nowhere yet"}.`
+          <>
+            {s.auth.type === "none"
+              ? "Calls go out without a credential."
+              : `Sent as ${s.auth.type.replace("_", " ")}, only to ${s.credential_origin ?? "nowhere yet"}.`}
+            <CredentialChange s={s} />
+            {adminOnly && " This service is live and two-person review is on, so replacing the credential needs the admin role."}
+          </>
         }
         actions={
-          <button type="button" onClick={() => setCred(true)}>
-            Replace
-          </button>
+          adminOnly ? undefined : (
+            <button type="button" onClick={() => setCred(true)}>
+              {hasCredential(s) ? "Replace" : "Set"}
+            </button>
+          )
         }
       >
         {null}

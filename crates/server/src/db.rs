@@ -52,6 +52,8 @@ pub struct Submitted {
     pub created_by: String,
     #[serde(default)]
     pub contributors: Vec<String>,
+    #[serde(default)]
+    pub origin: String,
 }
 
 fn doc<T: DeserializeOwned>(r: &AnyRow) -> anyhow::Result<T> {
@@ -190,18 +192,16 @@ impl Db {
         sqlx::query(q).bind(service_id).fetch_optional(&self.pool).await?.as_ref().map(doc).transpose()
     }
 
-    /// The first revision of a service with this base URL, however many revisions came after it.
-    pub async fn first_revision_at(&self, service_id: &str, base_url: &str) -> anyhow::Result<Option<Submitted>> {
+    /// What every revision of a service after this number says about who submitted it, oldest first.
+    pub async fn submitted_after(&self, service_id: &str, mut after: i64) -> anyhow::Result<Vec<Submitted>> {
         let q = "SELECT doc FROM revisions WHERE service_id = $1 AND number > $2 ORDER BY number LIMIT 50";
-        let mut after = 0;
+        let mut all = vec![];
         loop {
             let rows = sqlx::query(q).bind(service_id).bind(after).fetch_all(&self.pool).await?;
             let page: Vec<Submitted> = rows.iter().map(doc).collect::<anyhow::Result<_>>()?;
-            let Some(last) = page.last() else { return Ok(None) };
+            let Some(last) = page.last() else { return Ok(all) };
             after = last.number;
-            if let Some(found) = page.into_iter().find(|r| r.base_url == base_url) {
-                return Ok(Some(found));
-            }
+            all.extend(page);
         }
     }
 
@@ -335,7 +335,9 @@ impl Db {
         Ok(())
     }
 
-    pub async fn set_secret(&self, service_id: &str, origin: &str, sealed: &str) -> anyhow::Result<()> {
+    /// Returns the time that it stored, which says which change of the credential this was.
+    pub async fn set_secret(&self, service_id: &str, origin: &str, sealed: &str) -> anyhow::Result<String> {
+        let at = now();
         sqlx::query(
             "INSERT INTO secrets (service_id, origin, sealed, updated_at) VALUES ($1,$2,$3,$4) \
              ON CONFLICT (service_id) DO UPDATE SET origin = excluded.origin, sealed = excluded.sealed, \
@@ -344,10 +346,17 @@ impl Db {
         .bind(service_id)
         .bind(origin)
         .bind(sealed)
-        .bind(now())
+        .bind(&at)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(at)
+    }
+
+    /// The host that a service's credential is for, and when it was stored.
+    pub async fn secret_stored(&self, service_id: &str) -> anyhow::Result<Option<(String, String)>> {
+        let row =
+            sqlx::query("SELECT origin, updated_at FROM secrets WHERE service_id = $1").bind(service_id).fetch_optional(&self.pool).await?;
+        row.map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).transpose()
     }
 
     pub async fn clear_secret(&self, service_id: &str) -> anyhow::Result<()> {
@@ -419,21 +428,30 @@ impl Db {
     }
 
     /// Newest first. Empty filters match everything; `before` is exclusive.
+    /// Records before the time `before`, newest first.
+    ///
+    /// Several records can share a time, and the next page starts before the time of this page's
+    /// last record. So a page never stops inside such a group: it takes all of it, and can be
+    /// longer than `limit` by that much.
     pub async fn audit(&self, kind: &str, outcome: &str, search: &str, before: &str, limit: i64) -> anyhow::Result<Vec<AuditRow>> {
+        const FILTER: &str = "($1 = '' OR kind = $1) AND ($2 = '' OR outcome = $2) AND (actor LIKE $3 OR target LIKE $3 OR action LIKE $3)";
+        const ORDER: &str = "ORDER BY at DESC, chain DESC, seq DESC";
         let like = format!("%{}%", search.replace(['%', '_'], ""));
-        let rows = sqlx::query(
-            "SELECT * FROM audit WHERE ($1 = '' OR kind = $1) AND ($2 = '' OR outcome = $2) \
-             AND (actor LIKE $3 OR target LIKE $3 OR action LIKE $3) AND ($4 = '' OR at < $4) \
-             ORDER BY at DESC, seq DESC LIMIT $5",
-        )
-        .bind(kind)
-        .bind(outcome)
-        .bind(like)
-        .bind(before)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(audit_row).collect()
+        let page = format!("SELECT * FROM audit WHERE {FILTER} AND ($4 = '' OR at < $4) {ORDER} LIMIT $5");
+        let rows =
+            sqlx::query(AssertSqlSafe(page)).bind(kind).bind(outcome).bind(&like).bind(before).bind(limit).fetch_all(&self.pool).await?;
+        let mut out: Vec<AuditRow> = rows.iter().map(audit_row).collect::<anyhow::Result<_>>()?;
+        if out.len() as i64 == limit
+            && let Some(last) = out.last().map(|r| r.at.clone())
+        {
+            let group = format!("SELECT * FROM audit WHERE {FILTER} AND at = $4 {ORDER}");
+            let rows = sqlx::query(AssertSqlSafe(group)).bind(kind).bind(outcome).bind(&like).bind(&last).fetch_all(&self.pool).await?;
+            out.retain(|r| r.at != last);
+            for r in &rows {
+                out.push(audit_row(r)?);
+            }
+        }
+        Ok(out)
     }
 
     /// What is kept about each service's source, by service id.

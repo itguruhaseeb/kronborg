@@ -2,6 +2,30 @@
 
 This project follows [semantic versioning](https://semver.org). Before 1.0, a minor version can contain breaking changes, which are listed here.
 
+## Unreleased
+
+- Sign-in with more than one issuer. Two issuers can give two people the same subject and two groups the same name, so with more than one issuer a name says which issuer it is from: `user:https://login.example.com#alice`. Access rules, limits, reviews and the audit log use that form. With one issuer nothing changes, and the long form works there too. Read the note on upgrading below the list.
+  - A rule for a user or a group that names no issuer matches nobody once there are several. A new rule that can match nobody is refused (400). A stored one is listed for its server under `unmatched` with the reason, and the console marks the server as needing attention.
+  - Operator roles come from the groups of one issuer. With several issuers, name it with the new setting `KRONBORG_OIDC_OPERATOR_ISSUER` (Helm: `oidc.operatorIssuer`). Without it, operators sign in with operator tokens only.
+  - Two-person review takes `user:alice` and `user:<issuer>#alice` for one person.
+  - An issuer that does not answer no longer holds up callers who sign in elsewhere. Its keys are kept for an hour, read again at most every 30 seconds when a token names an unknown key, and the last ones stay valid while it is away.
+- One name, one tool. Two services can arrive at the same tool name on a server, as `admin_users` of `crm` and `users` of `crm-admin` do. Saving such a server is refused (400), and so is approving a revision that would bring such a pair to a server (409). Both answers name the tools. A pair that is already stored is offered under neither name, and the server lists it under `clashes`.
+- Two-person review and the credential. With two-person review on, only an administrator can replace or remove the credential of a service that has a live revision. A publisher gets 403 and the credential in use stays. A publisher still stores the first credential of a service that has none. Every change and every refused attempt is an audit record, and the service page shows who last changed the credential and when (`credential_changed`). Without two-person review nothing changes.
+- Two-person review and MCP servers. Everyone who submitted a revision with an MCP server's address counts as an author of what that server lists later, not only the first person. That includes whoever points a service back to an address it had before.
+- Masking covers more of what a model reads: the text of an error that quotes the upstream, links and embedded resources, the names of fields where a name is itself data, and card numbers that are bare numbers.
+- Search mode: a search is a call. It counts against the server's rate limit and is in the audit log under `search_tools`.
+- Audit log: the API pages without losing records that share a time. Pass the `at` of the last record as `before`. The line that the process log carries for each record now has all of its fields, so a shipped log can stand in for the table.
+- `KRONBORG_ALLOWED_ORIGINS` works in browsers: pages from those origins get the answers a browser asks for first (CORS) at MCP endpoints.
+- Console: on a phone, warnings on the review page wrap, and the bar with the decision is on the screen from the start. The second button of a confirmation is called **Cancel**. Servers that need attention are marked in the list.
+- A server can be sent back to the API as it was read: `POST` and `PUT` accept the fields that the API adds and leave them out.
+- While a replica that runs 0.1.0 is still up, an address it set is attributed from its audit record. If that record is late, the gateway asks the log again for a minute and does not settle on a guess. The first start reads the log once for all services.
+- A check of the console in a browser runs for every push: each page on a phone and a desktop size, with no script errors, nothing cut off, and every control reachable by keyboard. `make console-check` runs it locally.
+- Upgrading from 0.1.1 or 0.1.0: nothing to run, and the database stays usable by both.
+  - If you use one issuer or none, rules and names work as before.
+  - If you use several issuers: rewrite `user:` and `group:` rules in the long form, which you can do before upgrading, and set `KRONBORG_OIDC_OPERATOR_ISSUER` if operators sign in with OAuth. Until then those rules match nobody and operators need operator tokens. The console shows which servers are affected.
+  - If two-person review is on: replacing a credential of a live service now needs the admin role.
+  - If two of your services already share a tool name on a server, neither tool is offered until one is left out. The server's page names them.
+
 ## 0.1.1, 2027-01-01
 
 A security release. Everyone who runs 0.1.0 should upgrade.

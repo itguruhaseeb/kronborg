@@ -33,6 +33,8 @@ spec:
               value: {{ required "publicUrl is required" .Values.publicUrl | quote }}
             - name: KRONBORG_OIDC_ISSUERS
               value: {{ join "," .Values.oidc.issuers | quote }}
+            - name: KRONBORG_OIDC_OPERATOR_ISSUER
+              value: {{ .Values.oidc.operatorIssuer | quote }}
             - name: KRONBORG_EGRESS_ALLOW
               value: {{ join "," .Values.egressAllow | quote }}
             - name: KRONBORG_TWO_PERSON_REVIEW

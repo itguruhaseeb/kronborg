@@ -56,6 +56,16 @@ fn luhn(s: &str) -> bool {
     digits.iter().any(|d| *d != 0) && sum.is_multiple_of(10)
 }
 
+/// Whether a bare number is a payment card number: its length, its first digits and its check digit.
+///
+/// A number has no context around it, and timestamps and identifiers are numbers of this size too.
+/// One in ten of them has a valid check digit by chance, so the first digits must also be ones that
+/// card networks issue: 3, 4, 5 or 6, or 2221 to 2720.
+fn card_number(digits: &str) -> bool {
+    let issued = matches!(digits.as_bytes().first(), Some(b'3'..=b'6')) || digits.get(..4).is_some_and(|p| ("2221"..="2720").contains(&p));
+    (15..=19).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) && issued && luhn(digits)
+}
+
 pub struct Redactor<'a> {
     pub classes: &'a [DataClass],
     pub hits: Vec<DataClass>,
@@ -95,6 +105,23 @@ impl<'a> Redactor<'a> {
                     let own = classify(k).filter(|c| self.classes.contains(c));
                     self.walk(x, forced.or(own));
                 }
+                // A name can be data too, as in a map from email address to something.
+                let before = self.hits.len();
+                let names: Vec<String> = m.keys().map(|k| self.text(k)).collect();
+                if self.hits.len() > before {
+                    let mut clean = serde_json::Map::new();
+                    for ((_, x), name) in std::mem::take(m).into_iter().zip(names) {
+                        // Two names can become the same mask. A number keeps their values apart.
+                        let mut unique = name.clone();
+                        let mut n = 2;
+                        while clean.contains_key(&unique) {
+                            unique = format!("{name} {n}");
+                            n += 1;
+                        }
+                        clean.insert(unique, x);
+                    }
+                    *m = clean;
+                }
             }
             Value::Array(a) => a.iter_mut().for_each(|x| self.walk(x, forced)),
             Value::String(_) | Value::Number(_) if forced.is_some() => {
@@ -107,6 +134,10 @@ impl<'a> Redactor<'a> {
                 if t != *s {
                     *s = t;
                 }
+            }
+            Value::Number(n) if self.classes.contains(&DataClass::Financial) && card_number(&n.to_string()) => {
+                self.hits.push(DataClass::Financial);
+                *v = mask(DataClass::Financial).into();
             }
             _ => {}
         }
@@ -135,6 +166,28 @@ mod tests {
             })
         );
         assert_eq!(r.hits.len(), 3);
+    }
+
+    #[test]
+    fn masks_names_and_bare_card_numbers() {
+        let mut v = json!({
+            "jo@x.org": 1, "al@x.org": 2, "plain": 3,
+            "card": 4111111111111111u64, "amex": 378282246310005u64, "mastercard2": 2223000048400011u64,
+            // Valid check digits, and still not cards: a time in milliseconds, one in microseconds, an identifier.
+            "ms": 1798777742424u64, "micros": 1798777742424002u64, "id": 9000000000000001u64, "short": 42,
+        });
+        let mut r = Redactor::new(&[DataClass::Financial, DataClass::Personal]);
+        r.value(&mut v);
+        assert_eq!(
+            v,
+            json!({
+                "[redacted:personal]": 1, "[redacted:personal] 2": 2, "plain": 3,
+                "card": "[redacted:financial]", "amex": "[redacted:financial]", "mastercard2": "[redacted:financial]",
+                "ms": 1798777742424u64, "micros": 1798777742424002u64, "id": 9000000000000001u64, "short": 42,
+            })
+        );
+        assert_eq!(r.hits.len(), 5);
+        assert!(luhn("1798777742424002") && luhn("9000000000000001"), "the examples must pass the check digit to mean anything");
     }
 
     #[test]

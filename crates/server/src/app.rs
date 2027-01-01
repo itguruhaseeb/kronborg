@@ -64,6 +64,15 @@ pub async fn build(cfg: Config) -> anyhow::Result<(App, tokio::task::JoinHandle<
             format!("sqlite://{}?mode=rwc", cfg.data_dir.join("kronborg.db").display())
         }
     };
+    cfg.check().map_err(anyhow::Error::msg)?;
+    for i in cfg.unusable_issuers() {
+        tracing::error!(issuer = i, "KRONBORG_OIDC_ISSUERS has an entry with a #, which no issuer has; it is ignored");
+    }
+    if cfg.several_issuers() && cfg.operator_issuer().is_none() {
+        tracing::warn!(
+            "more than one issuer is trusted and KRONBORG_OIDC_OPERATOR_ISSUER names none of them, so operators can sign in with operator tokens only"
+        );
+    }
     let public = url::Url::parse(cfg.public_url()).context("KRONBORG_PUBLIC_URL is not a valid URL")?;
     let local = matches!(public.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if public.scheme() != "https" && !local {
@@ -102,9 +111,13 @@ pub async fn build(cfg: Config) -> anyhow::Result<(App, tokio::task::JoinHandle<
 pub fn router(app: App) -> Router {
     let fixed = |name: header::HeaderName, v: &'static str| SetResponseHeaderLayer::if_not_present(name, HeaderValue::from_static(v));
     let limit = app.config.max_request_bytes;
-    Router::new()
+    // What a browser page at an allowed origin may reach: the MCP endpoint and the document that says how to sign in to it.
+    let for_browsers = Router::new()
         .route("/mcp/{slug}", axum::routing::post(mcp::handle).fallback(mcp::method_not_allowed).layer(DefaultBodyLimit::max(limit)))
-        .route("/.well-known/oauth-protected-resource/mcp/{slug}", get(mcp::protected_resource))
+        .route("/.well-known/oauth-protected-resource/mcp/{slug}", get(mcp::protected_resource).fallback(mcp::method_not_allowed))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), mcp::cors));
+    Router::new()
+        .merge(for_browsers)
         .nest("/api", admin::router().layer(DefaultBodyLimit::max(32 << 20)))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))

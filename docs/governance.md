@@ -27,7 +27,9 @@ Set `KRONBORG_TWO_PERSON_REVIEW=true` to stop people approving their own work. E
 
 A revision that the scheduled check raised has nobody who asked, and still has the person who chose the source. The review names all of them, and an approval by any of them is refused.
 
-Two limits of this rule are worth knowing. The gateway cannot tell who runs an upstream: someone who can change what an API's source or an MCP server says, and who is also a reviewer, can change the content there and approve it here, unless they also chose the address. For an MCP server, whoever chose an address is whoever submitted the first revision with exactly that address, however many revisions ago. Someone who later points the service back to an address it had before is an author of that one revision. And for a service that 0.1.0 registered, the person who chose the source is worked out from the audit log at the first start of a later version. Where that log cannot tell two people apart, both count. Where it names nobody, the review says so.
+Two limits of this rule are worth knowing. The gateway cannot tell who runs an upstream: someone who can change what an API's source or an MCP server says, and who is also a reviewer, can change the content there and approve it here, unless they also chose the address. For an MCP server, whoever chose an address is everyone who submitted a revision with exactly that address, however many revisions ago: the person who chose it first, and anyone who pointed the service back to it later. Someone who opened a copy of the live revision to change its settings did not choose its address. And for a service that 0.1.0 registered, the person who chose the source is worked out from the audit log at the first start of a later version. Where that log cannot tell two people apart, both count. Where it names nobody, the review says so.
+
+**The credential.** What approved tools can do at the API depends on the credential they carry as much as on their definition. So with two-person review on, once a service has a live revision, only an administrator can replace or remove its credential, or change how it is sent. A publisher gets 403, and the credential in use stays. A publisher still stores the first credential of a service that has none, also after it went live, and corrects it freely before the first approval. Each change is an audit record of its own (`service.credential`), and so is each refused attempt. The service page shows who last changed the credential and when. This is a stronger role, not a second approval: an administrator can still replace a credential alone. A second approval for credentials is planned for 0.3. With two-person review off, a publisher replaces a credential as before.
 
 A reviewer's changes carry over to the next revision only for tools whose definition stayed the same.
 
@@ -125,6 +127,10 @@ An MCP server has a list of rules. A caller gets a tool if any one rule allows i
 
 `public` needs no credential, so it only ever gives read tools. A tool the caller may not use looks exactly like one that does not exist. The audit log records the difference.
 
+With more than one issuer, a rule for a user or a group names the issuer: `user:https://login.example.com#alice`. [Sign-in and OAuth](authentication.md#more-than-one-issuer) has the details. A rule that can match nobody as the gateway is set up is refused when it is new, and listed for the server under `unmatched` when it is already stored.
+
+**One name, one tool.** On a server, a tool's name is the service's identifier, an underscore and the tool's own name. Two services can arrive at the same name that way: `admin_users` of `crm` and `users` of `crm-admin` are both `crm_admin_users`. An agent could not tell them apart, so the gateway never offers two tools under one name. Saving a server that would have such a pair is refused (400), and so is approving a revision that would bring one to a server (409). Both answers name the two tools. Leave one of them out with the server's `exclude` list, or switch it off in the revision. The same holds for a tool that would take the name of `search_tools` or `call_tool` on a server in search mode. Should a pair be in the database anyway, neither tool is offered, and the server lists the pair under `clashes`.
+
 ## Confirmation
 
 By default a destructive call needs a person's yes. The gateway answers the first request with an MCP elicitation, the client shows it, and the client repeats the call with the answer. The approval is sealed, expires after 5 minutes, works once, and covers one caller, one tool definition and those exact arguments.
@@ -153,13 +159,13 @@ With PostgreSQL, replicas share both counts. If the database is unreachable, eac
 
 ## Masking
 
-Each server chooses which kinds of data are masked in responses: **credentials**, **payment and bank details**, **personal details**. The first two are on by default. Masking looks at field names and at known formats such as card numbers, API keys and email addresses. It covers what a model reads, and it is not a substitute for an API that returns less.
+Each server chooses which kinds of data are masked in responses: **credentials**, **payment and bank details**, **personal details**. The first two are on by default. Masking looks at field names and at known formats such as card numbers, API keys and email addresses. It covers everything a model reads from a result: text, structured content, the names of fields where a name is itself data, links and embedded resources, and the text of an error that quotes the upstream. A card number is also found where it is a bare number and not text. It is not a substitute for an API that returns less.
 
 ## Audit log
 
 Every tool call and every change is recorded: who, what, the [digest](#definition-digests) of the definition the agent had read, the effect class in force, the outcome and the time taken. For arguments, the log keeps names and a keyed digest, never values.
 
-Each record's signature covers the record before it, keyed by the master key. Editing, removing or inserting a record breaks the chain, which **Verify the chains** reports. Each process writes its own chain, and a new chain records where the others ended. Someone who can write to the database could still cut off the end of the newest chain. The process log carries the same records, so ship it elsewhere if that matters to you.
+Each record's signature covers the record before it, keyed by the master key. Editing, removing or inserting a record breaks the chain, which **Verify the chains** reports. Each process writes its own chain, and a new chain records where the others ended. Someone who can write to the database could still cut off the end of the newest chain. The process log carries every record as well, in a line with the target `audit` that has all of its fields and its signature, so ship that log elsewhere if this matters to you.
 
 A call starts only when the log has room for its record. With `KRONBORG_AUDIT_SYNC=true`, its result is also held back until the record is committed.
 
@@ -167,6 +173,6 @@ The gateway never deletes audit records. Plan for the growth, and archive before
 
 ## Search mode
 
-A server can present its tools as a **full list** or through **search**. In search mode agents get `search_tools` and `call_tool`, whatever the catalog's size. All rules apply in the same way: search shows only tools the caller may use, and calls are checked, confirmed and logged under the real tool's name.
+A server can present its tools as a **full list** or through **search**. In search mode agents get `search_tools` and `call_tool`, whatever the catalog's size. All rules apply in the same way: search shows only tools the caller may use, and calls are checked, confirmed and logged under the real tool's name. A search is a call too. It counts against the server's rate limit, and the audit log records it under `search_tools` with the names of its arguments and how many tools were searched and found.
 
 Use search when the list is more than a few dozen tools. Below that, a full list lets the model choose better.

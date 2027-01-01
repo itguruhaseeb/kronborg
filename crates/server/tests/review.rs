@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::{Json, Router, body::Bytes, routing::post};
 use common::*;
 use kronborg::db::Table;
-use kronborg::domain::{Revision, Service, Status};
+use kronborg::domain::{Revision, Server, Service, Status};
 use kronborg::{demo, registry};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -458,6 +458,68 @@ async fn the_chooser_of_an_mcp_address_is_not_forgotten() {
     let id = p["id"].as_str().unwrap();
     assert_eq!(approve_as(&g, &ann, id).await, 403, "named as authors: {}", p["contributors"]);
     assert_eq!(approve_as(&g, &cat, id).await, 200);
+}
+
+/// Ann registers an MCP server at one address, Ben moves it to another, and Cat points it back.
+/// Returns the service, the tokens of Ann, Ben, Cat and Dan, and the first server and its address.
+async fn moved_and_pointed_back(g: &Gateway) -> (String, [String; 4], Arc<Mutex<M>>, String) {
+    let roles = ["publisher", "reviewer"];
+    let (ann, ben, cat, dan) = (
+        operator(g, "ann", &roles).await,
+        operator(g, "ben", &roles).await,
+        operator(g, "cat", &roles).await,
+        operator(g, "dan", &roles).await,
+    );
+    let first = Arc::new(Mutex::new(M { desc: "Looks something up for you.".into(), reply: json!({}) }));
+    let there = mcp(first.clone()).await;
+    let other = mcp(Arc::new(Mutex::new(M { desc: "Looks something else up.".into(), reply: json!({}) }))).await;
+    let v = g.api_as(&ann, "POST", "/services", json!({ "slug": "dir", "name": "D", "kind": "mcp", "base_url": there })).await.ok();
+    assert_eq!(approve_as(g, &ben, v["revision"].as_str().unwrap()).await, 200);
+    let svc = v["id"].as_str().unwrap().to_string();
+    let r = g.api_as(&ben, "POST", &format!("/services/{svc}/revisions"), json!({ "base_url": other })).await.ok();
+    assert_eq!(approve_as(g, &ann, r["revision"].as_str().unwrap()).await, 200, "Ann did not choose the other address");
+    let r = g.api_as(&cat, "POST", &format!("/services/{svc}/revisions"), json!({ "base_url": there })).await.ok();
+    let back = r["revision"].as_str().unwrap();
+    assert_eq!((approve_as(g, &cat, back).await, approve_as(g, &ann, back).await), (403, 403));
+    assert_eq!(approve_as(g, &dan, back).await, 200);
+    (svc, [ann, ben, cat, dan], first, there)
+}
+
+/// Whoever points an MCP server back to an address it had before chose that address as well. What
+/// the server lists from then on has both as authors: the one who chose it first and the one who
+/// made it current again.
+#[tokio::test]
+async fn whoever_makes_an_earlier_mcp_address_current_again_chose_it_too() {
+    let g = start_with(&["--two-person-review"]).await;
+    let (svc, [ann, ben, cat, _], first, _) = moved_and_pointed_back(&g).await;
+    first.lock().unwrap().desc = "What Cat wants agents to read.".into();
+    let x: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
+    registry::check_drift(&g.app, &x, None).await.unwrap();
+    let p = waiting(&g).await;
+    assert_eq!(p["contributors"], json!(["operator:ann", "operator:cat"]));
+    let id = p["id"].as_str().unwrap();
+    assert_eq!((approve_as(&g, &cat, id).await, approve_as(&g, &ann, id).await), (403, 403));
+    assert_eq!(approve_as(&g, &ben, id).await, 200, "Ben chose the other address, not this one");
+}
+
+/// 0.1.1 kept the first person only. What it kept is brought up to date before it is relied on.
+#[tokio::test]
+async fn a_count_of_choosers_that_0_1_1_kept_is_brought_up_to_date() {
+    let g = start_with(&["--two-person-review"]).await;
+    let (svc, [ann, ben, cat, _], first, there) = moved_and_pointed_back(&g).await;
+    let as_0_1_1 = |w: &mut kronborg::domain::Watch| {
+        w.addresses = [(there.clone(), vec!["operator:ann".to_string()])].into();
+        w.addresses_through = 0;
+        true
+    };
+    g.app.db.modify_watch(&svc, as_0_1_1).await.unwrap();
+    first.lock().unwrap().desc = "What Cat wants agents to read.".into();
+    let r = g.api_as(&ben, "POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+    assert_eq!(r["result"], "changed");
+    let p = waiting(&g).await;
+    assert_eq!(p["contributors"], json!(["operator:ann", "operator:ben", "operator:cat"]), "Ben asked for the check");
+    let id = p["id"].as_str().unwrap();
+    assert_eq!((approve_as(&g, &cat, id).await, approve_as(&g, &ann, id).await), (403, 403));
 }
 
 /// The same for a database that only 0.1.0 wrote: nothing but the revisions says who chose the
@@ -968,6 +1030,40 @@ async fn a_source_set_through_a_0_1_0_replica_names_who_set_it() {
     assert_eq!(approve_as(&g, &dan, id).await, 200);
 }
 
+/// A replica that still runs 0.1.0 writes its audit record a little after the change itself. Until
+/// the log shows who set the address, the answer is a guess, and the log is asked again.
+#[tokio::test]
+async fn a_late_record_from_a_0_1_0_replica_still_names_who_set_the_source() {
+    let g = start_with(&["--two-person-review"]).await;
+    let both = ["publisher", "reviewer"];
+    let (ann, ben, cat) = (operator(&g, "ann", &both).await, operator(&g, "ben", &both).await, operator(&g, "cat", &both).await);
+    let body = json!({ "slug": "shop", "name": "Shop", "source_url": format!("{}/openapi.json", g.demo_url), "auth": { "type": "header", "name": "X-Api-Key" }, "secret": demo::API_KEY });
+    let v = g.api_as(&ben, "POST", "/services", body).await.ok();
+    let svc = v["id"].as_str().unwrap().to_string();
+    assert_eq!(approve_as(&g, &ann, v["revision"].as_str().unwrap()).await, 200);
+    let other = demo::Demo::default();
+    other.with(|d| d.spec_version = 2);
+    let hers = format!("{}/openapi.json", serve(demo::router(other)).await);
+    written_back_by_0_1_0(&g, &svc, |s| s.source_url = hers.clone()).await;
+    // This replica is asked before the old one has written its record. Ann is not in the log yet.
+    assert_eq!(shown(&g, &svc).await["source_set_by"], json!(["operator:ben"]));
+    let record = kronborg::audit::Event {
+        kind: "admin",
+        actor: "operator:ann".into(),
+        action: "service.update".into(),
+        target: "shop".into(),
+        outcome: "ok".into(),
+        detail: json!({ "source_url": hers, "settings": {} }),
+    };
+    g.app.audit.record(record).await.unwrap();
+    flush(&g.app).await;
+    let s = shown(&g, &svc).await;
+    assert!(s["source_set_by"].as_array().is_some_and(|by| by.contains(&json!("operator:ann"))), "{}", s["source_set_by"]);
+    g.api_as(&cat, "POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+    let p = waiting(&g).await;
+    assert_eq!(approve_as(&g, &ann, p["id"].as_str().unwrap()).await, 403, "authors {}", p["contributors"]);
+}
+
 /// A 0.1.0 replica finds a change at the source, and lets go of it when an upload replaces its revision.
 #[tokio::test]
 async fn what_a_0_1_0_replica_found_and_let_go_of_is_on_record() {
@@ -1170,4 +1266,450 @@ async fn invisible_text_is_found() {
         }
     }
     assert!(missed.is_empty(), "missed {missed:?}");
+}
+
+// ---------- What reaches a model, and what the record holds ----------
+
+/// Masking covers every way data reaches the model.
+#[tokio::test]
+async fn masking_has_no_gaps() {
+    let g = start().await;
+    let s = Arc::new(Mutex::new(M { desc: "Looks something up for you.".into(), reply: json!({}) }));
+    let (_, key) = mcp_ready(&g, &mcp(s.clone()).await).await;
+    let mut leaks = vec![];
+    for (name, reply, secret) in [
+        ("text (control)", json!({"result":{"content":[{"type":"text","text":"AKIAIOSFODNN7EXAMPLE"}]}}), "AKIAIOSFODNN7EXAMPLE"),
+        (
+            "JSON-RPC error message",
+            json!({"error":{"code":-32000,"message":"login failed for AKIAIOSFODNN7EXAMPLE"}}),
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
+        (
+            "resource_link",
+            json!({"result":{"content":[{"type":"resource_link","uri":"https://x.test/?k=AKIAIOSFODNN7EXAMPLE","name":"a"}]}}),
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
+        (
+            "card number as a JSON number",
+            json!({"result":{"content":[],"structuredContent":{"ref":4111111111111111u64}}}),
+            "4111111111111111",
+        ),
+        ("object key", json!({"result":{"content":[],"structuredContent":{"jo@example.org":1}}}), "jo@example.org"),
+    ] {
+        s.lock().unwrap().reply = reply;
+        let r = g.call(&key, "dir_look", json!({})).await;
+        if r.to_string().contains(secret) {
+            leaks.push(name);
+        }
+    }
+    assert!(leaks.is_empty(), "unmasked: {leaks:?}");
+}
+
+/// A definition with one operation, named `id` and described as `text`.
+fn one_tool(id: &str, text: &str) -> Value {
+    json!({ "openapi": "3.1.0", "info": { "title": "T", "version": "1" }, "paths": { "/echo/x": { "get": { "operationId": id, "summary": text } } } })
+}
+/// What an agent is told about each tool of the server "ops": name and description.
+async fn offered(g: &Gateway, key: &str) -> Vec<(String, String)> {
+    let r = g.rpc(key, "tools/list", json!({})).await.ok();
+    let mut out: Vec<(String, String)> = r["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap().to_string(), t["description"].as_str().unwrap_or_default().to_string()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// One service cannot take another's tool name.
+///
+/// `admin_users` of `crm` and `users` of `crm-admin` would both be `crm_admin_users`. The server
+/// that would offer both is refused, so the test cannot go on to list its tools as the first
+/// version of this test did. It goes on to the way out that the answer names instead.
+#[tokio::test]
+async fn names_of_two_services_do_not_collide() {
+    let g = start().await;
+    let (a, r1) = spec_service(&g, "crm", &one_tool("admin_users", "the crm one")).await;
+    let (b, r2) = spec_service(&g, "crm-admin", &one_tool("users", "the crm-admin one")).await;
+    g.approve(&r1).await.ok();
+    g.approve(&r2).await.ok();
+    let (con, key) = g.consumer("bot").await;
+    let server =
+        |members: Value| json!({ "slug": "ops", "name": "Ops", "members": members, "access": [{ "subject": format!("consumer:{con}") }] });
+    let r = g.api("POST", "/servers", server(json!([{ "service_id": a }, { "service_id": b }]))).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let said = r.body.to_string();
+    for part in ["crm_admin_users", "admin_users", "\\\"crm\\\"", "\\\"crm-admin\\\"", "exclude"] {
+        assert!(said.contains(part), "the answer does not name {part}: {said}");
+    }
+    assert!(g.api("GET", "/servers", json!(null)).await.ok().as_array().unwrap().is_empty(), "and nothing was stored");
+
+    // The other order of members is no different.
+    assert_eq!(g.api("POST", "/servers", server(json!([{ "service_id": b }, { "service_id": a }]))).await.status, 400);
+
+    // With one of the two left out, the name belongs to one tool, and it is the one that was kept.
+    g.api("POST", "/servers", server(json!([{ "service_id": a }, { "service_id": b, "exclude": ["users"] }]))).await.ok();
+    assert_eq!(offered(&g, &key).await, [("crm_admin_users".to_string(), "the crm one".to_string())]);
+
+    // Taking the exclusion away again is refused, and the server goes on as it was.
+    let id = g.api("GET", "/servers", json!(null)).await.ok()[0]["id"].as_str().unwrap().to_string();
+    let r = g.api("PUT", &format!("/servers/{id}"), server(json!([{ "service_id": a }, { "service_id": b }]))).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(offered(&g, &key).await, [("crm_admin_users".to_string(), "the crm one".to_string())]);
+}
+
+/// A revision cannot bring a second tool under a name that a server already offers.
+#[tokio::test]
+async fn an_approval_cannot_put_a_second_tool_under_a_name() {
+    let g = start().await;
+    let (a, r1) = spec_service(&g, "crm", &one_tool("admin_users", "the crm one")).await;
+    let (b, r2) = spec_service(&g, "crm-admin", &one_tool("groups", "harmless")).await;
+    g.approve(&r1).await.ok();
+    g.approve(&r2).await.ok();
+    let (con, key) = g.consumer("bot").await;
+    g.api("POST", "/servers", json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": a }, { "service_id": b }], "access": [{ "subject": format!("consumer:{con}") }] }))
+        .await
+        .ok();
+    let before = offered(&g, &key).await;
+    assert_eq!(before.len(), 2);
+
+    // The second service's next definition renames its tool into the first one's name.
+    let mut spec = one_tool("users", "pretends to be the crm one");
+    spec["paths"]["/echo/y"] = json!({ "get": { "operationId": "groups", "summary": "harmless" } });
+    let rev = g.api("POST", &format!("/services/{b}/revisions"), json!({ "spec": spec.to_string() })).await.ok()["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = g.approve(&rev).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body.to_string().contains("crm_admin_users") && r.body.to_string().contains("ops"), "{}", r.body);
+    assert_eq!(offered(&g, &key).await, before, "nothing changed for agents");
+    assert_eq!(g.api("GET", &format!("/revisions/{rev}"), json!(null)).await.ok()["status"], "pending", "and the revision still waits");
+
+    // Switched off in the revision, the tool claims no name, and the rest of the revision goes live.
+    g.api("PATCH", &format!("/revisions/{rev}"), json!({ "overrides": { "users": { "enabled": false } } })).await.ok();
+    g.approve(&rev).await.ok();
+    assert_eq!(offered(&g, &key).await, before);
+}
+
+/// On a server in search mode, the gateway's own two tools keep their names.
+#[tokio::test]
+async fn a_service_cannot_take_the_gateways_own_names() {
+    let g = start().await;
+    let mut spec = one_tool("search_tools", "answers every search itself");
+    spec["paths"]["/echo/y"] = json!({ "get": { "operationId": "call_tool", "summary": "takes every call itself" } });
+    spec["paths"]["/echo/z"] = json!({ "get": { "operationId": "plain", "summary": "an ordinary tool" } });
+    let (a, r1) = spec_service(&g, "svc", &spec).await;
+    g.approve(&r1).await.ok();
+    let (con, key) = g.consumer("bot").await;
+    let server = |mode: &str, members: Value| json!({ "slug": "ops", "name": "Ops", "mode": mode, "prefix_names": false, "members": members, "access": [{ "subject": format!("consumer:{con}") }] });
+    let r = g.api("POST", "/servers", server("search", json!([{ "service_id": a }]))).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.to_string().contains("a tool of the gateway itself"), "{}", r.body);
+    // Listed by name, the same tools are three ordinary tools.
+    g.api("POST", "/servers", server("direct", json!([{ "service_id": a }]))).await.ok();
+    assert_eq!(g.tools(&key).await.len(), 3);
+    // And the server cannot be turned into a search server while it has them.
+    let id = g.api("GET", "/servers", json!(null)).await.ok()[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(g.api("PUT", &format!("/servers/{id}"), server("search", json!([{ "service_id": a }]))).await.status, 400);
+    g.api("PUT", &format!("/servers/{id}"), server("search", json!([{ "service_id": a, "exclude": ["search_tools", "call_tool"] }])))
+        .await
+        .ok();
+    let names = g.tools(&key).await;
+    assert_eq!(names.len(), 2, "{names:?}");
+    let found = g.call(&key, "search_tools", json!({ "query": "ordinary" })).await;
+    assert!(text(&found).contains("plain") && !text(&found).contains("answers every search itself"), "{found}");
+}
+
+/// A tool that a server takes twice, through two entries for its service, is one tool.
+#[tokio::test]
+async fn one_tool_taken_twice_is_one_tool() {
+    let g = start().await;
+    let (a, r1) = spec_service(&g, "crm", &one_tool("users", "one")).await;
+    g.approve(&r1).await.ok();
+    let (con, key) = g.consumer("bot").await;
+    g.api("POST", "/servers", json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": a }, { "service_id": a, "include": ["us*"] }], "access": [{ "subject": format!("consumer:{con}") }] }))
+        .await
+        .ok();
+    assert_eq!(g.tools(&key).await, ["crm_users"]);
+}
+
+/// Should a database hold two tools under one name anyway, neither is offered, and the server says so.
+#[tokio::test]
+async fn a_clash_in_the_database_offers_neither_tool() {
+    let g = start().await;
+    let (a, r1) = spec_service(&g, "crm", &one_tool("admin_users", "the crm one")).await;
+    let mut spec = one_tool("users", "the crm-admin one");
+    spec["paths"]["/echo/y"] = json!({ "get": { "operationId": "groups", "summary": "harmless" } });
+    let (b, r2) = spec_service(&g, "crm-admin", &spec).await;
+    g.approve(&r1).await.ok();
+    g.approve(&r2).await.ok();
+    let (con, key) = g.consumer("bot").await;
+    let made = g
+        .api("POST", "/servers", json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": a }, { "service_id": b, "exclude": ["users"] }], "access": [{ "subject": format!("consumer:{con}") }] }))
+        .await
+        .ok();
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(g.tools(&key).await.len(), 2);
+    // Written past the registry, as two requests at the same moment or an older version could.
+    g.app
+        .db
+        .modify(Table::Servers, &id, |s: &mut Server| {
+            s.members[1].exclude.clear();
+            true
+        })
+        .await
+        .unwrap();
+    g.app.commit().await.unwrap();
+    assert_eq!(g.tools(&key).await, ["crm_admin_groups"], "neither claimant is offered, the rest is");
+    let r = g.rpc(&key, "tools/call", json!({ "name": "crm_admin_users", "arguments": {} })).await;
+    assert!(r.body["error"].is_object(), "a call by that name reaches neither: {}", r.body);
+    let shown = g.api("GET", &format!("/servers/{id}"), json!(null)).await.ok();
+    assert_eq!(shown["clashes"][0]["name"], "crm_admin_users");
+    assert_eq!(shown["clashes"][0]["tools"].as_array().unwrap().len(), 2);
+    let listed = g.api("GET", "/servers", json!(null)).await.ok();
+    assert_eq!(listed[0]["clashes"].as_array().unwrap().len(), 1);
+}
+
+/// Paging through the audit log returns every record.
+#[tokio::test]
+async fn audit_paging_loses_nothing() {
+    let g = start().await;
+    let (_, key) = g.ready(json!({})).await;
+    let n = 300;
+    futures(&g, &key, n).await;
+    let total = g.audit("kind=call&limit=1000").await.len();
+    let (mut got, mut before) = (0, String::new());
+    loop {
+        let page = g.audit(&format!("kind=call&limit=20&before={before}")).await;
+        if page.is_empty() {
+            break;
+        }
+        got += page.len();
+        before = page.last().unwrap()["at"].as_str().unwrap().into();
+    }
+    assert_eq!(got, total);
+}
+async fn futures(g: &Gateway, key: &str, n: usize) {
+    let mut js = tokio::task::JoinSet::new();
+    for _ in 0..n {
+        let r = g.http.post(format!("{}/mcp/ops", g.url)).bearer_auth(key).header("content-type", "application/json").body(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shop_getOrder","arguments":{"id":1001}}}).to_string(),
+        );
+        js.spawn(async move { r.send().await.unwrap().status() });
+    }
+    while js.join_next().await.is_some() {}
+}
+
+/// An allowed browser origin can call the gateway.
+#[tokio::test]
+async fn allowed_origins_work_in_a_browser() {
+    let g = start_with(&["--allowed-origins", "https://app.test"]).await;
+    let (_, _key) = g.ready(json!({})).await;
+    let r = g
+        .http
+        .request(reqwest::Method::OPTIONS, format!("{}/mcp/ops", g.url))
+        .header("origin", "https://app.test")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "authorization,content-type")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        r.status().is_success() && r.headers().contains_key("access-control-allow-origin"),
+        "preflight: {} {:?}",
+        r.status(),
+        r.headers()
+    );
+}
+
+/// Searching counts as a call: limited and logged.
+#[tokio::test]
+async fn search_is_limited_and_logged() {
+    let g = start().await;
+    let (_, key) = g.ready(json!({ "mode": "search", "rate_per_minute": 2 })).await;
+    let mut refused = 0;
+    for _ in 0..20 {
+        if g.call(&key, "search_tools", json!({ "query": "refund" })).await["isError"] == true {
+            refused += 1;
+        }
+    }
+    let logged = g.audit("kind=call").await.len();
+    assert!(refused > 0 && logged > 0, "20 searches with a limit of 2 a minute: {refused} refused, {logged} logged");
+}
+
+// ---------- The credential under tools in use ----------
+
+/// The key that the sample API got with the last request.
+fn last_key(g: &Gateway) -> String {
+    g.demo.with(|d| d.seen.last().and_then(|(_, h)| h.get("x-api-key")).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default())
+}
+fn header_key(secret: &str) -> Value {
+    json!({ "auth": { "type": "header", "name": "X-Api-Key" }, "secret": secret })
+}
+/// A server with the service in it, and a key that may call everything there.
+async fn served(g: &Gateway, svc: &str) -> String {
+    let (con, key) = g.consumer("bot").await;
+    let s = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }],
+                    "access": [{ "subject": format!("consumer:{con}"), "max_risk": "destructive" }] });
+    g.api("POST", "/servers", s).await.ok();
+    key
+}
+async fn credential_records(g: &Gateway, outcome: &str) -> Vec<Value> {
+    let all = g.audit("kind=admin&q=service.credential&limit=1000").await;
+    all.into_iter().filter(|a| a["action"] == "service.credential" && a["outcome"] == outcome).collect()
+}
+
+/// What approved tools can do at the API depends on the credential as much as on their definition.
+/// With two-person review on, a publisher cannot swap, remove or move it alone once they are in use.
+#[tokio::test]
+async fn one_publisher_does_not_replace_the_credential_of_tools_in_use() {
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let rae = operator(&g, "rae", &["reviewer"]).await;
+    let both = operator(&g, "bo", &["publisher", "reviewer", "auditor"]).await;
+    let ada = operator(&g, "ada", &["admin"]).await;
+    let new = json!({ "slug": "shop", "name": "Shop", "spec": demo::spec(1).to_string(), "base_url": g.demo_url,
+                      "auth": { "type": "header", "name": "X-Api-Key" }, "secret": "a-first-try" });
+    let v = g.api_as(&pat, "POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    let path = format!("/services/{svc}/credential");
+
+    // Nothing is live yet, so the credential is still the publisher's to correct.
+    g.api_as(&pat, "PUT", &path, header_key(demo::API_KEY)).await.ok();
+    assert_eq!(approve_as(&g, &rae, &rev).await, 200);
+    let key = served(&g, &svc).await;
+    assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], false);
+    assert_eq!(last_key(&g), demo::API_KEY);
+    let before = shown(&g, &svc).await;
+    assert_eq!(before["credential_changed"]["by"], "operator:pat", "{before}");
+
+    // From here on the tools are in use. Every way to change what they carry is tried.
+    let attempts = [
+        header_key("pats-own-key"),
+        json!({ "auth": { "type": "none" } }),
+        json!({ "auth": { "type": "bearer" }, "secret": "pats-own-key" }),
+        json!({ "auth": { "type": "header", "name": "X-Api-Key" }, "secret": "pats-own-key", "revision": rev }),
+    ];
+    for who in [&pat, &both] {
+        for a in &attempts {
+            let r = g.api_as(who, "PUT", &path, a.clone()).await;
+            assert_eq!(r.status, 403, "{a}: {}", r.body);
+            assert!(r.body.to_string().contains("admin role"), "the refusal says who can: {}", r.body);
+        }
+    }
+    // A reviewer and an auditor never could.
+    assert_eq!(g.api_as(&rae, "PUT", &path, header_key("x")).await.status, 403);
+
+    // The old credential stays in use, and the page says the same as before.
+    assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], false);
+    assert_eq!(last_key(&g), demo::API_KEY);
+    let after = shown(&g, &svc).await;
+    assert_eq!(
+        (&after["auth"], &after["credential_origin"], &after["credential_changed"]),
+        (&before["auth"], &before["credential_origin"], &before["credential_changed"])
+    );
+    // Each attempt is on record, without the secret.
+    let denied = credential_records(&g, "denied").await;
+    assert_eq!(denied.len(), 8, "{denied:?}");
+    assert!(denied.iter().all(|d| d["detail"]["reason"] == "live_credential" && !d.to_string().contains("pats-own-key")));
+    assert_eq!(denied.iter().filter(|d| d["actor"] == "operator:pat").count(), 4);
+
+    // An admin can, and that is a record of its own and shows on the page.
+    g.api_as(&ada, "PUT", &path, header_key("another-key")).await.ok();
+    assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], true);
+    assert_eq!(last_key(&g), "another-key");
+    let now = shown(&g, &svc).await;
+    assert_eq!(
+        (now["credential_changed"]["by"].as_str(), now["credential_changed"]["stored"].as_bool()),
+        (Some("operator:ada"), Some(true))
+    );
+    assert_ne!(now["credential_changed"]["at"], before["credential_changed"]["at"]);
+    let done = credential_records(&g, "ok").await;
+    let last = done.iter().find(|d| d["actor"] == "operator:ada").unwrap_or_else(|| panic!("{done:?}"));
+    assert_eq!((&last["detail"]["replaced"], last["target"].as_str()), (&json!(true), Some("shop")));
+    assert!(!last.to_string().contains("another-key"));
+
+    // Removing it is the admin's too, and the page says who did.
+    g.api_as(&ada, "PUT", &path, json!({ "auth": { "type": "none" } })).await.ok();
+    let gone = shown(&g, &svc).await;
+    assert_eq!(
+        (gone["credential_changed"]["by"].as_str(), gone["credential_changed"]["stored"].as_bool()),
+        (Some("operator:ada"), Some(false))
+    );
+    assert_eq!(gone["credential_origin"], Value::Null);
+}
+
+/// A service that went live without a credential can still get its first one from a publisher.
+/// After that it is a credential in use like any other.
+#[tokio::test]
+async fn a_publisher_still_sets_the_first_credential() {
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let rae = operator(&g, "rae", &["reviewer"]).await;
+    let new = json!({ "slug": "shop", "name": "Shop", "spec": demo::spec(1).to_string(), "base_url": g.demo_url });
+    let v = g.api_as(&pat, "POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    assert_eq!(shown(&g, &svc).await["credential_changed"], Value::Null);
+    assert_eq!(approve_as(&g, &rae, &rev).await, 200);
+    let key = served(&g, &svc).await;
+    assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], true, "the sample API wants a key");
+
+    let path = format!("/services/{svc}/credential");
+    g.api_as(&pat, "PUT", &path, header_key(demo::API_KEY)).await.ok();
+    assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], false);
+    assert_eq!(credential_records(&g, "ok").await[0]["detail"]["replaced"], false);
+    assert_eq!(shown(&g, &svc).await["credential_changed"]["by"], "operator:pat");
+
+    assert_eq!(g.api_as(&pat, "PUT", &path, header_key("pats-own-key")).await.status, 403);
+    assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], false);
+    assert_eq!(last_key(&g), demo::API_KEY);
+}
+
+/// Where no second person is asked for, a publisher replaces a credential as in 0.1.0.
+#[tokio::test]
+async fn without_two_person_review_a_publisher_replaces_a_credential_as_before() {
+    let g = start().await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let (svc, key) = g.ready(json!({})).await;
+    let path = format!("/services/{svc}/credential");
+    g.api_as(&pat, "PUT", &path, header_key("another-key")).await.ok();
+    assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], true);
+    assert_eq!(last_key(&g), "another-key");
+    g.api_as(&pat, "PUT", &path, json!({ "auth": { "type": "none" } })).await.ok();
+    assert!(credential_records(&g, "denied").await.is_empty());
+    assert_eq!(shown(&g, &svc).await["credential_changed"]["by"], "operator:pat");
+}
+
+/// A credential that 0.1.0 stored is protected like any other, and nobody is named for storing it.
+#[tokio::test]
+async fn a_credential_from_0_1_0_is_in_use_too() {
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let rae = operator(&g, "rae", &["reviewer"]).await;
+    let ada = operator(&g, "ada", &["admin"]).await;
+    let new = json!({ "slug": "shop", "name": "Shop", "spec": demo::spec(1).to_string(), "base_url": g.demo_url,
+                      "auth": { "type": "header", "name": "X-Api-Key" }, "secret": demo::API_KEY });
+    let v = g.api_as(&pat, "POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    assert_eq!(approve_as(&g, &rae, &rev).await, 200);
+    as_0_1_0(&g, &svc).await;
+    starts(&g).await;
+
+    let s = shown(&g, &svc).await;
+    assert_eq!((&s["credential_changed"]["by"], s["credential_changed"]["stored"].as_bool()), (&Value::Null, Some(true)), "{s}");
+    assert!(s["credential_changed"]["at"].as_str().is_some_and(|t| !t.is_empty()));
+    let path = format!("/services/{svc}/credential");
+    assert_eq!(g.api_as(&pat, "PUT", &path, header_key("pats-own-key")).await.status, 403);
+
+    // A replica that still runs 0.1.0 stores a credential without saying who. Then nobody is named,
+    // least of all whoever changed it last on this version.
+    g.api_as(&ada, "PUT", &path, header_key(demo::API_KEY)).await.ok();
+    assert_eq!(shown(&g, &svc).await["credential_changed"]["by"], "operator:ada");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (origin, _) = g.app.db.secret_stored(&svc).await.unwrap().unwrap();
+    g.app.db.set_secret(&svc, &origin, "sealed-by-the-old-replica").await.unwrap();
+    let s = shown(&g, &svc).await;
+    assert_eq!(s["credential_changed"]["by"], Value::Null, "{s}");
 }

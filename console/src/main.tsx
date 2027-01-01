@@ -166,15 +166,16 @@ function App() {
 
   const [section = "", id] = path.split("/");
   const page = () => {
-    if (id && section === "services") return <ServicePage key={id} id={id} />;
+    if (id && section === "services") return <ServicePage key={id} id={id} me={me} />;
     if (id && section === "revisions") return <RevisionPage key={id} id={id} me={me} />;
-    if (id && section === "servers") return <ServerPage key={id} slug={id} />;
+    if (id && section === "servers") return <ServerPage key={id} slug={id} me={me} />;
     if (section === "services") return <Services />;
     if (section === "reviews") return <Reviews />;
     if (section === "servers") return <Servers />;
     if (section === "consumers") return <Consumers />;
     if (section === "operators") return <Operators />;
-    if (section === "audit") return <Audit />;
+    // A link can carry the words to search for, as in #/audit/service.credential.
+    if (section === "audit") return <Audit key={id ?? ""} search={decodeURIComponent(id ?? "")} />;
     return <Home me={me} />;
   };
   const current = section === "revisions" ? "reviews" : section;

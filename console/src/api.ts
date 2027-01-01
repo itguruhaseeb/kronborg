@@ -14,6 +14,7 @@ export interface Me {
   public_url: string;
   two_person_review: boolean;
   issuers: string[];
+  operator_issuer?: string | null;
 }
 export interface Finding {
   severity: "info" | "warning" | "high";
@@ -79,6 +80,8 @@ export interface Service {
   };
   pending: null | { id: string; number: number; origin: string; catalog: string };
   credential_origin: string | null;
+  /** The last change of the credential. Nobody is named where 0.1.0 stored it. */
+  credential_changed?: { by: string | null; at: string; stored: boolean } | null;
   breaker: string;
   revisions?: RevisionRow[];
 }
@@ -156,9 +159,21 @@ export interface Server {
   rate_per_minute: number;
   created_at?: string;
 }
-export type ServerRow = Server & { url: string; tools: number; tokens: number };
+/** A name that more than one tool would answer to. Neither tool is offered until one is left out. */
+export interface Clash {
+  name: string;
+  tools: { service: string | null; tool: string }[];
+}
+/** An access rule that matches nobody as the gateway is set up. */
+export interface Unmatched {
+  subject: string;
+  reason: string;
+}
+export type ServerRow = Server & { url: string; tools: number; tokens: number; clashes: Clash[]; unmatched: Unmatched[] };
 export type ServerView = Server & {
   url: string;
+  clashes: Clash[];
+  unmatched: Unmatched[];
   tools: {
     name: string;
     title: string;

@@ -156,7 +156,7 @@ export function Confirm({ label, sure, onYes }: { label: string; sure: string; o
         {label}
       </button>
       <button type="button" className="quiet" onClick={() => setAsking(false)}>
-        Keep
+        Cancel
       </button>
     </span>
   );

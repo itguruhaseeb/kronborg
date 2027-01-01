@@ -21,6 +21,23 @@ The gateway acts as an OAuth resource server. It publishes [protected resource m
 
 The user's groups come from the `groups` claim (`KRONBORG_OIDC_GROUPS_CLAIM`), for rules such as `group:support`.
 
+The issuer's signing keys are kept for an hour. They are read again when a token names a key that is not among them, at most every 30 seconds for each issuer. While an issuer does not answer, the keys it gave last stay valid, and nobody who signs in elsewhere waits for it.
+
+### More than one issuer
+
+`KRONBORG_OIDC_ISSUERS` takes several issuers, separated by commas. Two issuers can give two people the same subject and two groups the same name. So with more than one issuer, a name says which issuer it is from:
+
+```
+user:https://login.example.com/realms/work#alice
+group:https://login.partner.example#support
+```
+
+This is the form for [access rules](governance.md#access-rules), and the form in which the audit log, the limits and the reviews name a person. A rule without an issuer, such as `user:alice`, then matches nobody. The management API refuses a new rule like that. A server that still has one from the time with one issuer is marked in the console and shows it under `unmatched`, with the reason.
+
+With one issuer, names stay as short as they were (`user:alice`, `group:support`), and the long form works as well. So rewrite the rules in the long form before you add a second issuer, and nothing stops matching when you do. [Two-person review](governance.md#reviews) takes `user:alice` and `user:<issuer>#alice` for one person, so nobody can approve their own revision because their name changed in between.
+
+An issuer's address has no `#`. An entry with one is ignored, and the log says so at startup.
+
 The gateway never forwards a caller's token upstream. It calls the API with the service's own credential.
 
 ## Operators
@@ -36,6 +53,8 @@ Every operator can read the configuration, without secrets.
 
 Operators sign in with a token (`kbo_...`) that an administrator creates under **Operators**. The first administrator uses the bootstrap token. After creating your own, revoke that one.
 
-The management API also accepts access tokens from the configured issuers with the audience `<public URL>/api`. Groups named `kronborg-admin`, `kronborg-publisher`, `kronborg-reviewer` and `kronborg-auditor` give the roles. Change the prefix with `KRONBORG_ROLE_GROUP_PREFIX`.
+The management API also accepts access tokens from the configured issuer with the audience `<public URL>/api`. Groups named `kronborg-admin`, `kronborg-publisher`, `kronborg-reviewer` and `kronborg-auditor` give the roles. Change the prefix with `KRONBORG_ROLE_GROUP_PREFIX`.
+
+A role is a group name, and a group name means what one issuer says it means. So with more than one issuer, name the one that signs operators in with `KRONBORG_OIDC_OPERATOR_ISSUER`. Tokens of the other issuers never give a role. Without that setting, operators sign in with operator tokens only, and the log says so at startup.
 
 The console itself has no single sign-on button yet. It takes either kind of token in its sign-in form and keeps an encrypted, HTTP-only session cookie for 8 hours.

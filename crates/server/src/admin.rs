@@ -171,7 +171,7 @@ async fn me(State(app): State<App>, op: Operator) -> Json<Value> {
     Json(json!({
         "label": op.label, "roles": op.roles, "version": env!("CARGO_PKG_VERSION"),
         "public_url": app.config.public_url(), "two_person_review": app.config.two_person_review,
-        "issuers": app.config.issuers().collect::<Vec<_>>(),
+        "issuers": app.config.issuers().collect::<Vec<_>>(), "operator_issuer": app.config.operator_issuer(),
     }))
 }
 
@@ -282,7 +282,9 @@ async fn get_service(State(app): State<App>, _op: Operator, Path(id): Path<Strin
     let s = find_service(&app, &id).await?;
     let revisions = app.db.revisions(&s.id).await?;
     let watch = registry::current(&app, &s, &revisions).await?;
-    let mut v = summary(&app, &s, &watch, &revisions, bindings(&app).await?.get(&s.id));
+    let stored = app.db.secret_stored(&s.id).await?;
+    let mut v = summary(&app, &s, &watch, &revisions, stored.as_ref().map(|(o, _)| o));
+    v["credential_changed"] = credential_change(&watch, stored.as_ref());
     v["revisions"] = revisions
         .iter()
         .map(|r| {
@@ -433,7 +435,7 @@ async fn create_service(State(app): State<App>, op: Operator, Json(b): Json<NewS
 
 async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog, base: String, secret: String) -> Api<Response> {
     app.db.put(Table::Services, &svc.id, &svc.slug, &svc).await?;
-    let chosen = Chosen { url: svc.source_url.clone(), by: vec![op.label.clone()] };
+    let chosen = Chosen { url: svc.source_url.clone(), by: vec![op.label.clone()], guessed_at: None };
     app.db
         .modify_watch(&svc.id, |w| {
             w.source = Some(chosen.clone());
@@ -441,7 +443,7 @@ async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog,
         })
         .await?;
     if svc.auth != UpstreamAuth::None {
-        store_secret(app, &svc.id, &base, &secret).await?;
+        store_secret(app, op, &svc.id, &base, &secret).await?;
     }
     let r = registry::submit(app, &svc, catalog, base, "upload", &op.label, "", vec![]).await?;
     log(app, op, "service.create", &svc.slug, json!({ "tools": r.catalog.tools.len(), "base_url": r.base_url, "catalog": r.catalog_hash }))
@@ -449,10 +451,35 @@ async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog,
     Ok((StatusCode::CREATED, Json(json!({ "id": svc.id, "slug": svc.slug, "revision": r.id }))).into_response())
 }
 
-async fn store_secret(app: &App, service_id: &str, base: &str, secret: &str) -> Result<(), ApiError> {
+/// Stores the credential and notes who did, for the service's page.
+async fn store_secret(app: &App, op: &Operator, service_id: &str, base: &str, secret: &str) -> Result<(), ApiError> {
     let bound = origin(base).ok_or_else(|| bad("The base URL is not valid."))?;
     let sealed = app.keys.seal(&secret_context(service_id, &bound), secret.as_bytes());
-    Ok(app.db.set_secret(service_id, &bound, &sealed).await?)
+    let at = app.db.set_secret(service_id, &bound, &sealed).await?;
+    credential_changed_by(app, op, service_id, at, true).await
+}
+
+async fn credential_changed_by(app: &App, op: &Operator, service_id: &str, at: String, stored: bool) -> Result<(), ApiError> {
+    let change = CredentialChange { by: op.label.clone(), at, stored };
+    let note = |w: &mut Watch| {
+        w.credential = Some(change.clone());
+        true
+    };
+    app.db.modify_watch(service_id, note).await?;
+    Ok(())
+}
+
+/// When a service's credential last changed, and who changed it where that is on record.
+///
+/// 0.1.0 kept the time only. A replica that still runs it stores a credential without saying who,
+/// and the time in the row shows that, so that nobody is named for a change they did not make.
+fn credential_change(watch: &Watch, stored: Option<&(String, String)>) -> Value {
+    match (stored, &watch.credential) {
+        (Some((_, at)), Some(c)) if c.stored && c.at == *at => json!({ "by": c.by, "at": at, "stored": true }),
+        (Some((_, at)), _) => json!({ "by": null, "at": at, "stored": true }),
+        (None, Some(c)) if !c.stored => json!({ "by": c.by, "at": c.at, "stored": false }),
+        (None, _) => Value::Null,
+    }
 }
 
 #[derive(Deserialize)]
@@ -513,7 +540,7 @@ async fn patch_service(State(app): State<App>, op: Operator, Path(id): Path<Stri
     }
     let mut watch = app.db.watch(&s.id).await?;
     if moved {
-        let chosen = Chosen { url: s.source_url.clone(), by: vec![op.label.clone()] };
+        let chosen = Chosen { url: s.source_url.clone(), by: vec![op.label.clone()], guessed_at: None };
         let set = |w: &mut Watch| {
             w.source = Some(chosen.clone());
             true
@@ -542,6 +569,9 @@ struct SetCredential {
     revision: Option<String>,
 }
 
+/// The credential decides what the approved tools can do at the API, as much as their definition
+/// does. So where a second person has to approve a definition, one publisher does not swap the
+/// credential under tools that are already in use.
 async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<SetCredential>) -> Api {
     need(&op, Role::Publisher)?;
     let mut s = find_service(&app, &id).await?;
@@ -551,12 +581,35 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         Some(r) => revisions.iter().find(|x| x.id == *r).ok_or_else(|| missing("revision"))?,
         None => revisions.iter().find(|r| r.status == Status::Live).or(revisions.first()).ok_or_else(|| missing("revision"))?,
     };
+    if b.auth != UpstreamAuth::None && b.secret.is_empty() {
+        return Err(bad("The credential is missing."));
+    }
+    let before = app.db.secret_stored(&s.id).await?;
+    let replaces = s.auth != UpstreamAuth::None || before.is_some();
+    let live = revisions.iter().any(|r| r.status == Status::Live);
+    if app.config.two_person_review && live && replaces && !op.has(Role::Admin) {
+        let detail = json!({ "auth": b.auth, "origin": origin(&target.base_url), "reason": "live_credential" });
+        let e = Event {
+            kind: "admin",
+            actor: op.label.clone(),
+            action: "service.credential".into(),
+            target: s.slug.clone(),
+            outcome: "denied".into(),
+            detail,
+        };
+        app.audit.record(e).await?;
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "This service has a live revision, and two-person review is on. Replacing or removing its credential needs the admin role. \
+             The credential in use stays as it is."
+                .into(),
+        ));
+    }
     if b.auth == UpstreamAuth::None {
         app.db.clear_secret(&s.id).await?;
-    } else if b.secret.is_empty() {
-        return Err(bad("The credential is missing."));
+        credential_changed_by(&app, &op, &s.id, now(), false).await?;
     } else {
-        store_secret(&app, &s.id, &target.base_url, &b.secret).await?;
+        store_secret(&app, &op, &s.id, &target.base_url, &b.secret).await?;
     }
     s.auth = b.auth;
     app.db
@@ -567,7 +620,9 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         .await?;
     app.commit().await?;
     // The secret itself is never logged.
-    log(&app, &op, "service.credential", &s.slug, json!({ "auth": s.auth, "origin": origin(&target.base_url) })).await?;
+    let was = before.map(|(o, _)| o);
+    let detail = json!({ "auth": s.auth, "origin": origin(&target.base_url), "replaced": replaces, "origin_before": was });
+    log(&app, &op, "service.credential", &s.slug, detail).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -837,7 +892,8 @@ async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, J
     if app.config.two_person_review && unnamed {
         let history = app.db.revisions(&s.id).await?;
         let watch = registry::current(&app, &s, &history).await?;
-        chose_source = registry::source_choosers(&app.db, &s, &watch, &r.base_url).await?.contains(&op.label);
+        let choosers = registry::source_choosers(&app.db, &s, &watch, &r.base_url).await?;
+        chose_source = choosers.iter().any(|c| crate::auth::same_person(c, &op.label));
     }
     if app.config.two_person_review && (r.is_author(&op.label) || chose_source) {
         return Err(ApiError(
@@ -846,6 +902,17 @@ async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, J
              includes choosing the address its content was read from and asking for the check that found it."
                 .into(),
         ));
+    }
+    // The tools this revision puts in service must not take a name that another tool has on a server.
+    let names = crate::state::tool_names(&app.db, Some(&r)).await?;
+    for server in app.db.list::<Server>(Table::Servers).await?.iter().filter(|x| x.enabled) {
+        if let Some(c) = crate::state::clashes(server, &names).into_iter().find(|c| c.involves(&s.slug)) {
+            return Err(conflict(format!(
+                "{} An agent could not tell them apart, so nothing was approved. Leave one of them out of that server first, \
+                 or switch one of them off in this revision.",
+                c.sentence(&server.slug)
+            )));
+        }
     }
     (r.status, r.decided_by, r.decided_at) = (Status::Live, Some(op.label.clone()), Some(now()));
     if !b.note.is_empty() {
@@ -905,6 +972,8 @@ async fn list_servers(State(app): State<App>, _op: Operator) -> Api {
             let mut v = json!(s);
             v["url"] = format!("{}/mcp/{}", app.config.public_url(), s.slug).into();
             v["tools"] = live.map_or(0, |l| l.tools.len()).into();
+            v["clashes"] = json!(live.map(|l| l.clashes.as_slice()).unwrap_or_default());
+            v["unmatched"] = json!(unmatched_rules(&app, s));
             v["tokens"] = live.map_or(0, |l| l.tools.values().map(|t| u64::from(t.tool.est_tokens)).sum::<u64>()).into();
             v
         })
@@ -912,7 +981,14 @@ async fn list_servers(State(app): State<App>, _op: Operator) -> Api {
     Ok(Json(json!(out)))
 }
 
-async fn check_server(app: &App, s: &Server) -> Result<(), ApiError> {
+/// The access rules of a server that match nobody as the gateway is set up, each with the reason.
+fn unmatched_rules(app: &App, s: &Server) -> Vec<Value> {
+    let why = |a: &AccessRule| crate::auth::unmatched(&app.config, &a.subject).map(|w| json!({ "subject": a.subject, "reason": w }));
+    s.access.iter().filter_map(why).collect()
+}
+
+/// `old` is the server as stored, when this is a change to one.
+async fn check_server(app: &App, s: &Server, old: Option<&Server>) -> Result<(), ApiError> {
     if !valid_slug(&s.slug) {
         return Err(bad("The identifier may use lowercase letters, digits and hyphens, up to 40 characters."));
     }
@@ -927,6 +1003,14 @@ async fn check_server(app: &App, s: &Server) -> Result<(), ApiError> {
             return Err(bad(format!("There is no service with the id {}.", m.service_id)));
         }
     }
+    if s.enabled
+        && let Some(c) = crate::state::clashes(s, &crate::state::tool_names(&app.db, None).await?).first()
+    {
+        return Err(bad(format!(
+            "{} An agent could not tell them apart. Leave one of them out of this server with the \"exclude\" list of its service.",
+            c.sentence(&s.slug)
+        )));
+    }
     for r in &s.access {
         let named = ["consumer:", "user:", "group:"].iter().any(|p| r.subject.strip_prefix(p).is_some_and(|x| !x.is_empty()));
         if !named && r.subject != "authenticated" && r.subject != "public" {
@@ -935,13 +1019,33 @@ async fn check_server(app: &App, s: &Server) -> Result<(), ApiError> {
         if r.subject == "public" && (r.max_risk > Risk::Read || r.skip_confirmation) {
             return Err(bad("Public access is limited to read-only tools."));
         }
+        // A rule that is already stored can stay while something else is changed. A new one has to mean someone.
+        let stored = old.is_some_and(|o| o.access.iter().any(|x| x.subject == r.subject));
+        if !stored
+            && !app.config.issuers().next().is_none()
+            && let Some(why) = crate::auth::unmatched(&app.config, &r.subject)
+        {
+            return Err(bad(why));
+        }
     }
     Ok(())
 }
 
-async fn create_server(State(app): State<App>, op: Operator, Json(mut s): Json<Server>) -> Api<Response> {
+/// A server as a client sends it. What the API adds when it shows a server is accepted and left
+/// out, so that a server can be read, changed and sent back as it came.
+fn server_from(mut body: Value) -> Result<Server, ApiError> {
+    if let Some(o) = body.as_object_mut() {
+        for shown_only in ["url", "tools", "tokens", "clashes", "unmatched"] {
+            o.remove(shown_only);
+        }
+    }
+    serde_json::from_value(body).map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, format!("This is not a server: {e}.")))
+}
+
+async fn create_server(State(app): State<App>, op: Operator, Json(body): Json<Value>) -> Api<Response> {
     need(&op, Role::Admin)?;
-    check_server(&app, &s).await?;
+    let mut s = server_from(body)?;
+    check_server(&app, &s, None).await?;
     (s.id, s.created_at) = (new_id("srv"), now());
     app.db.put(Table::Servers, &s.id, &s.slug, &s).await?;
     app.commit().await?;
@@ -967,6 +1071,8 @@ async fn get_server(State(app): State<App>, _op: Operator, Path(id): Path<String
     v["url"] = format!("{}/mcp/{}", app.config.public_url(), s.slug).into();
     let caller = Caller { subjects: q.subjects.split(',').map(|x| x.trim().to_string()).collect(), ..Default::default() };
     let snap = app.snap();
+    v["clashes"] = json!(snap.servers.get(&s.slug).map(|l| l.clashes.as_slice()).unwrap_or_default());
+    v["unmatched"] = json!(unmatched_rules(&app, &s));
     v["tools"] = snap
         .servers
         .get(&s.slug)
@@ -986,11 +1092,12 @@ async fn get_server(State(app): State<App>, _op: Operator, Path(id): Path<String
     Ok(Json(v))
 }
 
-async fn put_server(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(mut s): Json<Server>) -> Api {
+async fn put_server(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(body): Json<Value>) -> Api {
     need(&op, Role::Admin)?;
+    let mut s = server_from(body)?;
     let old = find_server(&app, &id).await?;
     (s.id, s.created_at) = (old.id.clone(), old.created_at.clone());
-    check_server(&app, &s).await?;
+    check_server(&app, &s, Some(&old)).await?;
     app.db.put(Table::Servers, &s.id, &s.slug, &s).await?;
     app.commit().await?;
     log(&app, &op, "server.update", &s.slug, json!({ "before": old, "after": s })).await?;

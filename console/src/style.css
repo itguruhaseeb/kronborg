@@ -116,6 +116,10 @@ legend { margin-bottom: 0.4rem; }
 .notice { padding: 0.7rem 1rem; border-radius: 8px; background: var(--wash); }
 .notice.good { color: var(--good); }
 .notice.bad { color: var(--bad); background: color-mix(in srgb, var(--bad) 9%, transparent); }
+.notice ul { margin: 0.3rem 0 0; padding-left: 1.1rem; }
+.notice p { margin: 0.3rem 0 0; }
+.notice li { overflow-wrap: anywhere; }
+.panel > .notice { margin: 0.8rem 1rem 0; }
 .empty { padding: 3rem 1.5rem; border: 1px dashed var(--edge); border-radius: 10px; color: var(--soft); display: grid; justify-items: center; text-align: center; }
 .empty p { max-width: 52ch; }
 
@@ -149,7 +153,9 @@ legend { margin-bottom: 0.4rem; }
 .detail { display: grid; gap: 0.9rem; max-width: 900px; padding: 0.3rem 0 0.6rem; }
 .findings, .changes { list-style: none; display: grid; gap: 0.45rem; }
 .changes { padding: 0 1.1rem 1rem; }
-.changes .badge { margin-left: 0.4rem; }
+.changes li { overflow-wrap: anywhere; }
+/* A warning here is a sentence. It wraps like one, so that a phone shows all of it. */
+.changes .badge { margin: 0.15rem 0 0.15rem 0.4rem; max-width: 100%; white-space: normal; align-items: baseline; border-radius: 0.75rem; padding: 0.15rem 0.55rem; line-height: 1.3; }
 .compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
 .compare > div { padding: 0.7rem 0.9rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 .compare .new { border-color: var(--bad); }

@@ -3,13 +3,14 @@
 #
 #   scripts/local.sh e2e      # run the end-to-end test against them, then stop both
 #   scripts/local.sh demo     # fill the gateway with sample data and keep it running for you
+#   scripts/local.sh console  # fill it, walk through the console in a browser, then stop both
 #
-# Needs Rust and Python 3. Set BIN=/path/to/kronborg to use a binary you already have.
+# Needs Rust and Python 3, and for "console" Node.js with Playwright. Set BIN=/path/to/kronborg to use a binary you already have.
 # The web console is part of the binary only if it was built first: (cd console && npm ci && npm run build)
 set -euo pipefail
 mode="${1:-}"
-case "$mode" in e2e | demo) ;; *)
-  sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2
+case "$mode" in e2e | demo | console) ;; *)
+  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
   ;;
 esac
@@ -70,6 +71,11 @@ if [ "$mode" = e2e ]; then
 fi
 
 key=$(python3 scripts/demo.py --url "http://$gateway" --token "$token" --api "http://$api")
+if [ "$mode" = console ]; then
+  status=0
+  node scripts/console_check.mjs "$token" "http://$gateway" || status=$?
+  exit "$status"
+fi
 cat <<TEXT
 
 The gateway is running with sample data.

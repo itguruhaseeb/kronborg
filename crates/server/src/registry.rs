@@ -75,24 +75,38 @@ pub async fn source_choosers(db: &crate::db::Db, svc: &Service, watch: &Watch, b
     Ok(out)
 }
 
-/// Who submitted the first revision of an MCP server with this address, and who else had a hand in
-/// that revision. Nobody, while no revision has the address.
+/// Everyone who submitted a revision of an MCP server with this address, and who else had a hand
+/// in such a revision. Nobody, while no revision has the address.
+///
+/// Whoever submits a revision with an address chooses that address: the first time, and each time
+/// someone points the service back to it. A copy of the live revision that someone opened to change
+/// its settings keeps the address it has, and a revision that a check raised has nobody who chose.
 async fn address_choosers(db: &crate::db::Db, svc: &Service, watch: &Watch, base_url: &str) -> anyhow::Result<Vec<String>> {
-    if let Some(by) = watch.addresses.get(base_url) {
-        return Ok(by.clone());
-    }
-    let Some(first) = db.first_revision_at(&svc.id, base_url).await? else { return Ok(vec![]) };
-    let by: Vec<String> = std::iter::once(first.created_by).chain(first.contributors).collect();
-    // Revisions are numbered upwards and keep their address and authors, so this holds for good.
-    let note = |w: &mut Watch| {
-        let new = !w.addresses.contains_key(base_url);
-        if new {
-            w.addresses.insert(base_url.into(), by.clone());
-        }
-        new
+    // Revisions are numbered upwards and keep their address and authors, so what is counted holds
+    // for good, and only the revisions since then are read.
+    let new = db.submitted_after(&svc.id, watch.addresses_through).await?;
+    let Some(through) = new.last().map(|r| r.number) else {
+        return Ok(watch.addresses.get(base_url).cloned().unwrap_or_default());
     };
-    db.modify_watch(&svc.id, note).await?;
-    Ok(by)
+    let mut found: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for r in new.into_iter().filter(|r| r.origin != "edit" && r.origin != "drift" && r.created_by != GATEWAY) {
+        found.entry(r.base_url).or_default().extend(std::iter::once(r.created_by).chain(r.contributors));
+    }
+    let note = |w: &mut Watch| {
+        if w.addresses_through >= through {
+            return false;
+        }
+        for (address, by) in &found {
+            let known = w.addresses.entry(address.clone()).or_default();
+            known.extend(by.iter().cloned());
+            known.sort_unstable();
+            known.dedup();
+        }
+        w.addresses_through = through;
+        true
+    };
+    let w = db.modify_watch(&svc.id, note).await?;
+    Ok(w.addresses.get(base_url).cloned().unwrap_or_default())
 }
 
 /// Whoever registered the service, which its first revision shows.
@@ -131,17 +145,30 @@ fn source_setters(svc: &Service, registrar: Option<String>, updates: &[AuditRow]
     (out, shown)
 }
 
+/// The audit log's records of changes to services, read at most once for a pass over many services.
+type Updates = Option<Vec<AuditRow>>;
+
 /// Works out from the audit log who chose the address a service has now.
-async fn who_chose(db: &crate::db::Db, svc: &Service, before: Option<&Chosen>) -> anyhow::Result<Chosen> {
+///
+/// Where the log does not show the change that set the address, the answer is marked as a guess.
+/// `wait` gives a replica that set the address a moment ago the time to write its record.
+async fn who_chose(
+    db: &crate::db::Db,
+    svc: &Service,
+    before: Option<&Chosen>,
+    updates: &mut Updates,
+    wait: bool,
+) -> anyhow::Result<Chosen> {
     let registrar = registrar(db, svc).await?;
-    let mut by = vec![];
+    let (mut by, mut shown) = (vec![], false);
     for attempt in 0..2 {
-        let (found, shown) = source_setters(svc, registrar.clone(), &db.audit_of("service.update").await?, before);
-        by = found;
-        if shown {
+        if updates.is_none() || attempt > 0 {
+            *updates = Some(db.audit_of("service.update").await?);
+        }
+        (by, shown) = source_setters(svc, registrar.clone(), updates.as_deref().unwrap_or_default(), before);
+        if shown || !wait {
             break;
         }
-        // A replica that set the address a moment ago may not have written its audit record yet.
         if attempt == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
@@ -149,7 +176,7 @@ async fn who_chose(db: &crate::db::Db, svc: &Service, before: Option<&Chosen>) -
     if by.is_empty() {
         tracing::warn!(service = %svc.slug, "nobody is on record as having chosen this service's source, so two-person review cannot count that person");
     }
-    Ok(Chosen { url: svc.source_url.clone(), by })
+    Ok(Chosen { url: svc.source_url.clone(), by, guessed_at: (!shown).then(now) })
 }
 
 /// The difference that a waiting revision from a check stands for.
@@ -222,6 +249,10 @@ fn brought_up(watch: &Watch, svc: &Service, history: &[Revision]) -> Watch {
 /// A service's watch, brought in line with the service and its revisions first. `true` says that
 /// this changed it.
 pub async fn watch_of(db: &crate::db::Db, svc: &Service, history: &[Revision]) -> anyhow::Result<(Watch, bool)> {
+    watch_with(db, svc, history, &mut None).await
+}
+
+async fn watch_with(db: &crate::db::Db, svc: &Service, history: &[Revision], updates: &mut Updates) -> anyhow::Result<(Watch, bool)> {
     let mut changed = false;
     let mut w = db
         .modify_watch(&svc.id, |w| {
@@ -234,7 +265,7 @@ pub async fn watch_of(db: &crate::db::Db, svc: &Service, history: &[Revision]) -
         .await?;
     // An address that a replica without a watch set, before the upgrade or beside this version.
     if svc.kind == ServiceKind::Http && !svc.source_url.is_empty() && w.chosen(svc).is_none() {
-        let chosen = who_chose(db, svc, w.source.as_ref()).await?;
+        let chosen = who_chose(db, svc, w.source.as_ref(), updates, true).await?;
         w = db
             .modify_watch(&svc.id, |w| {
                 let missing = w.chosen(svc).is_none();
@@ -245,6 +276,23 @@ pub async fn watch_of(db: &crate::db::Db, svc: &Service, history: &[Revision]) -
             })
             .await?;
         changed = true;
+    } else if let Some(guess) = w.source.as_ref().filter(|c| c.url == svc.source_url && c.may_still_show()) {
+        // The log did not show who set this address. It may by now.
+        let earlier = Chosen { guessed_at: None, ..guess.clone() };
+        let chosen = who_chose(db, svc, Some(&earlier), &mut None, false).await?;
+        if chosen.guessed_at.is_none() {
+            let mut replaced = false;
+            w = db
+                .modify_watch(&svc.id, |w| {
+                    replaced = w.source.as_ref().is_some_and(|c| c.url == svc.source_url && c.guessed_at.is_some());
+                    if replaced {
+                        w.source = Some(chosen.clone());
+                    }
+                    replaced
+                })
+                .await?;
+            changed |= replaced;
+        }
     }
     Ok((w, changed))
 }
@@ -268,11 +316,14 @@ pub async fn reconcile(db: &crate::db::Db) -> anyhow::Result<()> {
     let watches = db.watches().await?;
     let tops = db.revision_tops().await?;
     let mut changed = false;
+    // The audit log is read once for all services, and only if one of them needs it.
+    let mut updates = None;
     for s in &services {
         let w = watches.get(&s.id).cloned().unwrap_or_default();
         let unnamed = s.kind == ServiceKind::Http && !s.source_url.is_empty() && w.chosen(s).is_none();
-        if tops.get(&s.id).copied().unwrap_or(0) > w.seen || w.live != s.live_revision || unnamed {
-            changed |= watch_of(db, s, &db.revisions(&s.id).await?).await?.1;
+        let guessed = w.source.as_ref().is_some_and(|c| c.url == s.source_url && c.may_still_show());
+        if tops.get(&s.id).copied().unwrap_or(0) > w.seen || w.live != s.live_revision || unnamed || guessed {
+            changed |= watch_with(db, s, &db.revisions(&s.id).await?, &mut updates).await?.1;
         }
     }
     if changed {
@@ -632,7 +683,7 @@ mod tests {
         assert_eq!(source_setters(&svc, None, &[], None), (vec![], true));
         // The watch knows who chose an earlier address, so someone changed it since. While the log
         // does not show that change, it cannot say who, and everyone it could have been counts.
-        let earlier = Chosen { url: then.into(), by: names(&["fay"]) };
+        let earlier = Chosen { url: then.into(), by: names(&["fay"]), guessed_at: None };
         assert_eq!(source_setters(&svc, bob(), &[], Some(&earlier)), (names(&["bob", "fay"]), false));
         let log = [update("2026-12-27T10:00:00.000Z", "shop", "operator:ann", now)];
         assert_eq!(source_setters(&svc, bob(), &log, Some(&earlier)), (names(&["ann", "bob"]), true));

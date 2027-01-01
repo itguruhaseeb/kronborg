@@ -105,11 +105,37 @@ pub struct Watch {
     /// keeps no watch, and may be a difference that it found and let go of.
     #[serde(default)]
     pub seen: i64,
-    /// For an MCP server, whose tools are read from its address: who submitted the first revision
-    /// with each address it has had. A list of revisions holds the latest ones only, and this must
-    /// not be forgotten however many there are. The first revision with an address never changes.
+    /// For an MCP server, whose tools are read from its address: everyone who submitted a revision
+    /// with each address it has had, which is how an address is chosen and chosen again. A list of
+    /// revisions holds the latest ones only, and this must not be forgotten however many there are.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub addresses: BTreeMap<String, Vec<String>>,
+    /// Revisions up to this number are counted in `addresses`. 0.1.1 counted the first revision
+    /// with an address only and kept no such number, so after it everything is counted once more.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub addresses_through: i64,
+    /// Who last stored or removed the credential that calls to the service carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<CredentialChange>,
+    /// What a later version keeps here. A replica of this version beside one of a later version
+    /// writes it back as it found it.
+    #[serde(flatten)]
+    pub later: BTreeMap<String, serde_json::Value>,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
+/// The last change of a service's credential.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CredentialChange {
+    pub by: String,
+    /// For a stored credential, the time in its own row. A row with another time was written by a
+    /// replica that keeps no such record, and then nobody is named.
+    pub at: String,
+    /// False where the credential was removed.
+    pub stored: bool,
 }
 
 /// Who chose a source address. Whoever chooses where a definition is read from is an author of what is read.
@@ -121,6 +147,22 @@ pub struct Chosen {
     /// The address this is about. Once the service has another one, this says nothing any more.
     pub url: String,
     pub by: Vec<String>,
+    /// Set where the audit log did not show the change that set the address, so that `by` is
+    /// everyone it could have been so far. The time says since when: for a while after it, the log
+    /// is asked again, because a replica that runs 0.1.0 may not have written its record yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guessed_at: Option<String>,
+}
+
+impl Chosen {
+    /// How long the audit log is asked again for a change that it did not show.
+    pub const ASK_AGAIN_FOR_SECS: i64 = 60;
+
+    /// Whether the log may still come to show who it was.
+    pub fn may_still_show(&self) -> bool {
+        let Some(at) = self.guessed_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()) else { return false };
+        (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_seconds() < Self::ASK_AGAIN_FOR_SECS
+    }
 }
 
 impl Watch {
@@ -258,7 +300,8 @@ impl Revision {
 
     /// Whether `operator` had a hand in this revision. With two-person review, such a person cannot approve it.
     pub fn is_author(&self, operator: &str) -> bool {
-        self.created_by == operator || self.edited_by.iter().chain(&self.contributors).any(|x| x == operator)
+        let authors = std::iter::once(&self.created_by).chain(&self.edited_by).chain(&self.contributors);
+        authors.into_iter().any(|x| crate::auth::same_person(x, operator))
     }
 
     /// The tool as agents see it, with overrides applied.

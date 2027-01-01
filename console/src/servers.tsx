@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { type Consumer, type DataClass, type Risk, type Server, type ServerRow, type ServerView, type Service, api } from "./api";
+import { type Consumer, type DataClass, type Me, type Risk, type Server, type ServerRow, type ServerView, type Service, api } from "./api";
 import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, RiskBadge, go, list, num, slugify, useAction, useApi } from "./ui";
 
 const BLANK: Server = {
@@ -54,7 +54,8 @@ export function Servers() {
                 {data.map((s) => (
                   <tr key={s.id}>
                     <td>
-                      <a href={`#/servers/${s.slug}`}>{s.name}</a> {!s.enabled && <Badge>off</Badge>}
+                      <a href={`#/servers/${s.slug}`}>{s.name}</a> {!s.enabled && <Badge>off</Badge>}{" "}
+                      {s.clashes.length + s.unmatched.length > 0 && <Badge tone="bad">needs attention</Badge>}
                     </td>
                     <td>
                       <span className="mono">{s.url}</span> <Copy text={s.url} />
@@ -111,8 +112,28 @@ const CLASSES: [DataClass, string][] = [
   ["personal", "Personal details"],
 ];
 
-function Editor({ view, services, consumers, onSaved }: { view: ServerView; services: Service[]; consumers: Consumer[]; onSaved: () => void }) {
-  const { url: _u, tools: _t, ...initial } = view;
+/** The parts of a rule for a user or a group: which kind, which issuer it names, and the name. */
+function named(subject: string, issuers: string[]) {
+  const kind = subject.split(":")[0];
+  const rest = subject.slice(subject.indexOf(":") + 1);
+  const issuer = issuers.find((i) => rest.startsWith(`${i}#`)) ?? "";
+  return { kind, issuer, name: issuer ? rest.slice(issuer.length + 1) : rest };
+}
+
+function Editor({
+  view,
+  services,
+  consumers,
+  issuers,
+  onSaved,
+}: {
+  view: ServerView;
+  services: Service[];
+  consumers: Consumer[];
+  issuers: string[];
+  onSaved: () => void;
+}) {
+  const { url: _u, tools: _t, clashes, unmatched, ...initial } = view;
   const [s, setS] = useState<Server>(initial);
   const [dirty, setDirty] = useState(false);
   const act = useAction();
@@ -134,6 +155,20 @@ function Editor({ view, services, consumers, onSaved }: { view: ServerView; serv
       }}
     >
       <Panel title="Services offered" note="Tool names can be narrowed with patterns such as get* or *Order.">
+        {clashes.length > 0 && (
+          <div className="notice bad" role="status">
+            <b>{clashes.length === 1 ? "Two tools have one name" : "Some tools share a name"}</b>
+            <ul>
+              {clashes.map((c) => (
+                <li key={c.name}>
+                  <span className="mono">{c.name}</span> would be{" "}
+                  {c.tools.map((t) => (t.service ? `${t.tool} of ${t.service}` : "a tool of the gateway itself")).join(" and ")}.
+                </li>
+              ))}
+            </ul>
+            <p>An agent could not tell them apart, so neither is offered. Leave one of them out under "Never these".</p>
+          </div>
+        )}
         <div className="scroll">
           <table>
             <thead>
@@ -204,6 +239,18 @@ function Editor({ view, services, consumers, onSaved }: { view: ServerView; serv
       </Panel>
 
       <Panel title="Who may use it" note="Without a rule, nobody can. A caller gets a tool when any one rule allows it.">
+        {unmatched.length > 0 && (
+          <div className="notice bad" role="status">
+            <b>{unmatched.length === 1 ? "A rule needs attention" : `${unmatched.length} rules need attention`}</b>
+            <ul>
+              {unmatched.map((u) => (
+                <li key={u.subject}>
+                  <span className="mono">{u.subject}</span> {u.reason}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <div className="scroll">
           <table>
             <thead>
@@ -249,7 +296,7 @@ function Editor({ view, services, consumers, onSaved }: { view: ServerView; serv
                         </optgroup>
                         <option value="public">Everyone, without sign-in</option>
                       </select>
-                      {custom(a.subject) && (
+                      {custom(a.subject) && issuers.length < 2 && (
                         <input
                           aria-label="Group or user"
                           required
@@ -257,6 +304,26 @@ function Editor({ view, services, consumers, onSaved }: { view: ServerView; serv
                           onChange={(e) => set({ access: at(s.access, i, { subject: `${a.subject.split(":")[0]}:${e.target.value}` }) })}
                         />
                       )}
+                      {custom(a.subject) &&
+                        issuers.length > 1 &&
+                        (() => {
+                          const p = named(a.subject, issuers);
+                          const put = (issuer: string, name: string) =>
+                            set({ access: at(s.access, i, { subject: issuer ? `${p.kind}:${issuer}#${name}` : `${p.kind}:${name}` }) });
+                          return (
+                            <>
+                              <select aria-label="Signs in at" required value={p.issuer} onChange={(e) => put(e.target.value, p.name)}>
+                                <option value="">Signs in at…</option>
+                                {issuers.map((x) => (
+                                  <option key={x} value={x}>
+                                    {x.replace(/^https?:\/\//, "")}
+                                  </option>
+                                ))}
+                              </select>
+                              <input aria-label="Group or user" required value={p.name} onChange={(e) => put(p.issuer, e.target.value)} />
+                            </>
+                          );
+                        })()}
                     </div>
                   </td>
                   <td>
@@ -376,7 +443,7 @@ function Editor({ view, services, consumers, onSaved }: { view: ServerView; serv
   );
 }
 
-export function ServerPage({ slug }: { slug: string }) {
+export function ServerPage({ slug, me }: { slug: string; me: Me }) {
   const [as, setAs] = useState("");
   const { data: s, error, reload } = useApi<ServerView>(`/servers/${slug}?as=${encodeURIComponent(as)}`);
   const [kept, setKept] = useState<ServerView | null>(null);
@@ -389,7 +456,7 @@ export function ServerPage({ slug }: { slug: string }) {
   const config = { mcpServers: { [v.slug]: { type: "http", url: v.url, headers: { Authorization: "Bearer YOUR_KEY" } } } };
   return (
     <Page title={v.name} note={<><span className="mono">{v.url}</span> <Copy text={v.url} /></>}>
-      <Editor key={v.id} view={v} services={services} consumers={consumers} onSaved={reload} />
+      <Editor key={v.id} view={v} services={services} consumers={consumers} issuers={me.issuers} onSaved={reload} />
       <Panel
         title="What a caller sees"
         note={as ? `${v.tools.filter((t) => t.allowed).length} of ${v.tools.length} tools` : "Pick a caller to check a policy before anyone relies on it."}

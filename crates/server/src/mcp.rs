@@ -10,8 +10,9 @@ use crate::domain::Mode;
 use crate::state::{App, Caller, LiveServer};
 use crate::upstream::{LEGACY, MODERN};
 use axum::body::Bytes;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
@@ -122,6 +123,36 @@ pub fn origin_allowed(app: &App, headers: &HeaderMap) -> bool {
     let o = o.trim_end_matches('/');
     crate::egress::origin(app.config.public_url()).as_deref() == Some(o)
         || app.config.allowed_origins.iter().any(|a| a.trim().trim_end_matches('/') == o)
+}
+
+/// Lets a page at an allowed origin call the MCP endpoint from a browser.
+///
+/// A browser asks first (the preflight) and reads the answer only if the response names the page's
+/// origin. Both happen here. Callers are still authenticated by the token they send. No cookie is
+/// involved, so allowing an origin gives its pages nothing more than the chance to present one.
+pub async fn cors(State(app): State<App>, req: Request, next: Next) -> Response {
+    let origin = req.headers().get(header::ORIGIN).cloned().filter(|_| origin_allowed(&app, req.headers()));
+    let preflight = req.method() == Method::OPTIONS && req.headers().contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let mut res = if !preflight {
+        next.run(req).await
+    } else if origin.is_none() {
+        return (StatusCode::FORBIDDEN, "This origin is not allowed.").into_response();
+    } else {
+        let asked = req.headers().get(header::ACCESS_CONTROL_REQUEST_HEADERS).cloned();
+        let mut r = StatusCode::NO_CONTENT.into_response();
+        let h = r.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST"));
+        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, asked.unwrap_or(HeaderValue::from_static("authorization, content-type")));
+        h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+        r
+    };
+    if let Some(o) = origin {
+        let h = res.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+        h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("www-authenticate"));
+        h.append(header::VARY, HeaderValue::from_static("origin"));
+    }
+    res
 }
 
 pub async fn handle(State(app): State<App>, Path(slug): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
@@ -354,7 +385,7 @@ impl Ctx<'_> {
         let args = object(self.params.get("arguments")).ok_or_else(|| bad("arguments must be an object".into()))?;
         let (name, args) = if self.server.server.mode == Mode::Search {
             match name {
-                call::SEARCH => return self.search(&args),
+                call::SEARCH => return self.search(&args, headers).await,
                 call::CALL => {
                     let inner = args.get("name").and_then(Value::as_str).ok_or_else(|| bad("call_tool needs a name".into()))?;
                     let inner_args = object(args.get("arguments")).ok_or_else(|| bad("arguments must be an object".into()))?;
@@ -413,14 +444,14 @@ impl Ctx<'_> {
         }
     }
 
-    fn search(&self, args: &Map<String, Value>) -> Result<Value, RpcError> {
-        let query = args.get("query").and_then(Value::as_str).unwrap_or_default();
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5).clamp(1, 20) as usize;
-        let visible: Vec<_> = self.server.visible(&self.caller).collect();
-        let hits: Vec<&Value> = crate::search::rank(&visible, query, limit).into_iter().map(|t| &t.listing).collect();
-        let body = json!({ "tools": hits, "searched": visible.len() });
-        let text = if hits.is_empty() { format!("No match among {} tools. Try other words.", visible.len()) } else { body.to_string() };
-        Ok(json!({ "content": [{ "type": "text", "text": text }], "structuredContent": body, "isError": false }))
+    /// A search is a call like any other: it counts against the rate limit and it is recorded.
+    async fn search(&self, args: &Map<String, Value>, headers: &HeaderMap) -> Result<Value, RpcError> {
+        let client = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        match call::search(self.app, &self.server, &self.caller, args, client.chars().take(120).collect()).await {
+            Outcome::Result(v) => Ok(v),
+            Outcome::Unavailable(m) => Err(fail(StatusCode::SERVICE_UNAVAILABLE, INTERNAL, m)),
+            Outcome::UnknownTool | Outcome::NeedsElicitation => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL, "Search failed.")),
+        }
     }
 }
 

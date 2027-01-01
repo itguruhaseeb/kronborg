@@ -121,8 +121,10 @@ async fn write_loop(db: Db, keys: Keys, chain: String, mut rx: mpsc::Receiver<It
             };
             row.hash = keys.audit_mac(&prev, &body(&row));
             prev.clone_from(&row.hash);
-            tracing::info!(target: "audit", chain = %row.chain, seq = row.seq, kind = %row.kind, actor = %row.actor,
-                action = %row.action, on = %row.target, outcome = %row.outcome, hash = %row.hash, "audit");
+            // The whole record, so that a copy of the process log is a copy of the audit log. A
+            // record holds no argument values and no secrets, so neither does this line.
+            tracing::info!(target: "audit", chain = %row.chain, seq = row.seq, at = %row.at, kind = %row.kind, actor = %row.actor,
+                action = %row.action, on = %row.target, outcome = %row.outcome, detail = %row.detail, hash = %row.hash, "audit");
             rows.push(row);
             waiting.extend(done);
         }

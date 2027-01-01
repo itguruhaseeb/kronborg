@@ -85,6 +85,86 @@ impl Exposed {
 pub struct LiveServer {
     pub server: Server,
     pub tools: BTreeMap<String, Arc<Exposed>>,
+    /// Names that more than one tool claimed. None of the claimants is among `tools`.
+    pub clashes: Vec<Clash>,
+}
+
+/// A name that more than one tool would answer to on one server.
+///
+/// The service prefix keeps two services apart only until one prefix is the start of another:
+/// `admin_users` of `crm` and `users` of `crm-admin` are both `crm_admin_users`. An agent that asks
+/// for that name must never get whichever tool happened to be loaded last.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Clash {
+    pub name: String,
+    pub tools: Vec<Claim>,
+}
+
+/// One tool that claims a name. Without a service, it is a tool of the gateway itself.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct Claim {
+    pub service: Option<String>,
+    pub tool: String,
+}
+
+impl Clash {
+    pub fn involves(&self, service: &str) -> bool {
+        self.tools.iter().any(|c| c.service.as_deref() == Some(service))
+    }
+
+    /// One sentence for an operator.
+    pub fn sentence(&self, server: &str) -> String {
+        let who: Vec<String> = self
+            .tools
+            .iter()
+            .map(|c| match &c.service {
+                Some(s) => format!("\"{}\" of the service \"{s}\"", c.tool),
+                None => "a tool of the gateway itself".to_string(),
+            })
+            .collect();
+        format!("On the server \"{server}\", the name \"{}\" would belong to {} tools: {}.", self.name, who.len(), who.join(" and "))
+    }
+}
+
+/// For each service by id: its identifier, and the names of its tools that are in service.
+pub type ToolNames = HashMap<String, (String, Vec<String>)>;
+
+/// The tools in service now, from the live revisions. `instead` stands in for its service's live revision.
+pub async fn tool_names(db: &Db, instead: Option<&Revision>) -> anyhow::Result<ToolNames> {
+    let services: Vec<Service> = db.list(Table::Services).await?;
+    let mut live: HashMap<String, Revision> =
+        db.revisions_with(Status::Live).await?.into_iter().map(|r| (r.service_id.clone(), r)).collect();
+    if let Some(r) = instead {
+        live.insert(r.service_id.clone(), r.clone());
+    }
+    let names = |r: &Revision| r.catalog.tools.iter().filter(|t| r.enabled(t)).map(|t| t.name.clone()).collect();
+    Ok(services.into_iter().filter_map(|s| live.get(&s.id).map(|r| (s.id, (s.slug, names(r))))).collect())
+}
+
+/// Whether a member of a server takes this tool of its service.
+fn takes(m: &crate::domain::Member, tool: &str) -> bool {
+    matches_any(&m.include, tool) && !m.exclude.iter().any(|p| glob(p, tool))
+}
+
+/// The names on `server` that more than one tool claims.
+///
+/// A tool that two members of the server both take is one tool. On a server in search mode, the
+/// gateway's own two tools have their names first.
+pub fn clashes(server: &Server, services: &ToolNames) -> Vec<Clash> {
+    let mut claims: BTreeMap<String, std::collections::BTreeSet<Claim>> = BTreeMap::new();
+    if server.mode == Mode::Search {
+        for own in [crate::call::SEARCH, crate::call::CALL] {
+            claims.entry(own.into()).or_default().insert(Claim { service: None, tool: own.into() });
+        }
+    }
+    for m in &server.members {
+        let Some((slug, tools)) = services.get(&m.service_id) else { continue };
+        for t in tools.iter().filter(|t| takes(m, t)) {
+            let name = if server.prefix_names { exposed_name(slug, t) } else { t.clone() };
+            claims.entry(name).or_default().insert(Claim { service: Some(slug.clone()), tool: t.clone() });
+        }
+    }
+    claims.into_iter().filter(|(_, c)| c.len() > 1).map(|(name, c)| Clash { name, tools: c.into_iter().collect() }).collect()
 }
 
 #[derive(Default)]
@@ -152,19 +232,27 @@ impl Snapshot {
             );
         }
 
+        let in_service: ToolNames =
+            by_id.iter().map(|(id, s)| (id.clone(), (s.service.slug.clone(), s.tools.iter().map(|t| t.name.clone()).collect()))).collect();
         let servers = servers
             .into_iter()
             .filter(|s| s.enabled)
             .map(|server| {
+                // The registry refuses a change that makes two tools claim one name. Should a database
+                // hold such a state anyway, no claimant is offered, and the server says so.
+                let clashes = clashes(&server, &in_service);
+                for c in &clashes {
+                    tracing::warn!(server = %server.slug, name = %c.name, "more than one tool claims this name, so none of them is offered");
+                }
+                let mut taken: HashSet<String> = clashes.iter().map(|c| c.name.clone()).collect();
                 let mut members = vec![];
                 for m in &server.members {
                     let Some(svc) = by_id.get(&m.service_id) else { continue };
-                    for t in &svc.tools {
-                        if !matches_any(&m.include, &t.name) || m.exclude.iter().any(|p| glob(p, &t.name)) {
-                            continue;
-                        }
+                    for t in svc.tools.iter().filter(|t| takes(m, &t.name)) {
                         let name = if server.prefix_names { exposed_name(&svc.service.slug, &t.name) } else { t.name.clone() };
-                        members.push((name, t.clone(), svc.clone()));
+                        if taken.insert(name.clone()) {
+                            members.push((name, t.clone(), svc.clone()));
+                        }
                     }
                 }
                 // Where each service's tools ended up, so a declared undo can be checked against this server.
@@ -180,7 +268,7 @@ impl Snapshot {
                     .collect();
                 settle_reach(&server.access, &mut members);
                 let tools = members.into_iter().map(|(name, t, svc, undo)| (name.clone(), Arc::new(expose(name, t, svc, undo)))).collect();
-                (server.slug.clone(), Arc::new(LiveServer { server, tools }))
+                (server.slug.clone(), Arc::new(LiveServer { server, tools, clashes }))
             })
             .collect();
         Ok(Self {

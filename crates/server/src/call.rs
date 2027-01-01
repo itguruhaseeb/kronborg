@@ -84,6 +84,14 @@ impl Recorder<'_> {
         }
     }
 
+    /// Records the outcome and answers with `body`, unless the record could not be written.
+    async fn done(self, outcome: &str, body: Value) -> Outcome {
+        match self.finish(outcome).await {
+            Ok(()) => Outcome::Result(body),
+            Err(m) => Outcome::Unavailable(m),
+        }
+    }
+
     async fn finish(mut self, outcome: &str) -> Result<(), &'static str> {
         let e = self.event(outcome);
         let Some(slot) = self.slot.take() else { return Ok(()) };
@@ -110,6 +118,40 @@ impl Drop for Recorder<'_> {
             }
         }
     }
+}
+
+/// `search_tools`, which finds tools on a server in search mode.
+///
+/// It reaches no upstream, and it is still a call: it is limited like one, so that searching cannot
+/// be used to load the gateway, and it is recorded like one, with the names of its arguments.
+pub async fn search(app: &App, server: &Arc<LiveServer>, caller: &Caller, args: &Map<String, Value>, client: String) -> Outcome {
+    let Ok(slot) = app.audit.reserve().await else {
+        return Outcome::Unavailable("The audit log is unavailable, so calls are paused.");
+    };
+    let mut rec = Recorder {
+        app,
+        slot: Some(slot),
+        start: Instant::now(),
+        actor: caller.label.clone(),
+        server: server.server.slug.clone(),
+        service: String::new(),
+        tool: SEARCH.into(),
+        detail: json!({ "client": client, "arguments": args.keys().collect::<Vec<_>>() }),
+    };
+    rec.detail["arguments_digest"] = app.keys.digest(&canonical(&Value::Object(args.clone()))).into();
+    let now = chrono::Utc::now().timestamp();
+    let key = format!("{}|{}", server.server.slug, caller.label);
+    if let Verdict::Limited(s) = app.limiter.per_minute(&key, server.server.rate_per_minute, now).await {
+        return rec.done("rate_limited", error(format!("Rate limit reached. Try again in {s} seconds."))).await;
+    }
+    let query = args.get("query").and_then(Value::as_str).unwrap_or_default();
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5).clamp(1, 20) as usize;
+    let visible: Vec<_> = server.visible(caller).collect();
+    let hits: Vec<&Value> = crate::search::rank(&visible, query, limit).into_iter().map(|t| &t.listing).collect();
+    (rec.detail["searched"], rec.detail["found"]) = (visible.len().into(), hits.len().into());
+    let body = json!({ "tools": hits, "searched": visible.len() });
+    let text = if hits.is_empty() { format!("No match among {} tools. Try other words.", visible.len()) } else { body.to_string() };
+    rec.done("ok", json!({ "content": [{ "type": "text", "text": text }], "structuredContent": body, "isError": false })).await
 }
 
 /// Continues the client's trace, or starts one. Returns the header for the upstream and the trace id.
@@ -242,7 +284,11 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
             if let upstream::UpstreamError::Unreachable(why) = &e {
                 rec.detail["cause"] = why.as_str().into();
             }
-            stop!(e.code(), e.to_string())
+            // An error can quote what the upstream said, so it is masked like a result.
+            let mut red = Redactor::new(&rq.server.server.redact);
+            let text = red.text(&e.to_string());
+            note_masked(app, &mut rec, red.hits);
+            stop!(e.code(), text)
         }
     };
     if let Some(s) = reply.status {
@@ -251,16 +297,7 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     rec.detail["bytes"] = reply.bytes.into();
     let is_error = reply.is_error;
     let (body, hits, flagged) = shape(reply, &rq.server.server.redact);
-    if !hits.is_empty() {
-        let mut by: BTreeMap<&str, u64> = BTreeMap::new();
-        for h in hits {
-            *by.entry(class_name(h)).or_default() += 1;
-        }
-        for (c, n) in &by {
-            app.metrics.redactions.with_label_values(&[c]).inc_by(*n);
-        }
-        rec.detail["redacted"] = json!(by);
-    }
+    note_masked(app, &mut rec, hits);
     if !flagged.is_empty() {
         rec.detail["suspicious_output"] = json!(flagged);
     }
@@ -268,6 +305,21 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
         Ok(()) => Outcome::Result(body),
         Err(m) => Outcome::Unavailable(m),
     }
+}
+
+/// Counts what was masked, in the metrics and in the call's record.
+fn note_masked(app: &App, rec: &mut Recorder<'_>, hits: Vec<DataClass>) {
+    if hits.is_empty() {
+        return;
+    }
+    let mut by: BTreeMap<&str, u64> = BTreeMap::new();
+    for h in hits {
+        *by.entry(class_name(h)).or_default() += 1;
+    }
+    for (c, n) in &by {
+        app.metrics.redactions.with_label_values(&[c]).inc_by(*n);
+    }
+    rec.detail["redacted"] = json!(by);
 }
 
 /// Redacts, then renders structured data as text too, for clients that only read text.
@@ -290,8 +342,14 @@ fn shape(mut r: upstream::Reply, classes: &[DataClass]) -> (Value, Vec<DataClass
             };
             c["text"] = new.into();
         }
-        if let Some(res) = c.get_mut("resource") {
-            red.value(res);
+        // Everything else in a block reaches the model as well: a link's address and name, an
+        // embedded resource, annotations. Only the kind of block and encoded media are left alone.
+        if let Some(block) = c.as_object_mut() {
+            for (k, x) in block.iter_mut() {
+                if !matches!(k.as_str(), "type" | "text" | "data" | "mimeType") {
+                    red.value(x);
+                }
+            }
         }
     }
     if from_http {

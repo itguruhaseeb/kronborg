@@ -283,9 +283,9 @@ export function Operators() {
 
 const tone = (o: string) => (o === "ok" ? "good" : o === "denied" || o === "unknown_tool" || o === "declined" ? "bad" : o.startsWith("confirmation_") ? "plain" : "warn");
 
-export function Audit() {
+export function Audit({ search = "" }: { search?: string }) {
   const [kind, setKind] = useState("");
-  const [q, setQ] = useState("");
+  const [q, setQ] = useState(search);
   const [open, setOpen] = useState("");
   const [limit, setLimit] = useState(100);
   const { data, error, reload } = useApi<AuditRow[]>(`/audit?kind=${kind}&q=${encodeURIComponent(q)}&limit=${limit}`);

@@ -10,13 +10,14 @@ Every setting is an environment variable and a flag of `kronborg serve`. For exa
 | `KRONBORG_DATA_DIR` | `./data` (`/data` in the image) | SQLite database and generated master key |
 | `KRONBORG_MASTER_KEY` | Generated with SQLite, required with PostgreSQL | 32 bytes as base64 or hex. Encrypts upstream credentials and signs the audit log |
 | `KRONBORG_BOOTSTRAP_TOKEN` | Generated and printed once | First administrator's token, starting with `kbo_` |
-| `KRONBORG_OIDC_ISSUERS` | none | Trusted OpenID Connect issuers, comma separated |
+| `KRONBORG_OIDC_ISSUERS` | none | Trusted OpenID Connect issuers, comma separated. With more than one, [names carry the issuer](authentication.md#more-than-one-issuer) |
+| `KRONBORG_OIDC_OPERATOR_ISSUER` | the issuer, if there is one | With several issuers: the one whose groups give operator roles |
 | `KRONBORG_OIDC_AUDIENCES` | none | Extra accepted `aud` values for MCP requests |
 | `KRONBORG_OIDC_SCOPE` | `mcp:tools` | Scope a caller's token must carry. Empty skips the check |
 | `KRONBORG_OIDC_GROUPS_CLAIM` | `groups` | Claim that lists a user's groups |
 | `KRONBORG_ROLE_GROUP_PREFIX` | `kronborg-` | Groups with this prefix give operator roles |
 | `KRONBORG_TWO_PERSON_REVIEW` | `false` (`true` in the Helm chart) | Refuse approval by a revision's own authors |
-| `KRONBORG_ALLOWED_ORIGINS` | none | Browser origins that may call the gateway, besides its own |
+| `KRONBORG_ALLOWED_ORIGINS` | none | Browser origins whose pages may call MCP endpoints, besides the gateway's own. They get the answers a browser asks for first (CORS) |
 | `KRONBORG_EGRESS_ALLOW` | none | Private networks the gateway may call, as CIDRs |
 | `KRONBORG_EGRESS_PROXY` | none | Forward proxy for outbound requests. The proxy must then block private addresses itself |
 | `KRONBORG_DRIFT_INTERVAL` | `900` | Seconds between checks of registered sources. `0` turns them off |

@@ -33,6 +33,11 @@ pub struct Config {
     #[arg(long, env = "KRONBORG_OIDC_ISSUERS", value_delimiter = ',')]
     pub oidc_issuers: Vec<String>,
 
+    /// The issuer whose tokens sign operators in to the management API. Needed only with more
+    /// than one issuer: with one, it is that one.
+    #[arg(long, env = "KRONBORG_OIDC_OPERATOR_ISSUER")]
+    pub oidc_operator_issuer: Option<String>,
+
     /// Extra accepted `aud` values for MCP requests, for issuers without RFC 8707.
     #[arg(long, env = "KRONBORG_OIDC_AUDIENCES", value_delimiter = ',')]
     pub oidc_audiences: Vec<String>,
@@ -103,8 +108,40 @@ impl Config {
         self.database_url.as_deref().is_some_and(|u| u.starts_with("postgres"))
     }
 
+    /// The trusted issuers. An entry with a `#` is left out: no issuer has one, so no token was
+    /// ever accepted for it, and a person's name is `<issuer>#<subject>`, which has to read one way.
     pub fn issuers(&self) -> impl Iterator<Item = &str> {
-        self.oidc_issuers.iter().map(|s| s.trim()).filter(|s| !s.is_empty())
+        self.oidc_issuers.iter().map(|s| s.trim()).filter(|s| !s.is_empty() && !s.contains('#'))
+    }
+
+    /// Entries of the issuer list that cannot be issuers.
+    pub fn unusable_issuers(&self) -> impl Iterator<Item = &str> {
+        self.oidc_issuers.iter().map(|s| s.trim()).filter(|s| s.contains('#'))
+    }
+
+    /// Whether a person's name has to say which issuer it is from.
+    pub fn several_issuers(&self) -> bool {
+        self.issuers().nth(1).is_some()
+    }
+
+    /// The issuer that may sign operators in. Roles come from group names, and a group name means
+    /// what one issuer says it means, so with several issuers the configuration has to name one.
+    pub fn operator_issuer(&self) -> Option<&str> {
+        match self.oidc_operator_issuer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(named) => Some(named),
+            None if self.several_issuers() => None,
+            None => self.issuers().next(),
+        }
+    }
+
+    /// What is wrong with the settings, if anything, in words for whoever starts the gateway.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(named) = self.oidc_operator_issuer.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !self.issuers().any(|i| i == named)
+        {
+            return Err(format!("KRONBORG_OIDC_OPERATOR_ISSUER: {named} is not among KRONBORG_OIDC_ISSUERS"));
+        }
+        Ok(())
     }
 }
 
@@ -126,5 +163,20 @@ mod tests {
         let c = Cli::parse_from(["x", "--egress-allow", "10.0.0.0/8, fd00::/8"]).config;
         assert_eq!(c.egress_allow.iter().flatten().count(), 2);
         assert!(Cli::try_parse_from(["x", "--egress-allow", "ten"]).is_err());
+    }
+
+    #[test]
+    fn who_signs_operators_in() {
+        let with = |args: &[&str]| Cli::parse_from([&["x"], args].concat()).config;
+        let one = with(&["--oidc-issuers", "https://a.example"]);
+        assert_eq!((one.several_issuers(), one.operator_issuer(), one.check()), (false, Some("https://a.example"), Ok(())));
+        let two = with(&["--oidc-issuers", "https://a.example, https://b.example"]);
+        assert_eq!((two.several_issuers(), two.operator_issuer(), two.check()), (true, None, Ok(())));
+        let named = with(&["--oidc-issuers", "https://a.example,https://b.example", "--oidc-operator-issuer", "https://b.example"]);
+        assert_eq!((named.operator_issuer(), named.check()), (Some("https://b.example"), Ok(())));
+        assert!(with(&["--oidc-issuers", "https://a.example", "--oidc-operator-issuer", "https://c.example"]).check().is_err());
+        let odd = with(&["--oidc-issuers", "https://a.example/#x,https://b.example"]);
+        assert_eq!((odd.issuers().collect::<Vec<_>>(), odd.unusable_issuers().count()), (vec!["https://b.example"], 1));
+        assert_eq!(with(&[]).operator_issuer(), None);
     }
 }

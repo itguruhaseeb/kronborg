@@ -9,8 +9,8 @@ use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -35,20 +35,28 @@ const ALGORITHMS: &[Algorithm] = &[
     Algorithm::EdDSA,
 ];
 
+#[derive(Default)]
 struct IssuerKeys {
-    keys: JwkSet,
-    fetched: Instant,
+    keys: Option<JwkSet>,
+    /// When the keys were last read, and when that was last tried, with or without success.
+    fetched: Option<Instant>,
+    tried: Option<Instant>,
 }
 
 pub struct Oidc {
     issuers: Vec<String>,
     egress: Egress,
+    /// Held only to look something up or to store it, never while waiting for an issuer.
     cache: Mutex<HashMap<String, IssuerKeys>>,
+    /// One reading of an issuer's keys at a time. Whoever else needs one waits for its result.
+    reading: HashMap<String, tokio::sync::Mutex<()>>,
 }
 
 impl Oidc {
     pub fn new(config: &Config, egress: Egress) -> Self {
-        Self { issuers: config.issuers().map(String::from).collect(), egress, cache: Mutex::new(HashMap::new()) }
+        let issuers: Vec<String> = config.issuers().map(String::from).collect();
+        let reading = issuers.iter().map(|i| (i.clone(), tokio::sync::Mutex::new(()))).collect();
+        Self { issuers, egress, cache: Mutex::new(HashMap::new()), reading }
     }
 
     async fn get_json(&self, url: &str) -> anyhow::Result<Value> {
@@ -70,29 +78,64 @@ impl Oidc {
         Ok(serde_json::from_value(self.get_json(uri).await?)?)
     }
 
+    /// What the keys read earlier say about `kid`, where they are good enough to go by: the key, or
+    /// that there is none. `None` means the issuer has to be asked.
+    ///
+    /// Keys are read again after an hour, and when a token names a key that is not among them. An
+    /// issuer is asked at most every 30 seconds, whether it answered or not. Between two askings,
+    /// the keys it gave last stay valid, so an issuer that is down or slow costs nobody whose key
+    /// is known, and a stranger with made-up key ids cannot keep the gateway asking.
+    fn known(&self, issuer: &str, kid: &str) -> Option<Option<Jwk>> {
+        let cache = self.cache.lock().expect("no code panics while holding this lock");
+        let c = cache.get(issuer)?;
+        let within = |t: Option<Instant>, secs: u64| t.is_some_and(|t| t.elapsed() < Duration::from_secs(secs));
+        let hit = c.keys.as_ref().and_then(|k| k.find(kid)).cloned();
+        let asked_lately = within(c.tried, 30);
+        match hit {
+            Some(k) if asked_lately || within(c.fetched, 3600) => Some(Some(k)),
+            None if asked_lately => Some(None),
+            _ => None,
+        }
+    }
+
+    /// The key as it was last read, however long ago.
+    fn last_read(&self, issuer: &str, kid: &str) -> Option<Jwk> {
+        let cache = self.cache.lock().expect("no code panics while holding this lock");
+        cache.get(issuer)?.keys.as_ref()?.find(kid).cloned()
+    }
+
     async fn key(&self, issuer: &str, kid: &str) -> Result<Jwk, AuthError> {
-        let mut cache = self.cache.lock().await;
-        if let Some(c) = cache.get(issuer) {
-            let age = c.fetched.elapsed();
-            let hit = c.keys.find(kid).cloned();
-            // An unknown key id triggers a refetch, but not more than twice a minute.
-            if (hit.is_some() && age < Duration::from_secs(3600)) || (hit.is_none() && age < Duration::from_secs(30)) {
-                return hit.ok_or_else(|| AuthError::Invalid("the token was signed with an unknown key".into()));
-            }
+        let unknown = || AuthError::Invalid("the token was signed with an unknown key".into());
+        if let Some(answer) = self.known(issuer, kid) {
+            return answer.ok_or_else(unknown);
         }
-        match self.fetch(issuer).await {
-            Ok(keys) => {
-                let hit = keys.find(kid).cloned();
-                cache.insert(issuer.into(), IssuerKeys { keys, fetched: Instant::now() });
-                hit
+        let Some(reading) = self.reading.get(issuer) else { return Err(unknown()) };
+        let _one_at_a_time = match reading.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                // Another request is asking the issuer right now. A key that is known is good
+                // enough meanwhile. Only a request whose key is not known waits for the answer.
+                if let Some(k) = self.last_read(issuer, kid) {
+                    return Ok(k);
+                }
+                let guard = reading.lock().await;
+                if let Some(answer) = self.known(issuer, kid) {
+                    return answer.ok_or_else(unknown);
+                }
+                guard
             }
-            Err(e) => {
-                tracing::error!(issuer, error = %e, "cannot fetch signing keys");
-                // Known keys stay valid while the issuer is unreachable.
-                cache.get(issuer).and_then(|c| c.keys.find(kid).cloned())
-            }
+        };
+        let read = tokio::time::timeout(Duration::from_secs(10), self.fetch(issuer)).await;
+        let mut cache = self.cache.lock().expect("no code panics while holding this lock");
+        let c = cache.entry(issuer.into()).or_default();
+        c.tried = Some(Instant::now());
+        match read {
+            Ok(Ok(keys)) => (c.keys, c.fetched) = (Some(keys), c.tried),
+            // Known keys stay valid while the issuer is unreachable.
+            Ok(Err(e)) => tracing::error!(issuer, error = %e, "cannot fetch signing keys"),
+            Err(_) => tracing::error!(issuer, "cannot fetch signing keys: the issuer did not answer in 10 seconds"),
         }
-        .ok_or_else(|| AuthError::Invalid("the token was signed with an unknown key".into()))
+        c.keys.as_ref().and_then(|k| k.find(kid)).cloned().ok_or_else(unknown)
     }
 
     /// Verifies signature, issuer, audience, expiry and not-before.
@@ -142,6 +185,59 @@ pub fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
 }
 
+/// Whether a name reads like the long form of another: an issuer's address, a `#`, and a name.
+fn reads_as_long(name: &str) -> bool {
+    (name.starts_with("https://") || name.starts_with("http://")) && name.contains('#')
+}
+
+/// The names a person or a group from an issuer goes by: the first one in records and limits, all of
+/// them in access rules.
+///
+/// With one issuer, the subject is the whole name, as it always was: `user:alice`. With several,
+/// the same subject from two issuers is two people, so the issuer is part of the name:
+/// `user:https://login.example#alice`. That long form works with one issuer too, so rules can be
+/// rewritten before a second issuer is added. No issuer contains a `#`, so the long form reads one
+/// way. The short form is not used for a name that itself reads like a long form, so that nobody
+/// can be taken for a person of another issuer by having such a name.
+fn names(cfg: &Config, kind: &str, issuer: &str, name: &str) -> Vec<String> {
+    let long = format!("{kind}:{issuer}#{name}");
+    if cfg.several_issuers() || reads_as_long(name) { vec![long] } else { vec![format!("{kind}:{name}"), long] }
+}
+
+/// Whether two recorded names may be one person, for rules that keep one person from doing two things.
+///
+/// A name is recorded as it was at the time. Once a second issuer is configured, or the only other
+/// one removed, the same person goes by the long or the short form of the name that is on record.
+/// So a short name and a long one that ends in it count as one person. That can take two people
+/// for one, where a subject contains a `#` or two issuers were trusted one after the other, and
+/// never one person for two.
+pub fn same_person(a: &str, b: &str) -> bool {
+    let (Some(x), Some(y)) = (a.strip_prefix("user:"), b.strip_prefix("user:")) else { return a == b };
+    let ends = |long: &str, short: &str| long.strip_suffix(short).is_some_and(|rest| rest.ends_with('#'));
+    x == y || ends(x, y) || ends(y, x)
+}
+
+/// Why an access rule for this subject matches nobody under the current settings, if that is so.
+pub fn unmatched(cfg: &Config, subject: &str) -> Option<String> {
+    let (kind, name) = subject.split_once(':').filter(|(k, _)| matches!(*k, "user" | "group"))?;
+    let issuers: Vec<&str> = cfg.issuers().collect();
+    let Some(first) = issuers.first() else {
+        return Some("No issuer is trusted, so nobody can sign in and this rule matches nobody.".into());
+    };
+    if issuers.iter().any(|i| name.strip_prefix(i).is_some_and(|rest| rest.starts_with('#'))) {
+        return None;
+    }
+    if reads_as_long(name) {
+        let written = name.split('#').next().unwrap_or_default();
+        return Some(format!("This rule names the issuer {written}, which is not among the trusted ones, so it matches nobody."));
+    }
+    issuers.get(1).map(|_| {
+        format!(
+            "More than one issuer is trusted, and this rule does not say which one it means, so it matches nobody. Write it as {kind}:{first}#{name}, with the issuer that is meant."
+        )
+    })
+}
+
 /// Authenticates a caller of `/mcp/<slug>`.
 pub async fn caller(cfg: &Config, oidc: &Oidc, snap: &Snapshot, slug: &str, token: Option<&str>) -> Result<Caller, AuthError> {
     let Some(token) = token else { return Err(AuthError::Missing) };
@@ -167,10 +263,12 @@ pub async fn caller(cfg: &Config, oidc: &Oidc, snap: &Snapshot, slug: &str, toke
     if !cfg.oidc_scope.is_empty() && !scopes.contains(&cfg.oidc_scope) {
         return Err(AuthError::Scope(cfg.oidc_scope.clone()));
     }
-    let sub = claims["sub"].as_str().unwrap_or_default();
-    let mut subjects = vec![format!("user:{sub}"), "authenticated".into(), "public".into()];
-    subjects.extend(groups(&claims[&cfg.oidc_groups_claim]).into_iter().map(|g| format!("group:{g}")));
-    Ok(Caller { label: format!("user:{sub}"), subjects, daily_quota: 0 })
+    let (issuer, sub) = (claims["iss"].as_str().unwrap_or_default(), claims["sub"].as_str().unwrap_or_default());
+    let mut subjects = names(cfg, "user", issuer, sub);
+    let label = subjects[0].clone();
+    subjects.extend(["authenticated".into(), "public".into()]);
+    subjects.extend(groups(&claims[&cfg.oidc_groups_claim]).iter().flat_map(|g| names(cfg, "group", issuer, g)));
+    Ok(Caller { label, subjects, daily_quota: 0 })
 }
 
 /// Group names may contain spaces, so a lone string is one group.
@@ -204,6 +302,17 @@ pub async fn operator(cfg: &Config, oidc: &Oidc, snap: &Snapshot, token: &str) -
         };
     }
     let claims = oidc.verify(token, &[format!("{}/api", cfg.public_url())]).await?;
+    let (issuer, sub) = (claims["iss"].as_str().unwrap_or_default(), claims["sub"].as_str().unwrap_or_default());
+    // A role is a group name, and a group name means what one issuer says it means.
+    match cfg.operator_issuer() {
+        Some(i) if i == issuer => {}
+        Some(_) => return Err(AuthError::Invalid("operators sign in through another issuer".into())),
+        None => {
+            return Err(AuthError::Invalid(
+                "more than one issuer is trusted, and the gateway's settings do not name the one that signs operators in".into(),
+            ));
+        }
+    }
     let names = groups(&claims[&cfg.oidc_groups_claim]);
     let roles: Vec<Role> =
         [(Role::Admin, "admin"), (Role::Publisher, "publisher"), (Role::Reviewer, "reviewer"), (Role::Auditor, "auditor")]
@@ -214,5 +323,64 @@ pub async fn operator(cfg: &Config, oidc: &Oidc, snap: &Snapshot, token: &str) -
     if roles.is_empty() {
         return Err(AuthError::Invalid("the token carries no Kronborg role".into()));
     }
-    Ok(Operator { label: format!("user:{}", claims["sub"].as_str().unwrap_or_default()), roles })
+    Ok(Operator { label: self::names(cfg, "user", issuer, sub).swap_remove(0), roles })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        config: Config,
+    }
+    fn with(issuers: &str) -> Config {
+        Cli::parse_from(["x", "--oidc-issuers", issuers]).config
+    }
+    const A: &str = "https://a.example";
+    const B: &str = "https://b.example/realm";
+
+    #[test]
+    fn a_name_says_which_issuer_once_there_are_two() {
+        let (one, two) = (with(A), with(&format!("{A},{B}")));
+        // One issuer: the name 0.1.0 used, and the long one, which is the first in neither case.
+        assert_eq!(names(&one, "user", A, "alice"), ["user:alice", "user:https://a.example#alice"]);
+        assert_eq!(names(&one, "group", A, "#ops"), ["group:#ops", "group:https://a.example##ops"]);
+        assert_eq!(names(&two, "user", A, "alice"), ["user:https://a.example#alice"]);
+        assert_eq!(names(&two, "user", B, "alice"), ["user:https://b.example/realm#alice"]);
+        // A subject that reads like somebody from another issuer is never known by it.
+        assert_eq!(names(&one, "user", A, "https://b.example/realm#alice"), ["user:https://a.example#https://b.example/realm#alice"]);
+    }
+
+    #[test]
+    fn a_rule_that_matches_nobody_says_why() {
+        let (none, one, two) = (with(""), with(A), with(&format!("{A},{B}")));
+        for cfg in [&none, &one, &two] {
+            for subject in ["public", "authenticated", "consumer:con_1"] {
+                assert_eq!(unmatched(cfg, subject), None);
+            }
+        }
+        assert!(unmatched(&none, "user:alice").unwrap().starts_with("No issuer is trusted"));
+        assert_eq!((unmatched(&one, "user:alice"), unmatched(&one, "group:#ops")), (None, None));
+        assert_eq!(unmatched(&one, "user:https://a.example#alice"), None);
+        assert!(unmatched(&one, "user:https://b.example/realm#alice").unwrap().contains("https://b.example/realm, which is not among"));
+        let why = unmatched(&two, "group:support").unwrap();
+        assert!(why.contains("does not say which one") && why.contains("group:https://a.example#support"), "{why}");
+        assert_eq!((unmatched(&two, "group:https://a.example#support"), unmatched(&two, "user:https://b.example/realm#x")), (None, None));
+        // The issuer has to be named in full.
+        assert!(unmatched(&two, "user:https://b.example#x").is_some());
+        assert!(unmatched(&two, "user:https://a.example.evil#x").is_some());
+    }
+
+    #[test]
+    fn a_person_is_known_across_a_change_of_names() {
+        assert!(same_person("user:alice", "user:alice"));
+        assert!(same_person("user:alice", "user:https://a.example#alice") && same_person("user:https://a.example#alice", "user:alice"));
+        assert!(!same_person("user:https://a.example#alice", "user:https://b.example/realm#alice"));
+        assert!(!same_person("user:alice", "user:malice") && !same_person("user:alice", "user:https://a.example#malice"));
+        assert!(!same_person("user:alice", "operator:alice") && same_person("operator:ann", "operator:ann"));
+        assert!(!same_person("operator:ann", "operator:x#ann"));
+    }
 }

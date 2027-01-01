@@ -10,7 +10,7 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/me` | any | Who the token belongs to |
+| `GET /api/me` | any | Who the token belongs to, and which issuers are trusted (`issuers`, `operator_issuer`) |
 | `GET /api/overview` | any | Totals and calls of the last 24 hours |
 | `POST /api/compile` | publisher | Compiles a definition without storing it |
 | `GET /api/services` | any | Lists services |
@@ -18,7 +18,7 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `GET /api/services/{id}` | any | One service with its revisions |
 | `PATCH /api/services/{id}` | publisher | Changes `name`, `owner`, `source_url` or `settings` |
 | `DELETE /api/services/{id}` | admin | Removes a service that no server uses |
-| `PUT /api/services/{id}/credential` | publisher | Stores the upstream credential |
+| `PUT /api/services/{id}/credential` | publisher, or admin | Stores the upstream credential. With [two-person review](governance.md#reviews), replacing or removing the credential of a service that has a live revision needs admin, and is 403 for anyone else |
 | `POST /api/services/{id}/revisions` | publisher | Submits a new definition |
 | `POST /api/services/{id}/edit` | publisher or reviewer | Opens a copy of the live revision for changes |
 | `POST /api/services/{id}/check` | publisher | Checks the source for changes now |
@@ -34,7 +34,7 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `POST /api/consumers/{id}/keys` | admin | Creates a key. The response shows it once |
 | `GET /api/operators`, `POST /api/operators` | admin | Operators. The response to creating one shows its token once |
 | `DELETE /api/credentials/{id}` | admin | Revokes a key or operator token |
-| `GET /api/audit` | auditor | Audit records, newest first. Filters: `kind`, `outcome`, `q`, `before`, `limit` |
+| `GET /api/audit` | auditor | Audit records, newest first. Filters: `kind`, `outcome`, `q`, `before`, `limit`. For the next page, pass the `at` of the last record as `before`. A page never ends between records of the same time, so it can be a little longer than `limit` |
 | `GET /api/audit/verify` | auditor | Checks every signature |
 
 ## From definition to endpoint
@@ -93,6 +93,8 @@ For `basic`, the secret is `user:password`.
 
 **Who brought a revision in.** Besides `created_by` and `edited_by`, a revision lists `contributors`: whoever chose the address its content was read from, and whoever asked for the check that found it. With [two-person review](governance.md#reviews), none of these may approve it. A service names who chose its source URL in `source_set_by`, a list: one name, or two where a database from 0.1.0 does not say which of two people it was, or none where nobody is on record. A revision repeats it as `service.source_set_by`.
 
+**The credential of a service** is never shown. A service shows the host it is sent to as `credential_origin`, and the last change as `credential_changed`: `by`, `at`, and `stored`, which is false where the credential was removed. `by` is null for a credential that 0.1.0 stored, which kept the time only. The audit log has those changes as `service.credential`.
+
 **A change nobody has reviewed.** While the source of a service differs from its live revision and no reviewer has decided about that, the service has `drift`: `catalog`, the hash of what the source holds, `tools`, the names that differ, and `since`. With [quarantine](governance.md#when-a-source-changes) on, those tools are withheld, and a `PATCH` that switches quarantine off or changes `source_url` is answered with 409 until a reviewer has decided. Where no pending revision holds the change, a reviewer decides with `POST /api/services/{id}/keep-live` and `{"catalog": "<drift.catalog>", "note": "..."}`: the live revision stays, `drift` ends, and the service shows the decision as `kept_over` with `catalog`, `live` (the revision that stayed), `by`, `at` and `note`. The decision ends when another revision goes live. It answers 409 while a pending revision holds the change, and when `catalog` is not the recorded one.
 
 **MCP server:**
@@ -109,3 +111,5 @@ For `basic`, the secret is `user:password`.
 | `redact` | `["credential", "financial"]` | Also `personal` |
 | `rate_per_minute` | `0` | Per caller. `0` is unlimited |
 | `enabled` | `true` | |
+
+When the API shows a server, it adds `url`, `tools`, `clashes` and `unmatched`, and the list adds `tokens`. `clashes` lists each name that two tools would answer to, with the tools. Neither is offered until one is left out. `unmatched` lists each access rule that matches nobody as the gateway is set up, with the `reason`. Both are empty when nothing needs attention. A server can be sent back as it was read: `POST` and `PUT` accept these fields and leave them out.

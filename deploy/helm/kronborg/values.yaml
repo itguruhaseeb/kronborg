@@ -17,6 +17,7 @@ existingSecret: kronborg
 
 oidc:
   issuers: []
+  operatorIssuer: ""  # with several issuers: the one whose groups give operator roles
 egressAllow: []  # private networks the gateway may call, such as 10.20.0.0/16
 twoPersonReview: true
 extraEnv: []
