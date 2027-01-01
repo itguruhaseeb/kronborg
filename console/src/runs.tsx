@@ -88,7 +88,9 @@ const tone = (o: string) =>
 function Numbers({ t }: { t: Totals }) {
   return (
     <>
-      {t.not_completed > 0 && <Badge tone="warn">{num(t.not_completed)} not completed</Badge>} {t.waiting_for_approval > 0 && <Badge tone="warn">waiting for approval</Badge>}
+      {t.not_completed > 0 && <Badge tone="warn">{num(t.not_completed)} not completed</Badge>}
+      {t.not_completed > 0 && t.waiting_for_approval > 0 && " "}
+      {t.waiting_for_approval > 0 && <Badge tone="warn">waiting for approval</Badge>}
     </>
   );
 }
@@ -107,7 +109,7 @@ const HOW = (
 export function RunTable({ runs, withAgent }: { runs: RunRow[]; withAgent?: boolean }) {
   return (
     <div className="scroll">
-      <table>
+      <table className={withAgent ? "runs by-agent" : "runs"}>
         <thead>
           <tr>
             <th>Run</th>
@@ -130,12 +132,12 @@ export function RunTable({ runs, withAgent }: { runs: RunRow[]; withAgent?: bool
                 </a>
               </td>
               {withAgent && <td>{agent(r.caller)}</td>}
-              <td>{when(r.first)}</td>
+              <td className="date">{when(r.first)}</td>
               <td className="n nowrap">{span(r)}</td>
               <td className="n">{num(r.totals.tools)}</td>
               <td className="n">{num(r.totals.models)}</td>
               <td className="n">{r.totals.models ? num(r.totals.input_tokens + r.totals.output_tokens) : ""}</td>
-              <td className="n">{r.totals.cost_micro ? money(r.totals.cost_micro) : ""}</td>
+              <td className="n nowrap">{r.totals.cost_micro ? money(r.totals.cost_micro) : ""}</td>
               <td className="wide">
                 <Numbers t={r.totals} />
               </td>

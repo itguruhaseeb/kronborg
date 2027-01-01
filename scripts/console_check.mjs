@@ -1,4 +1,5 @@
-// Walks through the console on a phone, on a phone with larger text and on a desktop, and by keyboard alone.
+// Walks through the console on a phone, on a phone with larger text, on a desktop, and in the two sizes
+// between them (a tablet held upright, a window on a small laptop), and on the desktop by keyboard alone.
 // Usage: node scripts/console_check.mjs <operator token> [gateway URL]
 // It expects a gateway filled by scripts/demo.py. `scripts/local.sh console` starts one and runs this.
 //
@@ -25,19 +26,21 @@ const problems = [];
 let views = 0;
 
 /** What is wrong with the page as it is shown now, in words. `stopped` says that the walk has paused or stopped something, so the page says so in red. */
-async function look(page, where, keyboard, stopped = false) {
+async function look(page, where, kind, stopped = false) {
+  const keyboard = kind === "desktop";
   views += 1;
   const found = await page.evaluate(({ controls, phone, stopped }) => {
     const out = [];
-    if (phone) {
-      // A part that scrolls sideways keeps the page narrow and hides what is in it all the same.
-      for (const e of document.querySelectorAll("main *, nav *, dialog *, .banner *")) {
-        const how = getComputedStyle(e).overflowX;
-        if ((how === "auto" || how === "scroll") && e.scrollWidth > e.clientWidth + 1) {
-          const inside = e.querySelector("table") ? "a table" : `<${e.tagName.toLowerCase()} class="${e.className}">`;
-          out.push(`${inside} has to be scrolled sideways (${e.scrollWidth}px in ${e.clientWidth}px): ${(e.textContent ?? "").trim().slice(0, 40)}`);
-        }
+    // A part that scrolls sideways keeps the page narrow and hides what is in it all the same. On a
+    // phone nothing may; in a wider window a long line of a record may, and a table still may not.
+    for (const e of document.querySelectorAll("main *, nav *, dialog *, .banner *")) {
+      const how = getComputedStyle(e).overflowX;
+      if ((how === "auto" || how === "scroll") && e.scrollWidth > e.clientWidth + 1 && (phone || e.querySelector("table"))) {
+        const inside = e.querySelector("table") ? "a table" : `<${e.tagName.toLowerCase()} class="${e.className}">`;
+        out.push(`${inside} has to be scrolled sideways (${e.scrollWidth}px in ${e.clientWidth}px): ${(e.textContent ?? "").trim().slice(0, 40)}`);
       }
+    }
+    if (phone) {
       // A name set in the fixed-width type that takes two lines in a box that is narrower than
       // half the screen was given too little room: it is broken in the middle of a word.
       for (const e of document.querySelectorAll("main .mono")) {
@@ -83,7 +86,7 @@ async function look(page, where, keyboard, stopped = false) {
       }
     }
     return out;
-  }, { controls: CONTROLS, phone: !keyboard, stopped });
+  }, { controls: CONTROLS, phone: kind === "phone", stopped });
   for (const f of found) problems.push(`${where}: ${f}`);
   if (!keyboard) return;
 
@@ -144,15 +147,19 @@ if ((await stops()).length) problems.push(`the sample data has something paused 
 const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL });
 const phone = { ...devices["iPhone 13"], defaultBrowserType: undefined };
 const sizes = [
-  ["phone", phone, false, 1],
+  ["phone", phone, "phone", 1],
   // The same phone with all text a fifth larger. A phone's own typeface can be wider than this
   // machine's, and a reader can ask for larger text. Neither may cut anything off.
-  ["phone with larger text", phone, false, 1.2],
-  ["desktop", { viewport: { width: 1440, height: 900 } }, true, 1],
+  ["phone with larger text", phone, "phone", 1.2],
+  ["desktop", { viewport: { width: 1440, height: 900 } }, "desktop", 1],
+  // Between the two a page has the menu at its side and less room than a table of many columns
+  // wants: a tablet held upright, and a window on a small laptop. Looked at, not walked by keyboard.
+  ["tablet", { viewport: { width: 820, height: 1180 } }, "between", 1],
+  ["laptop window", { viewport: { width: 1180, height: 760 } }, "between", 1],
 ];
 // CHECK_FONT="DejaVu Sans" shows the console in another typeface, to see it as another machine does.
 const font = process.env.CHECK_FONT ?? "";
-for (const [size, options, keyboard, larger] of sizes) {
+for (const [size, options, kind, larger] of sizes) {
   const context = await browser.newContext(options);
   const page = await context.newPage();
   await page.addInitScript(({ larger, font }) => {
@@ -194,7 +201,7 @@ for (const [size, options, keyboard, larger] of sizes) {
   };
   const seen = async (name, stopped = false) => {
     await settled(name);
-    await look(page, `${size}, ${name}`, keyboard, stopped);
+    await look(page, `${size}, ${name}`, kind, stopped);
   };
   /** Fills the fields of the open dialog in their order and sends it. The fields are filled without a click: the count of clicks is kept apart. */
   const answer = async (...values) => {
@@ -225,7 +232,7 @@ for (const [size, options, keyboard, larger] of sizes) {
   }
   if ((await page.locator("main .answers section .note").count()) !== 1) problems.push(`${size}: an answer of the Overview is empty with the sample data, or the day of the cost is not said`);
   if (!(await page.textContent("main .answers section:last-child .figure")).includes("$")) problems.push(`${size}: the Overview does not say in money what today cost, and the sample's models have prices`);
-  if (!keyboard) {
+  if (kind === "phone") {
     // A phone folds the menu under one button, and what waits for approval stays in the top line.
     if (await page.locator("#menu").isVisible()) problems.push(`${size}: the menu is open before it is asked for`);
     if (!(await page.locator("nav .waits").isVisible())) problems.push(`${size}: the top line does not say that calls wait for approval`);
@@ -277,38 +284,46 @@ for (const [size, options, keyboard, larger] of sizes) {
   await seen("a server");
 
   // Approvals: what waits, the whole of one call with a covered value, and a refusal. A decision cannot be
-  // undone, so each size refuses one of the sample's four requests and leaves the rest to the next.
+  // undone, so the phone, the phone with larger text and the desktop each refuse one of the sample's four
+  // requests, and the last one stays for the two sizes between them and for the agent's page.
   await open("approvals", "main article.request");
   const waits = await page.locator("main article.request").count();
   if ((await counted()) !== String(waits)) problems.push(`${size}: the count beside Approvals is not the ${waits} calls that wait`);
   await seen("approvals");
-  await page.click("main article.request:has(.covered) h2 a");
-  await page.waitForSelector("main article.request .covered");
-  await seen("one request");
-  await page.click("main article.request button:has-text('Approve')");
-  await page.waitForSelector(".ask [data-covered]");
-  await seen("approve a call that has a covered value");
-  await page.click(".ask [data-covered] button");
-  await page.waitForSelector(".ask [data-covered]", { state: "detached" });
-  if ((await page.locator("main article.request .covered").count()) !== 0) problems.push(`${size}: the value stays covered after Show`);
-  await seen("approve a call, every value shown");
-  await page.click(".ask button:has-text('Cancel')");
-  await open("approvals", "main article.request");
-  await page.click("main article.request button:has-text('Refuse')");
-  await page.waitForSelector(".ask input");
-  if (!(await page.evaluate(() => document.activeElement?.matches(".ask input") ?? false))) problems.push(`${size}: the note of a refusal does not have the focus, so refusing takes a click more`);
-  await page.locator(".ask input").fill("The console check refuses one call");
-  await seen("refuse a call");
-  await page.click(".ask button[type=submit]");
-  await page.waitForSelector("main .panel table");
-  await settled("approvals, one refused");
-  if ((await page.locator("main article.request").count()) !== waits - 1) problems.push(`${size}: the refused call still waits`);
-  if ((await counted()) !== String(waits - 1)) problems.push(`${size}: the count beside Approvals does not follow a decision`);
-  await seen("approvals, one refused");
-  await page.click("main .panel table td a");
-  await page.waitForSelector("main article.request .badge:has-text('refused')");
-  if (!(await page.textContent("main article.request")).includes("The console check refuses one call")) problems.push(`${size}: a refused request does not show the approver's note`);
-  await seen("a refused request");
+  if (kind === "between") {
+    // These two sizes look and do not decide: the sizes before them have each refused one request.
+    await page.click("main article.request h2 a");
+    await page.waitForFunction(() => location.hash.startsWith("#/approvals/apr_"));
+    await seen("one request");
+  } else {
+    await page.click("main article.request:has(.covered) h2 a");
+    await page.waitForSelector("main article.request .covered");
+    await seen("one request");
+    await page.click("main article.request button:has-text('Approve')");
+    await page.waitForSelector(".ask [data-covered]");
+    await seen("approve a call that has a covered value");
+    await page.click(".ask [data-covered] button");
+    await page.waitForSelector(".ask [data-covered]", { state: "detached" });
+    if ((await page.locator("main article.request .covered").count()) !== 0) problems.push(`${size}: the value stays covered after Show`);
+    await seen("approve a call, every value shown");
+    await page.click(".ask button:has-text('Cancel')");
+    await open("approvals", "main article.request");
+    await page.click("main article.request button:has-text('Refuse')");
+    await page.waitForSelector(".ask input");
+    if (!(await page.evaluate(() => document.activeElement?.matches(".ask input") ?? false))) problems.push(`${size}: the note of a refusal does not have the focus, so refusing takes a click more`);
+    await page.locator(".ask input").fill("The console check refuses one call");
+    await seen("refuse a call");
+    await page.click(".ask button[type=submit]");
+    await page.waitForSelector("main .panel table");
+    await settled("approvals, one refused");
+    if ((await page.locator("main article.request").count()) !== waits - 1) problems.push(`${size}: the refused call still waits`);
+    if ((await counted()) !== String(waits - 1)) problems.push(`${size}: the count beside Approvals does not follow a decision`);
+    await seen("approvals, one refused");
+    await page.click("main .panel table td a");
+    await page.waitForSelector("main article.request .badge:has-text('refused')");
+    if (!(await page.textContent("main article.request")).includes("The console check refuses one call")) problems.push(`${size}: a refused request does not show the approver's note`);
+    await seen("a refused request");
+  }
 
   // Agents, and the controls that stop them. Every step is undone, so that the next size starts from the same data.
   await open("");
@@ -404,5 +419,5 @@ for (const [size, options, keyboard, larger] of sizes) {
 await browser.close();
 
 for (const p of [...new Set(problems)]) console.error(`FAIL ${p}`);
-console.log(problems.length ? `\n${new Set(problems).size} problems in ${views} page views` : `${views} page views on a phone, a phone with larger text and a desktop: nothing is cut off, and the keyboard reaches everything`);
+console.log(problems.length ? `\n${new Set(problems).size} problems in ${views} page views` : `${views} page views on a phone, a phone with larger text, a desktop, a tablet and a laptop window: nothing is cut off, and the keyboard reaches everything`);
 process.exit(problems.length ? 1 : 0);

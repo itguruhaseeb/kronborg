@@ -158,13 +158,13 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
             <tbody>
               {waits.slice(0, 5).map((r) => (
                 <tr key={r.id}>
-                  <td>
+                  <td className="named">
                     <a href={`#/approvals/${r.id}`}>{r.title || r.tool}</a>
                     <small className="mono">{r.tool}</small>
                   </td>
                   <td>{r.server.name}</td>
                   <td>{r.effect.text}</td>
-                  <td>{when(r.requested_at)}</td>
+                  <td className="nowrap">{when(r.requested_at)}</td>
                 </tr>
               ))}
             </tbody>
