@@ -72,7 +72,7 @@ export function CallsChart({ hours }: { hours: Overview["hours"] }) {
       </figcaption>
       {table ? (
         <div className="scroll">
-          <table>
+          <table className="fits">
             <thead>
               <tr>
                 <th>Hour</th>
@@ -86,7 +86,7 @@ export function CallsChart({ hours }: { hours: Overview["hours"] }) {
             <tbody>
               {rows.map((r) => (
                 <tr key={r.id}>
-                  <td>{clock(r.at)}</td>
+                  <td className="nowrap">{clock(r.at)}</td>
                   {SERIES.map((s) => (
                     <td key={s.key} className="n">
                       {num(r[s.key])}

@@ -3,8 +3,10 @@
 // It expects a gateway filled by scripts/demo.py. `scripts/local.sh console` starts one and runs this.
 //
 // On every page, at both sizes: no script errors, and the page is not wider than the screen. A bar
-// that holds a decision is on the screen without scrolling. On the desktop, the Tab key reaches every
-// control, each shows where the focus is, and nothing can be clicked that the keyboard cannot reach.
+// that holds a decision is on the screen without scrolling. On the phone, nothing has to be scrolled
+// sideways to be read, a table included, and no name is broken in the middle of a word while there
+// is room for it. On the desktop, the Tab key reaches every control, each shows where the focus is,
+// and nothing can be clicked that the keyboard cannot reach.
 import { createRequire } from "node:module";
 
 const { chromium, devices } = createRequire(import.meta.url)("playwright");
@@ -21,8 +23,27 @@ let views = 0;
 /** What is wrong with the page as it is shown now, in words. */
 async function look(page, where, keyboard) {
   views += 1;
-  const found = await page.evaluate((controls) => {
+  const found = await page.evaluate(({ controls, phone }) => {
     const out = [];
+    if (phone) {
+      // A part that scrolls sideways keeps the page narrow and hides what is in it all the same.
+      for (const e of document.querySelectorAll("main *, nav *, dialog *")) {
+        const how = getComputedStyle(e).overflowX;
+        if ((how === "auto" || how === "scroll") && e.scrollWidth > e.clientWidth + 1) {
+          const inside = e.querySelector("table") ? "a table" : `<${e.tagName.toLowerCase()} class="${e.className}">`;
+          out.push(`${inside} has to be scrolled sideways (${e.scrollWidth}px in ${e.clientWidth}px): ${(e.textContent ?? "").trim().slice(0, 40)}`);
+        }
+      }
+      // A name set in the fixed-width type that takes two lines in a box that is narrower than
+      // half the screen was given too little room: it is broken in the middle of a word.
+      for (const e of document.querySelectorAll("main .mono")) {
+        const r = e.getBoundingClientRect();
+        const lines = Math.round(r.height / parseFloat(getComputedStyle(e).lineHeight));
+        if (lines > 1 && r.width < screen.width / 2 && !/\s/.test((e.textContent ?? "").trim())) {
+          out.push(`the name ${(e.textContent ?? "").trim().slice(0, 40)} is broken over ${lines} lines in ${Math.round(r.width)}px`);
+        }
+      }
+    }
     // A phone's browser widens its window to fit a page that is too wide, so the screen is the measure.
     const width = Math.min(innerWidth, screen.width);
     const wide = document.documentElement.scrollWidth - width;
@@ -51,7 +72,7 @@ async function look(page, where, keyboard) {
       }
     }
     return out;
-  }, CONTROLS);
+  }, { controls: CONTROLS, phone: !keyboard });
   for (const f of found) problems.push(`${where}: ${f}`);
   if (!keyboard) return;
 
@@ -123,6 +144,9 @@ for (const [size, options, keyboard] of sizes) {
   await page.waitForSelector("nav");
   await page.waitForLoadState("networkidle");
   await seen("overview");
+  await page.click("text=Show table");
+  await page.waitForSelector("figure table");
+  await seen("the chart as a table");
 
   await open("services");
   await seen("services");

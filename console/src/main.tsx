@@ -7,7 +7,7 @@ import { RevisionPage, Reviews } from "./review";
 import { ServerPage, Servers } from "./servers";
 import { ServicePage, Services } from "./services";
 import "./style.css";
-import { Badge, Field, Page, Panel, Problem, num, useAction, useApi, when } from "./ui";
+import { Badge, Field, Page, Panel, Problem, num, useAction, useApi, useTableLabels, when } from "./ui";
 
 function SignIn({ onDone }: { onDone: () => void }) {
   const [token, setToken] = useState("");
@@ -161,6 +161,7 @@ function App() {
       removeEventListener("signed-out", out);
     };
   }, [load]);
+  useTableLabels();
   if (me === undefined) return null;
   if (me === null) return <SignIn onDone={load} />;
 

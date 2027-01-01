@@ -16,10 +16,11 @@ This project follows [semantic versioning](https://semver.org). Before 1.0, a mi
 - Search mode: a search is a call. It counts against the server's rate limit and is in the audit log under `search_tools`.
 - Audit log: the API pages without losing records that share a time. Pass the `at` of the last record as `before`. The line that the process log carries for each record now has all of its fields, so a shipped log can stand in for the table.
 - `KRONBORG_ALLOWED_ORIGINS` works in browsers: pages from those origins get the answers a browser asks for first (CORS) at MCP endpoints.
-- Console: on a phone, warnings on the review page wrap, and the bar with the decision is on the screen from the start. The second button of a confirmation is called **Cancel**. Servers that need attention are marked in the list.
+- Console on a phone: nothing has to be scrolled sideways any more. A table is shown as a list of blocks, one for each row, with the heading of the column above each value. The menu shows every page, and the dialog for registering a service fits the screen. Warnings on the review page wrap, and the bar with the decision is on the screen from the start.
+- Console: the second button of a confirmation is called **Cancel**. Servers that need attention are marked in the list.
 - A server can be sent back to the API as it was read: `POST` and `PUT` accept the fields that the API adds and leave them out.
 - While a replica that runs 0.1.0 is still up, an address it set is attributed from its audit record. If that record is late, the gateway asks the log again for a minute and does not settle on a guess. The first start reads the log once for all services.
-- A check of the console in a browser runs for every push: each page on a phone and a desktop size, with no script errors, nothing cut off, and every control reachable by keyboard. `make console-check` runs it locally.
+- A check of the console in a browser runs for every push: each page on a phone and a desktop size, with no script errors, nothing cut off or to be scrolled sideways on the phone, and every control reachable by keyboard. `make console-check` runs it locally.
 - Upgrading from 0.1.1 or 0.1.0: nothing to run, and the database stays usable by both.
   - If you use one issuer or none, rules and names work as before.
   - If you use several issuers: rewrite `user:` and `group:` rules in the long form, which you can do before upgrading, and set `KRONBORG_OIDC_OPERATOR_ISSUER` if operators sign in with OAuth. Until then those rules match nobody and operators need operator tokens. The console shows which servers are affected.

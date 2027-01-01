@@ -174,12 +174,12 @@ pre { margin: 0; overflow: auto; font: 0.84rem/1.5 var(--mono); max-height: 26re
 .decide input { flex: 1 1 180px; max-width: 320px; }
 
 dialog { border: 1px solid var(--edge); border-radius: 12px; padding: 1.3rem; width: min(560px, calc(100vw - 2rem)); background: var(--surface); color: inherit; }
-dialog[open] { display: grid; gap: 1rem; }
+dialog[open] { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
 dialog::backdrop { background: rgb(8 18 18 / 0.45); }
-dialog form { display: grid; gap: 1rem; }
+dialog form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
 dialog footer, form.pad > footer { display: flex; justify-content: flex-end; align-items: center; gap: 0.75rem; }
 dialog footer .note { margin-right: auto; font-size: 0.88rem; }
-.tabs { display: flex; gap: 0.25rem; border-bottom: 1px solid var(--line); }
+.tabs { display: flex; flex-wrap: wrap; gap: 0.25rem; border-bottom: 1px solid var(--line); }
 .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--soft); }
 .tabs button[aria-selected="true"] { border-color: var(--accent); color: var(--ink); font-weight: 550; }
 
@@ -192,12 +192,43 @@ dialog footer .note { margin-right: auto; font-size: 0.88rem; }
 @media (max-width: 760px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
   nav { position: static; height: auto; gap: 0.6rem; border-right: 0; border-bottom: 1px solid var(--line); padding: 0.8rem; }
-  nav ul { display: flex; overflow-x: auto; }
-  nav li a { white-space: nowrap; }
+  /* Every page is in sight: a row that scrolls sideways hides the last ones without saying so. */
+  nav ul { display: flex; flex-wrap: wrap; gap: 2px 0; }
+  nav li a { white-space: nowrap; padding: 0.42rem 0.5rem; }
   nav footer { margin: 0; display: flex; align-items: center; gap: 0.6rem; }
   nav footer button { margin: 0 0 0 auto; }
   nav footer small:last-child { display: none; }
   th, td { padding: 0.55rem 0.8rem; }
+  th { white-space: normal; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  /* A table does not fit a phone, and scrolling it sideways hides its columns. Each row becomes a
+     block of its own: the first cell across the top and the others two in a row, each under the
+     heading of its column, which ui.tsx copies into data-label. A table of a few short columns
+     says that it fits, and stays a table. */
+  table:not(.fits), table:not(.fits) > tbody { display: block; }
+  table:not(.fits) > thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  table:not(.fits) > tbody > tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.55rem 0.9rem; padding: 0.8rem; border-top: 1px solid var(--line); }
+  table:not(.fits) > tbody > tr > td { display: block; padding: 0; border: 0; min-width: 0; overflow-wrap: break-word; }
+  /* Across the whole width: what names the row, what is typed into, and names and addresses, which are not to be broken in the middle. */
+  table:not(.fits) > tbody > tr > :is(td:first-child, td[colspan], td.wide, td.mono, td:has(input:not([type="checkbox"]), textarea, .clip, .mono)) { grid-column: 1 / -1; }
+  table:not(.fits) td[data-label]::before { content: attr(data-label); content: attr(data-label) / ""; display: block; font-size: 0.78rem; font-weight: 550; color: var(--soft); }
+  table:not(.fits) td:empty { display: none; }
+  table:not(.fits) .n { text-align: left; }
+  table:not(.fits) .clip { max-width: none; }
+  table:not(.fits) :is(input:not([type="checkbox"]), select, textarea) { max-width: 100%; }
+  .panel > table:first-child > tbody > tr:first-child, .panel > .scroll:first-child > table > tbody > tr:first-child { border-top: 0; }
+  tr.open { background: var(--page); }
+
+  /* The switch of a tool stands beside its name, not above it. */
+  table.tools > tbody > tr:not(.open) { position: relative; padding-left: 2.9rem; }
+  table.tools > tbody > tr:not(.open) > td:first-child { grid-area: auto; position: absolute; left: 0.8rem; top: 0.85rem; }
+  table.tools > tbody > tr:not(.open) > td:first-child::before { content: none; }
+  table.tools > tbody > tr > td:nth-child(2) { grid-column: 1 / -1; }
+
+  /* A name, and under it its bar and its number. */
+  table.bars > tbody > tr { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  table.bars td:nth-child(2) { width: auto; }
 }
 @media (prefers-reduced-motion: no-preference) {
   button, nav a { transition: background 0.12s, border-color 0.12s; }

@@ -1,6 +1,48 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api, type Risk } from "./api";
 
+/**
+ * Gives every cell of every table the heading of its column, as `data-label`.
+ *
+ * A table does not fit a phone, so the style sheet shows each row there as a block of its own,
+ * with the heading above each value. A style sheet cannot read a heading from another row, so the
+ * headings are copied here: for every table on every page, now and whenever a page changes. The
+ * roles are written out because a table that is not displayed as one can lose them.
+ */
+export function useTableLabels() {
+  useEffect(() => {
+    const set = (e: Element, name: string, value: string) => {
+      if (!value) e.removeAttribute(name);
+      else if (e.getAttribute(name) !== value) e.setAttribute(name, value);
+    };
+    const label = () => {
+      for (const table of document.querySelectorAll("table")) {
+        set(table, "role", "table");
+        for (const part of table.querySelectorAll(":scope > thead, :scope > tbody")) set(part, "role", "rowgroup");
+        const heads = [...table.querySelectorAll(":scope > thead > tr > th")];
+        for (const h of heads) set(h, "role", "columnheader");
+        for (const row of table.querySelectorAll(":scope > thead > tr, :scope > tbody > tr")) {
+          set(row, "role", "row");
+          if (row.parentElement?.tagName === "THEAD") continue;
+          let column = 0;
+          for (const cell of row.children) {
+            const span = cell instanceof HTMLTableCellElement ? cell.colSpan : 1;
+            set(cell, "role", "cell");
+            // A cell across several columns has no one heading.
+            set(cell, "data-label", span === 1 ? (heads[column]?.textContent?.trim() ?? "") : "");
+            column += span;
+          }
+        }
+      }
+    };
+    label();
+    // Attributes are not watched, so what is set above does not call this again.
+    const watch = new MutationObserver(label);
+    watch.observe(document.body, { childList: true, subtree: true, characterData: true });
+    return () => watch.disconnect();
+  }, []);
+}
+
 /** Loads a resource and reloads it on demand. */
 export function useApi<T>(path: string | null) {
   const [data, setData] = useState<T | null>(null);
