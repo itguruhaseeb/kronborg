@@ -55,6 +55,7 @@ Version 0.1 does not have:
 - OpenTelemetry metrics and logs, and traces over gRPC. Spans go out as OTLP over HTTP, see [deployment](deployment.md#traces). Metrics are Prometheus.
 - Master key rotation, and retention for the audit log.
 - Automatic pausing. An agent is paused by a person. Nothing pauses one because of what it does.
+- Routing of approvals. There is one [inbox](governance.md#approvals-inbox): any approver decides any request, one yes is enough, and notices go to one webhook. The gateway knows who issued an agent's key and not who holds it now, so it cannot stop an approver who was handed a key from approving that agent's calls.
 - An independent security audit.
 
 Model routes were tested against a mock provider only, and have [limits of their own](models.md#limits).

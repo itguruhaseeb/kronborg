@@ -119,6 +119,7 @@ Useful alerts:
 
 - `kronborg_config_age_seconds > 30`: a replica cannot read its configuration.
 - `kronborg_pending_revisions > 0` for a day: a change waits for review.
+- `kronborg_approvals_waiting > 0` for longer than an approver should take: calls wait in the [approvals inbox](governance.md#approvals-inbox). A rise in `kronborg_approval_notices_total` with `outcome="failed"` or `outcome="refused"` says that the notices about them do not arrive.
 - `kronborg_pauses > 0` for longer than you expect: an agent or a person is still paused, or all agent traffic is still stopped.
 - A rise in `kronborg_auth_failures_total`, or in `kronborg_tool_calls_total` with `outcome="denied"` or `outcome="paused"`.
 
@@ -162,6 +163,7 @@ What to know before relying on it:
 - Schema migrations run at startup. Back up first. With several replicas, update them one after another.
 - While replicas of two versions run side by side, each behaves as its own version does. So a fix in the newer version is complete only once the last older replica has stopped: until then, what the older version allowed is still possible through it. The newer replicas keep their own records out of an older replica's reach, and count what it did within a second or two of hearing of it. Keep that time short for a release that fixes a security problem.
 - Pausing and stopping came with 0.2, and a replica that runs 0.1 knows nothing of them: it goes on serving an agent that is paused, and it serves while everything is stopped. A rule written as `agent:<id>` matches nobody there, and an operator who holds only the `approver` role has no role there. So finish the upgrade before you rely on a pause, write rules as `agent:<id>` only after it, and do not pause in place of upgrading. Approvals are bound to the service's credential from 0.2 on: a review page that was read from a 0.1 replica does not approve on a 0.2 replica, which answers 409 until the page is read again, and a 0.1 replica still approves without looking at the credential.
+- The approvals inbox came with 0.2 too. A replica that runs 0.1 asks the person at the client on every server, also on one set to `inbox`, and refuses a client that cannot be asked. And 0.1 drops the setting when it rewrites a server, which then asks the client again. So choose `inbox` or `client_or_inbox` for a server only after the last 0.1 replica has stopped.
 - Going back to an earlier version needs that version to start on the database as the later one left it. The changelog of each release says whether it does.
 
 ## Size

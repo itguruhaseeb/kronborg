@@ -149,7 +149,17 @@ With more than one issuer, a rule for a user or a group names the issuer: `user:
 
 ## Confirmation
 
-By default a destructive call needs a person's yes. The gateway answers the first request with an MCP elicitation, the client shows it, and the client repeats the call with the answer. The approval is sealed, expires after 5 minutes, works once, and covers one caller, one tool definition and those exact arguments.
+By default a destructive call needs a person's yes. A server says who that person is, under **Who is asked** (`confirm_by`):
+
+| Setting | Who says yes |
+|---|---|
+| `client` | The person at the agent's own client, through MCP elicitation. This section describes it |
+| `inbox` | An approver in the console, under **Approvals**. See [Approvals inbox](#approvals-inbox) |
+| `client_or_inbox` | The person at the client if the client can ask, and an approver if it cannot |
+
+A server made with 0.2 uses `client_or_inbox` unless it names another. A server that 0.1 stored keeps `client`, so nothing changes for it with the upgrade.
+
+With `client`, the gateway answers the first request with an MCP elicitation, the client shows it, and the client repeats the call with the answer. The approval is sealed, expires after 5 minutes, works once, and covers one caller, one tool definition and those exact arguments.
 
 The question lists the arguments one per line, each under the name of the field it sits in, such as `body.subject`. Line breaks inside a value, invisible characters and characters that reorder text on a screen are written as escapes, so a value cannot pass for a second line or hide part of itself. A call too large to show whole, which is more than 4,000 characters or a value of more than 400, is still asked about, with three safeguards:
 
@@ -160,11 +170,58 @@ The question lists the arguments one per line, each under the name of the field 
 
 The audit record of the question notes how much was shown. Decline such a call if you need to see all of it.
 
-Clients on a protocol older than 2026-07-28 cannot be asked this way. The gateway refuses the call and explains why, unless the caller's rule skips confirmation.
+Clients on a protocol older than 2026-07-28 cannot be asked this way. With `client`, the gateway refuses the call and explains why, unless the caller's rule skips confirmation. With `client_or_inbox`, the call goes to the approvals inbox.
 
 A call that uses an operation's [declared preview](#declared-effects) is not confirmed once a reviewer has accepted that preview. Until then it is confirmed like any other call.
 
-The client shows the question, so a malicious client could answer it by itself. Confirmation protects people from a mistaken or manipulated model, not from their own client. For that, use access rules.
+The client shows the question, so a malicious client could answer it by itself. Confirmation by the client protects people from a mistaken or manipulated model, not from their own client. For that, use access rules, or the approvals inbox, where the yes comes from somebody else.
+
+## Approvals inbox
+
+An agent that runs by itself has no person at its client to ask. On a server where an approver is asked, a call that needs a yes waits in the console under **Approvals** until an operator with the `approver` role approves or refuses it. The caller never decides about its own call.
+
+**What the agent sees.** The call is answered with a result that is not an error and says that the call waits, that nothing has run, and to call the same tool again with the same arguments. Its `structuredContent` is `{"status": "waiting_for_approval", "approval_id": "apr_...", "expires_at": "..."}`. The same call, sent again:
+
+- while nobody has decided, gets the same answer, and makes no second request;
+- once it is approved, runs, and returns the tool's result;
+- once it is refused, gets an error result that says an approver refused it, with the approver's note if there is one. It is not told who.
+
+The server's **Hold the call open** (`approval_wait_seconds`, 0 to 60, 20 for a new server) keeps the first call open for that long. If the decision comes in that time, that call itself returns the result or the refusal, and the agent does not have to ask again. A held call uses no database connection, and at most 20 calls of one caller are held on a replica at a time: a further one is answered at once.
+
+**What an approval is for.** One call: this caller, this server, this tool as it was defined when the agent called, and these exact arguments. A call that differs in any of them is a new request. An approval is good for 15 minutes and runs one call, also when ten retries arrive at once on several replicas. When the approved call comes, the gateway looks again: the tool must still be served with the same definition, the caller must still be allowed to use it, and no [pause or stop](#pause-and-stop) may hold. Otherwise nothing runs, and the agent is told to call again.
+
+**What the approver sees.** The tool's title and name, its risk, what it does to the world in a sentence from its [declared effect](#declared-effects), the agent with its owner, the client it called through, the server and the service, and when the request ends. Then every argument on a line of its own under the name of its field, written as the [confirmation](#confirmation) writes them, so a value cannot hide part of itself or pass for a second line. Two things are held back until asked for:
+
+- A value of a kind that the server [masks](#masking) is covered, with **Show** beside it. The box that asks "Approve this one call?" says when a value is still covered.
+- In the list, a long call is shortened as in a confirmation. Such a call has no **Approve** there. The page of the one request shows every value whole, and that is where it is approved.
+
+Operators without the `approver` role see that a call waits and the names of its arguments, and no value.
+
+**Who may decide.**
+
+- An operator with the `approver` role, or `admin`. One is enough, and any approver decides any request.
+- Never the caller. When the person who signs in as the caller is also an operator, approving is refused with 403, and the page says why. With several issuers, the same subject at two issuers is two people.
+- An operator who issued a key of the calling agent may hold that key. With [two-person review](#reviews) on, such an operator cannot approve that agent's calls (403). With it off there may be nobody else, so the approval is allowed, and the page, the request and the audit record mark it as given by the person who issued the key.
+- Anyone who may approve may refuse, and so may the two above.
+- When two approvers decide at the same moment, the first decision stands, and the second is told whose it was (409).
+- A request whose tool changed since the call, or whose arguments can no longer be read, cannot be approved (409). It can be refused, or left to expire.
+
+**Limits, so that an agent cannot flood the inbox.** A caller has at most 20 requests open, and the next call that would need one is refused and says so. Arguments of more than 256 KiB are not put before a person, and the call is refused. A caller without an identity, on a public server, cannot ask an approver, because all such callers are one to the gateway. A request that nobody decides expires after `KRONBORG_APPROVAL_EXPIRY` seconds, one hour unless set, and the agent's next call asks anew.
+
+**What is kept.** The arguments of a waiting call are stored sealed with the master key, so that an approver can read them. They are erased when the call has run, when it is refused and when the request expires. What stays is what the audit log has of every call: the names of the arguments and a keyed digest. Ended requests leave the inbox's table after two days.
+
+**Stops come first.** A pause of the caller or a stop of all agent traffic ends a held call within two seconds. An approval given while the caller is stopped runs nothing until the stop is lifted, and the request's page says so.
+
+**Notices.** With `KRONBORG_APPROVAL_WEBHOOK_URL` set, the gateway sends one request to that address when a call starts to wait. It carries the request's id and a link to its page, the agent, the server, the service, the tool with its title, the risk, the effect, and the two times, and never a value of an argument. In the format `generic` it is signed: the header `X-Kronborg-Signature` is `sha256=` and the HMAC-SHA256, in hex, of the header `X-Kronborg-Timestamp`, a dot and the body, keyed with `KRONBORG_APPROVAL_WEBHOOK_SECRET`. Check both, and refuse a timestamp that is old. The format `slack` sends one line of text to a Slack incoming webhook, which has no signature. A notice is tried four times within a quarter of a minute. A receiver that fails, hangs or is refused by the [network rules](configuration.md) changes nothing for the call: it waits in the inbox all the same. `kronborg_approval_notices_total` counts what was sent, what failed and what was refused.
+
+**On record.** Every step is in the [audit log](#audit-log) and in the agent's [run](#runs): the call that asked (`approval_requested`), each call that found the request still open (`waiting_for_approval`), the decision with the approver, the note and whether they had issued a key (`approval.approve`, `approval.refuse`), the expiry (`approval.expire`), and the call that ran, which names the request and the approver under `detail.approval`. Metrics: `kronborg_approvals_total` by `event`, `kronborg_approvals_waiting` and `kronborg_approvals_held`.
+
+What to know:
+
+- The gateway knows who issued a key, not who holds it now. Someone who was given an agent's key by the person who issued it is not held back from approving that agent's calls. Keep the people who run agents and the people with the `approver` role apart.
+- An approver decides on what the gateway shows: the call as the agent sent it, and what the API declares about the operation. The API is not asked what the call would do.
+- There is one inbox. Requests are not routed to a team, and a request does not need more than one yes.
+- A replica that still runs 0.1 knows nothing of the inbox. On a server set to `inbox` it asks the client, as 0.1 does. Finish the upgrade before you choose `inbox`.
 
 ## Limits
 

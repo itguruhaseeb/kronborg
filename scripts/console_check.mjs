@@ -241,6 +241,40 @@ for (const [size, options, keyboard, larger] of sizes) {
   await open("servers/support");
   await seen("a server");
 
+  // Approvals: what waits, the whole of one call with a covered value, and a refusal. A decision cannot be
+  // undone, so each size refuses one of the sample's four requests and leaves the rest to the next.
+  await open("approvals", "main article.request");
+  const waits = await page.locator("main article.request").count();
+  if ((await page.textContent("nav .count")) !== String(waits)) problems.push(`${size}: the count in the menu is not the ${waits} calls that wait`);
+  await seen("approvals");
+  await page.click("main article.request:has(.covered) h2 a");
+  await page.waitForSelector("main article.request .covered");
+  await seen("one request");
+  await page.click("main article.request button:has-text('Approve')");
+  await page.waitForSelector(".ask [data-covered]");
+  await seen("approve a call that has a covered value");
+  await page.click(".ask [data-covered] button");
+  await page.waitForSelector(".ask [data-covered]", { state: "detached" });
+  if ((await page.locator("main article.request .covered").count()) !== 0) problems.push(`${size}: the value stays covered after Show`);
+  await seen("approve a call, every value shown");
+  await page.click(".ask button:has-text('Cancel')");
+  await open("approvals", "main article.request");
+  await page.click("main article.request button:has-text('Refuse')");
+  await page.waitForSelector(".ask input");
+  if (!(await page.evaluate(() => document.activeElement?.matches(".ask input") ?? false))) problems.push(`${size}: the note of a refusal does not have the focus, so refusing takes a click more`);
+  await page.locator(".ask input").fill("The console check refuses one call");
+  await seen("refuse a call");
+  await page.click(".ask button[type=submit]");
+  await page.waitForSelector("main .panel table");
+  await settled("approvals, one refused");
+  if ((await page.locator("main article.request").count()) !== waits - 1) problems.push(`${size}: the refused call still waits`);
+  if ((await page.textContent("nav .count")) !== String(waits - 1)) problems.push(`${size}: the count in the menu does not follow a decision`);
+  await seen("approvals, one refused");
+  await page.click("main .panel table td a");
+  await page.waitForSelector("main article.request .badge:has-text('refused')");
+  if (!(await page.textContent("main article.request")).includes("The console check refuses one call")) problems.push(`${size}: a refused request does not show the approver's note`);
+  await seen("a refused request");
+
   // Agents, and the controls that stop them. Every step is undone, so that the next size starts from the same data.
   await open("");
   await page.click("main .panel:has(h2:text-is('Agents')) button:has-text('Pause')");

@@ -23,6 +23,15 @@ twoPersonReview: true
 # Seconds for which a replica serves agents without having read the database. After that it reports not
 # ready, because a pause or a stop may not have reached it. 0 serves through an outage of any length.
 maxConfigAge: 60
+approvals:
+  # Seconds a call waits for an approver before its request expires, 60 to 86400.
+  expirySeconds: 3600
+  # A notice when a call starts to wait. The address is the key approval-webhook-url of existingSecret,
+  # because a Slack webhook address is itself a secret. With the format generic, notices are signed
+  # with the key approval-webhook-secret of the same secret, which must have at least 16 characters.
+  webhook:
+    enabled: false
+    format: generic  # or slack
 extraEnv: []
 
 service:

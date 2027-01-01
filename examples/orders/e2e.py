@@ -168,7 +168,7 @@ def order(order_id):
 run = secrets.token_hex(3)
 slug = f"orders-{run}"
 T = lambda name: f"orders_{run}_{name}"  # noqa: E731  the name agents see
-made = {"servers": [], "consumers": [], "services": []}
+made = {"servers": [], "consumers": [], "services": [], "operators": []}
 
 
 def server(name, **body):
@@ -208,7 +208,8 @@ def main():
     tools = {t["name"]: t for t in rev["effective"]}
     check("the definition compiles into ten tools that wait for review", rev["status"] == "pending" and len(tools) == 10, f"{rev['status']} {sorted(tools)}")
     bot_id, bot = consumer("agent")
-    ops = server("ops", members=[{"service_id": svc["id"]}], redact=["credential", "financial", "personal"],
+    # On this server the person at the agent's client is asked, as in 0.1. The approvals inbox has a section of its own.
+    ops = server("ops", confirm_by="client", members=[{"service_id": svc["id"]}], redact=["credential", "financial", "personal"],
                  access=[{"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
     settle()
     agent = Client(ops, bot)
@@ -324,7 +325,7 @@ def main():
     narrow = server("narrow", members=[{"service_id": svc["id"], "exclude": ["reopenOrder"]}],
                     access=[{"subject": f"agent:{reader_id}", "max_risk": "read"}, {"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
     limited = server("limited", members=[{"service_id": svc["id"]}], rate_per_minute=3, access=[{"subject": f"consumer:{reader_id}", "max_risk": "read"}])
-    search = server("search", mode="search", members=[{"service_id": svc["id"]}], access=[{"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
+    search = server("search", mode="search", confirm_by="client", members=[{"service_id": svc["id"]}], access=[{"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
     settle()
     read_only = Client(narrow, reader).tools()
     check("a consumer limited to reads sees the four read tools and nothing else",
@@ -351,6 +352,65 @@ def main():
     check("a tool found by search can be called", not error and result["structuredContent"]["id"] == 1002, str(error or result)[:300])
     _, _, v = finder.modern("tools/call", {"name": "call_tool", "arguments": {"name": T("deleteOrder"), "arguments": {"id": 1002}}})
     check("the same rules apply through search: deleting still needs a person", v.get("error", {}).get("code") == NEEDS_PERSON and order(1002) is not None, str(v)[:300])
+
+    section("Calls that wait for an approver")
+    approver = api("POST", "/operators", {"name": f"e2e-approver-{run}", "roles": ["approver"]})
+    made["operators"].append(approver["operator"]["id"])
+    held = server("inbox", confirm_by="inbox", approval_wait_seconds=0, members=[{"service_id": svc["id"]}], redact=["credential", "financial", "personal"],
+                  access=[{"subject": f"agent:{bot_id}", "max_risk": "destructive"}])
+    either = server("either", members=[{"service_id": svc["id"]}], access=[{"subject": f"agent:{bot_id}", "max_risk": "destructive"}])
+    settle()
+    waiter = Client(held, bot)
+
+    def as_approver(method, path, body=None):
+        status, _, v = http(method, f"{URL}/api{path}", body, token=approver["token"])
+        return status, v
+
+    def waits(result, error):
+        c = (result or {}).get("structuredContent", {})
+        return c.get("approval_id") if not error and result["isError"] is False and c.get("status") == "waiting_for_approval" else None
+
+    orders = []
+    for _ in range(2):
+        result, _ = agent.call(T("createOrder"), {"body": {"customer_id": 2, "items": [{"sku": "PEN-01", "quantity": 1}]}})
+        orders.append(result["structuredContent"]["id"])
+    first, second = orders
+    before = demo()["requests"]
+    request = waits(*waiter.call(T("deleteOrder"), {"id": first}))
+    check("on a server that asks an approver, a destructive call waits, and nothing reaches the API",
+          bool(request) and order(first) is not None and demo()["requests"] == before, str(request))
+    _, _, v = waiter.legacy("tools/call", {"name": T("deleteOrder"), "arguments": {"id": first}})
+    check("asking again, also as an older client, finds the same request", waits(v.get("result"), v.get("error")) == request, str(v)[:300])
+    other = waits(*waiter.call(T("deleteOrder"), {"id": second}))
+    check("a call with other arguments is a request of its own", bool(other) and other != request, str(other))
+    _, inbox = as_approver("GET", "/approvals")
+    mine = next((r for r in inbox.get("waiting", []) if r["id"] == request), {})
+    check("the approver sees the tool, the agent, that it cannot be undone, and the argument",
+          (mine.get("tool"), mine.get("risk"), mine.get("effect", {}).get("class")) == (T("deleteOrder"), "destructive", "irreversible")
+          and mine.get("agent", {}).get("owner") == "E2E" and [(a["name"], a["value"]) for a in mine.get("arguments", {}).get("lines", [])] == [("id", str(first))], str(mine)[:400])
+    status, _ = as_approver("POST", f"/approvals/{other}/refuse", {"note": "Not this one"})
+    result, error = waiter.call(T("deleteOrder"), {"id": second})
+    check("a refused call is told so with the approver's note, and does not run",
+          status == 200 and not error and result["isError"] is True and "Not this one" in text(result) and order(second) is not None, str(error or result)[:300])
+    status, _ = as_approver("POST", f"/approvals/{request}/approve", {})
+    late, _ = as_approver("POST", f"/approvals/{request}/refuse", {})
+    check("an approval is recorded, and a second decision on the same request is refused", (status, late) == (200, 409), f"{status} {late}")
+    result, error = waiter.call(T("deleteOrder"), {"id": second})
+    check("the approval of one call runs no other", (error or result["isError"]) and order(second) is not None, str(error or result)[:300])
+    result, error = waiter.call(T("deleteOrder"), {"id": first})
+    check("the approved call, sent again, runs", not error and result["isError"] is False and order(first) is None and demo()["requests"] == before + 1,
+          f"{error or result} {demo()['requests'] - before}"[:300])
+    again = waits(*waiter.call(T("deleteOrder"), {"id": first}))
+    check("the approval is used up: the same call asks anew", bool(again) and again != request and demo()["requests"] == before + 1, str(again))
+    _, used = as_approver("GET", f"/approvals/{request}")
+    check("once the call has run, its values are gone from the request", used.get("status") == "used" and "arguments" not in used and used.get("argument_names") == ["id"], str(used)[:300])
+    as_approver("POST", f"/approvals/{again}/refuse", {"note": "The end-to-end test tidies up"})
+    result, error = Client(either, bot).call(T("deleteOrder"), {"id": second})
+    asked_here = waits(result, error)
+    result, error, _ = Client(either, bot).confirmed(T("deleteOrder"), {"id": second}, answer=False)
+    check("on a new server, a client that cannot ask is sent to the approver, and one that can ask is asked itself",
+          bool(asked_here) and "declined" in text(result) and order(second) is not None, f"{asked_here} {error or result}"[:300])
+    as_approver("POST", f"/approvals/{asked_here}/refuse", {"note": "The end-to-end test tidies up"})
 
     section("Stopping an agent")
     why = "Its owner asked for it while a fault is looked into"
@@ -456,6 +516,8 @@ finally:
             api("DELETE", f"/consumers/{c}", expect=None)
         for s in made["services"]:
             api("DELETE", f"/services/{s}", expect=None)
+        for o in made["operators"]:
+            api("DELETE", f"/credentials/{o}", expect=None)
         try:
             demo("POST", "/demo/reset")
         except OSError:

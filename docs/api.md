@@ -40,6 +40,10 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `GET /api/stop` | any | Whether all agent traffic is stopped, how many agents and people are paused, and how many calls are at upstream APIs now |
 | `POST /api/stop` | approver | Stops all agent traffic. Needs `reason` and `"confirm": "stop everything"` |
 | `POST /api/stop/resume` | admin | Resumes it. Needs `reason` |
+| `GET /api/approvals` | any | The [approvals inbox](governance.md#approvals-inbox): `waiting`, oldest first, and `closed`, the last thirty that were decided, ran or expired. An approver gets the arguments of each waiting call under `arguments`, shortened where a call is long. Everyone else gets `argument_names` only |
+| `GET /api/approvals/{id}` | any | One [request](#shapes). For an approver with every value whole |
+| `POST /api/approvals/{id}/approve` | approver | Approves that one call. 403 for the caller itself and, with two-person review, for whoever issued a key of the calling agent. 409 when somebody decided first, when the request expired, when the tool changed since the call, or when the arguments can no longer be read |
+| `POST /api/approvals/{id}/refuse` | approver | Refuses it. Takes `note`, up to 500 characters, which the agent is told. 409 when somebody decided first or the request expired |
 | `GET /api/operators`, `POST /api/operators` | admin | Operators, each with its `roles`. The response to creating one shows its token once |
 | `DELETE /api/credentials/{id}` | admin | Revokes a key or operator token |
 | `GET /api/audit` | auditor | Audit records, newest first. Filters: `kind`, `outcome`, `q`, `before`, `limit`. For the next page, pass the `at` of the last record as `before`. A page never ends between records of the same time, so it can be a little longer than `limit` |
@@ -136,6 +140,12 @@ When the API shows an agent, it adds `id`, `created_at`, `keys`, `status`, which
 
 **What a stopped caller gets** at an MCP endpoint: for a tool call, a result with `isError` and the text "An operator paused this agent." or "An operator stopped all agent traffic on this gateway.". For any other request, a JSON-RPC error with the code `-32030` and the same text, with the status 403 for a client on the 2026-07-28 protocol. A replica that has not been able to read its configuration for `KRONBORG_MAX_CONFIG_AGE` seconds answers every MCP request with the status 503 and the code `-32031`. In the audit log, the first ten refused calls of a caller on a server in a minute, on each replica, are records of their own with the outcome `paused`. The rest of that minute are one record with the action `(refused calls)` and, in `detail`, `sum: true`, their number as `calls`, and the minute as `from` and `to`.
 
+**A request for approval** has `id`, `status` (`waiting`, `approved`, `refused`, `used` once the approved call has run, or `expired`), `requested_at`, `expires_at`, `caller`, `client`, `agent` with its `name`, `owner` and `purpose`, `server`, `service`, `tool`, `title`, `risk`, `effect` with `class` and `text`, `argument_names`, `arguments_digest`, and after a decision `decided_by`, `decided_at`, `note` and `by_key_issuer`. A waiting one adds what the operator who asks may do: `may_approve`, `may_refuse`, `why_not` with the reason, `issued_key`, `tool_changed`, and `stopped` (`caller` or `everything`) when a pause or a stop holds the caller. For an approver it has `arguments`: `lines`, each with `name`, `value`, `shortened` and `sensitive` (a kind of data that the server masks, which the console covers until asked), and `values`, `shortened`, `left_out` and `not_shown`, which say how much of a long call the list leaves out. `GET /api/approvals/{id}` leaves nothing out. The values are gone from the answer, and from the database, once the call has run, was refused or expired.
+
+**What a waiting caller gets** from a tool call: a result with `isError: false`, a text that says the call waits and to call again with the same arguments, and `structuredContent` with `status: "waiting_for_approval"`, `approval_id` and `expires_at`. After a refusal: `isError: true`, the approver's note in the text, and `status: "refused"`. Kronborg publishes no output schema for its tools, so these results are valid for every client. In the audit log the outcomes are `approval_requested`, `waiting_for_approval`, `approval_refused`, and for calls that could not ask or could not go on `approval_inbox_full`, `approval_too_large`, `approval_unavailable` and `approval_outdated`.
+
+**A key** of an agent shows `issued_by`, the operator who created it, for keys made with 0.2. `GET /api/stop` adds `approvals_waiting`, the number of calls that wait for an approver.
+
 **Operator roles** are `admin`, `approver`, `publisher`, `reviewer` and `auditor`. An operator's `roles` is one list wherever the API shows it.
 
 **MCP server:**
@@ -149,6 +159,8 @@ When the API shows an agent, it adds `id`, `created_at`, `keys`, `status`, which
 | `mode` | `direct` | `search` shows two tools instead of all |
 | `prefix_names` | `true` | Start tool names with the service. Can be off when there is one member |
 | `confirm_at` | `destructive` | Lowest risk that asks a person. `null` never asks |
+| `confirm_by` | `client_or_inbox` for a new server | [Who is asked](governance.md#confirmation): `client`, `inbox` or `client_or_inbox`. A server stored by 0.1 has `client`. `PUT` without the field keeps what is stored |
+| `approval_wait_seconds` | `20` | How long a call is held open for an approver's decision, 0 to 60. `0` answers at once |
 | `redact` | `["credential", "financial"]` | Also `personal` |
 | `rate_per_minute` | `0` | Per caller. `0` is unlimited |
 | `enabled` | `true` | |

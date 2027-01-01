@@ -41,6 +41,18 @@ spec:
               value: {{ .Values.twoPersonReview | quote }}
             - name: KRONBORG_MAX_CONFIG_AGE
               value: {{ .Values.maxConfigAge | quote }}
+            - name: KRONBORG_APPROVAL_EXPIRY
+              value: {{ .Values.approvals.expirySeconds | quote }}
+            {{- if .Values.approvals.webhook.enabled }}
+            - name: KRONBORG_APPROVAL_WEBHOOK_URL
+              valueFrom: { secretKeyRef: { name: {{ .Values.existingSecret }}, key: approval-webhook-url } }
+            - name: KRONBORG_APPROVAL_WEBHOOK_FORMAT
+              value: {{ .Values.approvals.webhook.format | quote }}
+            {{- if ne .Values.approvals.webhook.format "slack" }}
+            - name: KRONBORG_APPROVAL_WEBHOOK_SECRET
+              valueFrom: { secretKeyRef: { name: {{ .Values.existingSecret }}, key: approval-webhook-secret } }
+            {{- end }}
+            {{- end }}
             - name: KRONBORG_LOG_JSON
               value: "true"
             {{- range $env, $key := dict "KRONBORG_DATABASE_URL" "database-url" "KRONBORG_MASTER_KEY" "master-key" "KRONBORG_BOOTSTRAP_TOKEN" "bootstrap-token" }}
