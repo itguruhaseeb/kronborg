@@ -827,7 +827,7 @@ impl Db {
         sqlx::query("SELECT 1").execute(&mut one).await?;
         one.close().await?;
         let pool = AnyPoolOptions::new().max_connections(1).acquire_timeout(std::time::Duration::from_secs(5)).connect(url).await?;
-        Ok(Self { pool })
+        Ok(Self { pool, sqlite: url.starts_with("sqlite") })
     }
 
     /// The first record of a chain.
