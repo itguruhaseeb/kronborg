@@ -63,6 +63,9 @@ jobs:
           "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
           NODE_PATH="$RUNNER_TEMP/browser/node_modules" scripts/local.sh console
         env: { BIN: target/debug/kronborg }
+      - name: Sign-in to the console through Keycloak, in a browser, and a tool call as a Keycloak user
+        run: NODE_PATH="$RUNNER_TEMP/browser/node_modules" scripts/signin_check.sh
+        env: { BIN: target/debug/kronborg }
       - name: Token exchange with Keycloak, so that an API sees two Keycloak users as themselves
         run: scripts/exchange_check.sh
         env: { BIN: target/debug/kronborg }

@@ -311,7 +311,18 @@ dialog footer .note { margin-right: auto; font-size: 0.88rem; }
 .signin form { display: grid; gap: 1rem; width: min(400px, 100%); }
 .signin h1 { font-size: 2.4rem; }
 .signin .motto { font: 600 1.15rem/1.3 var(--display); color: var(--accent); margin-top: -0.6rem; }
-.signin .primary { padding: 0.55rem; }
+.signin .primary { padding: 0.55rem; text-align: center; }
+.signin details { display: grid; gap: 0.6rem; }
+.signin details > * + * { margin-top: 0.6rem; }
+/* With larger text the button's sentence and the provider's address take a second line instead of widening the page. */
+.signin form > * { min-width: 0; }
+.signin .button { white-space: normal; }
+.signin h1, .signin .mono { overflow-wrap: anywhere; }
+/* People signed in: a person is an issuer's address and an identifier. It may break anywhere, so it never asks
+   for room, and would be left a column a few letters wide. With this the table counts as fitting only where the
+   person has room to be read, and is a list of blocks everywhere else. */
+table.sessions[data-form="table"] > thead > tr > th:first-child { min-width: 15rem; }
+.pad > .confirm, .pad > button { margin-top: 0.8rem; }
 
 @media (max-width: 760px) {
   /* The line at the top keeps its height on a short page: what is left of the screen goes to the page. */

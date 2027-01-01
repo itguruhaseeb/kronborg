@@ -44,6 +44,8 @@ helm install kronborg deploy/helm/kronborg \
 
 The chart uses the released image of its own version. To take the image from your own registry, set `image.repository`. The chart sets probes, a disruption budget, and a restricted security context. Autoscaling and a Prometheus `ServiceMonitor` are options in [values.yaml](../deploy/helm/kronborg/values.yaml), and so are the approval notices (`approvals.webhook`), the limits for requests to models (`models`) and the export of spans (`otlp`). Any other setting of `kronborg serve --help` goes into `extraEnv`.
 
+To let people sign in to the console with their company account, set `oidc.console.clientId` and see [Sign-in to the console](sign-in.md). The console must then be served over HTTPS.
+
 With an ingress in front, let it accept requests as large as `models.maxRequestBytes` and wait as long as `models.timeoutSeconds`, or requests to models with images and long streamed answers end at the ingress. For ingress-nginx that is `nginx.ingress.kubernetes.io/proxy-body-size` and `proxy-read-timeout` under `ingress.annotations`.
 
 Each change is tested by installing the chart on a [kind](https://kind.sigs.k8s.io/) cluster with two replicas and a PostgreSQL, and running the end-to-end test against it. The ingress, autoscaling and the `ServiceMonitor` are rendered there and not run.

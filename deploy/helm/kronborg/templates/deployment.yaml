@@ -55,6 +55,22 @@ spec:
             {{- end }}
             - name: KRONBORG_OIDC_MODEL_SCOPE
               value: {{ .Values.oidc.modelScope | quote }}
+            {{- with .Values.oidc.roleGroups }}
+            - name: KRONBORG_ROLE_GROUPS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if .Values.oidc.console.clientId }}
+            - name: KRONBORG_OIDC_CLIENT_ID
+              value: {{ .Values.oidc.console.clientId | quote }}
+            {{- if .Values.oidc.console.clientSecretFromSecret }}
+            - name: KRONBORG_OIDC_CLIENT_SECRET
+              valueFrom: { secretKeyRef: { name: {{ .Values.existingSecret }}, key: oidc-client-secret } }
+            {{- end }}
+            - name: KRONBORG_OIDC_CONSOLE_SCOPES
+              value: {{ .Values.oidc.console.scopes | quote }}
+            - name: KRONBORG_SESSION_HOURS
+              value: {{ .Values.oidc.console.sessionHours | int | quote }}
+            {{- end }}
             - name: KRONBORG_MODEL_MAX_REQUEST_BYTES
               value: {{ .Values.models.maxRequestBytes | int64 | quote }}
             - name: KRONBORG_MODEL_MEDIA_TOKENS

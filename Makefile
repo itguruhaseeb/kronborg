@@ -1,11 +1,12 @@
 # Shortcuts. Each target is one or two plain commands you can also run by hand.
-.PHONY: help build console test standards e2e story console-check exchange-check screenshots brand demo lint site
+.PHONY: help build console test standards e2e story console-check signin-check exchange-check screenshots brand demo lint site
 
 help:
 	@echo "make demo        run the gateway with a sample API and sample data, and print how to sign in"
 	@echo "make e2e         run the end-to-end test against a local gateway and the sample API"
 	@echo "make story       play the demo from a fresh start: the sample agent, an approval and a pause"
 	@echo "make console-check   walk through the console in a browser, from a phone to a desktop, and by keyboard"
+	@echo "make signin-check    sign in to the console through Keycloak in a browser (needs Docker)"
 	@echo "make exchange-check  two Keycloak users call one tool and the API sees each as themselves (needs Docker)"
 	@echo "make test        run the unit and integration tests"
 	@echo "make standards   run the test vectors of both standards against both implementations"
@@ -37,6 +38,9 @@ story:
 # The console in a browser, on a phone and a desktop size and by keyboard. Build the console first.
 console-check:
 	scripts/local.sh console
+
+signin-check:
+	scripts/signin_check.sh
 
 # Token exchange against a real identity provider: Keycloak with the example realm, in Docker.
 exchange-check:

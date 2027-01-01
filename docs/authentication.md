@@ -54,10 +54,10 @@ The gateway never forwards a caller's token upstream. It calls the API with the 
 
 Every operator can read the configuration, without secrets.
 
-Operators sign in with a token (`kbo_...`) that an administrator creates under **Operators**. The first administrator uses the bootstrap token. After creating your own, revoke that one.
+Operators sign in with a token (`kbo_...`) that an administrator creates under **Operators**. The first administrator uses the bootstrap token. After creating your own, revoke that one, unless your team will sign in through the company's provider and switch operator tokens off: then the first administrator's token is the [emergency token](sign-in.md#the-emergency-token), the one token that still works on the day the provider does not. Keep it in the company's password vault, or issue a new emergency token later under **Settings, Sign-in**.
 
-The management API also accepts access tokens from the configured issuer with the audience `<public URL>/api`. Groups named `kronborg-admin`, `kronborg-publisher`, `kronborg-reviewer`, `kronborg-auditor` and `kronborg-approver` give the roles. Change the prefix with `KRONBORG_ROLE_GROUP_PREFIX`.
+The management API also accepts access tokens from the configured issuer with the audience `<public URL>/api`. Groups named `kronborg-admin`, `kronborg-publisher`, `kronborg-reviewer`, `kronborg-auditor` and `kronborg-approver` give the roles. Change the prefix with `KRONBORG_ROLE_GROUP_PREFIX`. Where the issuer names groups by an id, as Microsoft Entra ID does, name the group of each role with `KRONBORG_ROLE_GROUPS=admin=<id>,auditor=<id>`: then only those groups give a role, and a group that is merely called `kronborg-admin` gives none.
 
 A role is a group name, and a group name means what one issuer says it means. So with more than one issuer, name the one that signs operators in with `KRONBORG_OIDC_OPERATOR_ISSUER`. Tokens of the other issuers never give a role. Without that setting, operators sign in with operator tokens only, and the log says so at startup.
 
-The console itself has no single sign-on button yet. It takes either kind of token in its sign-in form and keeps an encrypted, HTTP-only session cookie for 8 hours.
+The console signs people in through the same issuer once the gateway is registered there as a client: see [Sign-in to the console](sign-in.md). Without that, the console takes an operator token in its sign-in form and keeps an encrypted, HTTP-only session cookie for 8 hours.

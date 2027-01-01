@@ -16,6 +16,12 @@ Every setting is an environment variable and a flag of `kronborg serve`. For exa
 | `KRONBORG_OIDC_SCOPE` | `mcp:tools` | Scope a caller's token must carry. Empty skips the check |
 | `KRONBORG_OIDC_GROUPS_CLAIM` | `groups` | Claim that lists a user's groups |
 | `KRONBORG_ROLE_GROUP_PREFIX` | `kronborg-` | Groups with this prefix give operator roles |
+| `KRONBORG_ROLE_GROUPS` | none | The group that gives each operator role, as `role=group` pairs with commas between them, for a provider that names groups by an id: `admin=4f0c...,auditor=91ab...`. A role can be named more than once. With this set, only these groups give a role and the prefix is not used. A role that does not exist or a pair without a group stops the start |
+| `KRONBORG_OIDC_CLIENT_ID` | none | The client the gateway is at the operator issuer. Setting it turns on [sign-in to the console through your provider](sign-in.md) |
+| `KRONBORG_OIDC_CLIENT_SECRET` | none | That client's secret, where the provider gave one |
+| `KRONBORG_OIDC_CONSOLE_SCOPES` | `openid profile` | Scopes asked for at console sign-in. Some providers give a refresh token only for `offline_access` |
+| `KRONBORG_OPERATOR_TOKENS_ON` | `false` | `true` takes operator tokens again at start, where they were [switched off](sign-in.md#if-nobody-can-sign-in) in the console, and writes that to the audit log. For the day nobody can sign in. While it is set, they cannot be switched off |
+| `KRONBORG_SESSION_HOURS` | `12` | Hours after which a console session from your provider ends, whatever the provider says. 1 to 168 |
 | `KRONBORG_TWO_PERSON_REVIEW` | `false` (`true` in the Helm chart) | Refuse approval by a revision's own authors |
 | `KRONBORG_ALLOWED_ORIGINS` | none | Browser origins whose pages may call MCP endpoints, besides the gateway's own. They get the answers a browser asks for first (CORS) |
 | `KRONBORG_EGRESS_ALLOW` | none | Private networks the gateway may call, as CIDRs |

@@ -735,6 +735,9 @@ pub struct Credential {
     /// while two-person review is on. Keys from before 0.2 do not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issued_by: Option<String>,
+    /// True for an operator token that is still taken while operator tokens are switched off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub emergency: bool,
 }
 
 impl Credential {
