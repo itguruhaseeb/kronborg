@@ -2,9 +2,21 @@
 
 This project follows [semantic versioning](https://semver.org). Before 1.0, a minor version can contain breaking changes, which are listed here.
 
-## Unreleased, to be 0.2.0
+## 0.2.0, 2027-01-01
 
-Agents with an owner, and the controls that stop them.
+One gateway for what agents think with and what they act on. Agents have an owner and a stop button, a person who is not the agent approves what is risky, model calls pass the same gate, every run has a page, and a call can be taken back where its API declares how.
+
+Upgrading from 0.1 needs nothing to be run. New tables are created at the first start, and a 0.1 replica can serve beside a 0.2 replica while you change over. What came with 0.2 holds only once the last 0.1 replica has stopped, and [Deployment](docs/deployment.md#backup-and-upgrades) says for each part what the older replica does until then. One behaviour changes without a setting: see "A change in what happens without the database" below.
+
+What this release has not shown:
+
+- The model routes were tested against a mock provider only. No request of these tests went to a real provider's API.
+- The guide for your own API was followed by a reviewer who did not write it, on its terminal path and with Claude Code connected. A session in which a model calls the tool was not part of that run.
+- The Helm chart is installed on a cluster in CI. Upgrade, rollback, ingress and autoscaling were not run on a cluster.
+- The console follows the system's dark mode. A check that measures the contrast of every text on every page in light and in dark has been written and run on this version, and the one fault it found is fixed here. That check is not part of this release and has not been reviewed yet.
+- No team outside the project runs Kronborg, and nobody outside has audited it.
+
+What is new:
 
 - **Agents.** What was called a consumer is now an agent, in the console, in the documents and in the API. `/api/agents` is `/api/consumers` under the new name, and the old paths still answer in the same way. An agent has a `purpose`, and the console asks for the owner when an agent is added. The API shows for each agent whether it is `active` or `paused`, who paused it, when and why, when it last called a tool (`last_seen`), and how many of its calls are at upstream APIs now (`at_upstream`). Access rules take `agent:<id>`, and `consumer:<id>` still matches.
 - **Pause and resume.** An operator pauses one agent, or one person who signs in, and gives a reason: `POST /api/agents/{id}/pause`, `POST /api/pauses`. Every call of a paused caller is answered with "An operator paused this agent." and recorded as `paused`. Asking for the list of tools gets the same words as an error with the code `-32030`, not an empty list. The caller is never told the reason. Its keys stay valid, and a confirmation that a person gave before the pause cannot be used while it holds.
@@ -71,6 +83,9 @@ Agents with an owner, and the controls that stop them.
   - A page named after a long id breaks the id and stays as wide as the screen. The list "View as" on a server's page shrinks with a long name and no longer widens the page. The menu scrolls when the window is lower than it, where its last line was cut off.
   - A field in a table takes the width of its column. The table of rules on a server's page was wider than its panel, also on a wide screen. Summary tiles share the width of their last row and leave no empty field.
   - `make console-check` walks every page at eight sizes: a phone, a tablet held upright, a laptop window and a desktop, each with ordinary and with larger text. Before the walk it adds what the sample data does not have: an agent with a name of 97 characters, a server with one of 73, runs named in 60 characters and one named by a trace id. At every size it fails on a table that has to be scrolled sideways and on a cell that holds more than it shows, and wider than a phone on a name that is broken in the middle of a word. `CHECK_FONT` sets the typeface of names and addresses as well (`CHECK_MONO` to choose it): the check had passed on the build machine and failed on GitHub's, where that typeface is wider.
+- **Replicas that start at the same moment on an empty PostgreSQL database all start.** Each found the gateway's newer tables missing and created them, and PostgreSQL refuses the second one although the statement says `IF NOT EXISTS`. That replica gave up with `relation "watches" already exists` or `duplicate key value violates unique constraint "pg_type_typname_nsp_index"` and was started again, so a first `helm install` showed a pod with one restart. It happened every time two were started together here, in 0.1 as well. One replica at a time now prepares the database. The end-to-end test, which waits until every replica serves the newest configuration, now asks often enough to have met each of them behind a balancer that picks at random, as a Kubernetes service does.
+- In the chart of tool calls on the Overview, calls that failed upstream are drawn in orange and calls the gateway stopped in its green. Failed calls were green, which reads as good.
+- The example text in an empty field can be read in dark mode. It had the browser's own grey, 3.8 to 1 on a dark field, and has the grey of a note now, 7 to 1 in dark and 6 to 1 in light.
 - The error for an identifier that is too long says the limit: an agent, a model provider and a route take up to 40 characters, as services and servers already said.
 - An agent's page says who is asked before a call runs: the person at the client, an approver, or either. `GET /api/agents/{id}/uses` has it as `asks` on each server. The Overview's figure of waiting calls and the count in the menu are read together, so they agree.
 - `GET /api/audit` answers 400 to a list of outcomes it cannot read. Before, a list of names it did not know was read as no filter and showed every record.
