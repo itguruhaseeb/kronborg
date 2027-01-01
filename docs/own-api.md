@@ -252,9 +252,49 @@ People can also sign in through your identity provider in place of a key. [Sign-
 
 ## 8. Calls that need a person
 
-With **Ask a person before** set to **Destructive calls**, a call to a destructive tool is not sent to your API until a person agrees to that one call with those arguments. Today the question goes to the person at the agent's client, through MCP elicitation, and a client that cannot ask gets a refusal that says why. [Confirmation](governance.md#confirmation) has the details.
+With **Ask a person before** set to **Destructive calls**, a call to a destructive tool is not sent to your API until a person agrees to that one call with those arguments. **Who is asked**, beside it, says which person:
 
-<!-- K2 approvals inbox: when it is on `next`, this section describes how a call waits in the console's inbox, who may approve it, what the approver sees, and that the agent is told to wait. Until then the paragraph above is what 0.2 does. -->
+- **The agent's user, or an approver**, which a new server has. A client with a person at it asks that person, through MCP elicitation. Where the client cannot ask, the call waits in the console under **Approvals**.
+- **An approver.** The call always waits under **Approvals**. Choose this for an agent that runs by itself: whoever runs the agent is then never the one who says yes.
+- **The agent's user.** A client that cannot ask gets a refusal that says why.
+
+An approver is an operator with the `approver` role. Create one under **Operators**, or with `api POST /operators '{"name":"dana","roles":["approver"]}'`, and give that person the token the answer shows once. An administrator may approve too. If you issued the agent's key yourself, the console marks your approval as given by the person who issued the key, and with two-person review on it is refused, so a second person is the better habit from the start.
+
+**Try it.** Pick a tool of yours that changes data and can be repeated without harm. So that it needs a yes, set **Ask a person before** to **Any call that changes data** and **Who is asked** to **An approver** on the server's page, and save. Then call the tool as the agent, with the helper from step 6:
+
+```bash
+mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stock_setCount","arguments":{"sku":"B-200","body":{"count":12}}}}' | jq .result.structuredContent
+```
+
+The request stays open for up to 20 seconds, in case somebody decides in that time, and then answers:
+
+```json
+{"status": "waiting_for_approval", "approval_id": "apr_...", "expires_at": "..."}
+```
+
+Nothing has reached your API. The answer is not an error, and its text tells the agent to send the same call again with the same arguments. Now decide it:
+
+1. Open **Approvals** as the approver. The request shows the tool, its risk, what it does, the agent with its owner, and every argument on a line of its own. A value of a kind the server masks is covered until you choose **Show**.
+2. Choose **Approve…** and confirm, or **Refuse…** with a note for the agent.
+
+From a terminal, with the approver's token:
+
+```bash
+KRONBORG_TOKEN=kbo_... api GET /approvals | jq '.waiting[] | {id, tool, agent: .agent.name, arguments: .arguments.lines}'
+KRONBORG_TOKEN=kbo_... api POST /approvals/apr_.../approve '{"note":"Counted by hand."}'
+```
+
+Send the same `mcp` line again. After an approval it runs and returns what your API answered. After a refusal it returns an error with the approver's note. While nobody has decided it returns the same waiting answer, and makes no second request.
+
+What to know before you rely on it:
+
+- An approval is for one call: this agent, this tool as it was defined when the agent called, and these exact arguments. A call that differs in any of them is a new request.
+- An approval is good for 15 minutes and runs one call. A request that nobody decides ends after an hour, and the agent's next call asks again.
+- The arguments of a waiting call are kept sealed with the master key so that an approver can read them, and are erased when the call has run, is refused or ends. The audit log keeps the names of the arguments only.
+- **Hold the call open, seconds** on the server's page sets how long the first call waits for a decision. With 0 the agent is answered at once. An agent that gives up on a slow request should have its timeout above this number.
+- An agent must be written to send the call again. One that treats the waiting answer as the result has not done what it was asked.
+
+When you have tried it, set **Ask a person before** back to what you want for this server. [Approvals inbox](governance.md#approvals-inbox) has the rest: who may decide, the limits, and notices to a webhook or Slack when a call starts to wait.
 
 ## 9. See what happened, and stop it if you must
 
