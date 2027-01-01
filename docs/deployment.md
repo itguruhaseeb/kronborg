@@ -15,17 +15,17 @@ Replicas keep no state of their own. MCP 2026-07-28 has no sessions and the gate
 
 ```bash
 docker run -d --name kronborg -p 8080:8080 -v kronborg:/data \
-  -e KRONBORG_PUBLIC_URL=http://localhost:8080 ghcr.io/itguruhaseeb/kronborg:0.1.2
+  -e KRONBORG_PUBLIC_URL=http://localhost:8080 ghcr.io/itguruhaseeb/kronborg:0.2.0
 docker logs kronborg    # shows the first administrator token, once
 ```
 
-Released images are at `ghcr.io/itguruhaseeb/kronborg` for amd64 and arm64, tagged with the version and with `latest`. The image is about 21 MB compressed, has no shell, and runs as user 65532. It works with a read-only root file system and no capabilities.
+Released images are at `ghcr.io/itguruhaseeb/kronborg` for amd64 and arm64, tagged with the version and with `latest`. The image is about 23 MB compressed, has no shell, and runs as user 65532. It works with a read-only root file system and no capabilities.
 
 To build it yourself, run `docker build -t kronborg .` in a clone of the repository. Behind a company mirror, pass `--build-arg NODE_IMAGE=`, `RUST_IMAGE=` and `RUNTIME_IMAGE=`.
 
 ## Docker Compose
 
-`compose.yaml` runs two replicas behind nginx with PostgreSQL. Copy `.env.example` to `.env`, fill in the three secrets and run `docker compose up -d`. This pulls the latest released image. Add `--build` to build from the source instead, or set `KRONBORG_IMAGE`, for example to `ghcr.io/itguruhaseeb/kronborg:0.1.2`, to stay on one version. Scale with `--scale gateway=4`.
+`compose.yaml` runs two replicas behind nginx with PostgreSQL. Copy `.env.example` to `.env`, fill in the three secrets and run `docker compose up -d`. This pulls the latest released image. Add `--build` to build from the source instead, or set `KRONBORG_IMAGE`, for example to `ghcr.io/itguruhaseeb/kronborg:0.2.0`, to stay on one version. Scale with `--scale gateway=4`.
 
 Put TLS in front of it before real use, and set `KRONBORG_PUBLIC_URL` to the `https://` address.
 

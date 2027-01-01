@@ -2,9 +2,19 @@
 
 This project follows [semantic versioning](https://semver.org). Before 1.0, a minor version can contain breaking changes, which are listed here.
 
-## Unreleased, to be 0.2.0
+## 0.2.0, 2027-01-01
 
-Agents with an owner, and the controls that stop them.
+One gateway for what agents think with and what they act on. Agents have an owner and a stop button, a person who is not the agent approves what is risky, model calls pass the same gate, every run has a page, and a call can be taken back where its API declares how.
+
+Upgrading from 0.1 needs nothing to be run. New tables are created at the first start, and a 0.1 replica can serve beside a 0.2 replica while you change over. What came with 0.2 holds only once the last 0.1 replica has stopped, and [Deployment](docs/deployment.md#backup-and-upgrades) says for each part what the older replica does until then. One behaviour changes without a setting: see "A change in what happens without the database" below.
+
+What this release has not shown:
+
+- The model routes were tested against a mock provider only. No request of these tests went to a real provider's API.
+- The guide for your own API was followed by a reviewer who did not write it, on its terminal path and with Claude Code connected. A session in which a model calls the tool was not part of that run.
+- The Helm chart is installed on a cluster in CI. Upgrade, rollback, ingress and autoscaling were not run on a cluster.
+- The console follows the system's dark mode. A check that measures the contrast of every text on every page in light and in dark has been written and run on this version, and the one fault it found is fixed here. That check is not part of this release and has not been reviewed yet.
+- No team outside the project runs Kronborg, and nobody outside has audited it.
 
 - **Agents.** What was called a consumer is now an agent, in the console, in the documents and in the API. `/api/agents` is `/api/consumers` under the new name, and the old paths still answer in the same way. An agent has a `purpose`, and the console asks for the owner when an agent is added. The API shows for each agent whether it is `active` or `paused`, who paused it, when and why, when it last called a tool (`last_seen`), and how many of its calls are at upstream APIs now (`at_upstream`). Access rules take `agent:<id>`, and `consumer:<id>` still matches.
 - **Pause and resume.** An operator pauses one agent, or one person who signs in, and gives a reason: `POST /api/agents/{id}/pause`, `POST /api/pauses`. Every call of a paused caller is answered with "An operator paused this agent." and recorded as `paused`. Asking for the list of tools gets the same words as an error with the code `-32030`, not an empty list. The caller is never told the reason. Its keys stay valid, and a confirmation that a person gave before the pause cannot be used while it holds.
