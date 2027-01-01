@@ -7,12 +7,13 @@
 #   scripts/local.sh story    # fill it, play the demo agent's job with an approval and a pause, then stop both
 #   scripts/local.sh shots    # fill it and take the screenshots in docs/images, then stop both
 #
-# Needs Rust and Python 3, and for "console" and "shots" Node.js with Playwright. Set BIN=/path/to/kronborg to use a binary you already have.
-# The web console is part of the binary only if it was built first: (cd console && npm ci && npm run build)
+# Needs Rust and Python 3, Node.js for the web console, and for "console" and "shots" also Playwright.
+# Set BIN=/path/to/kronborg to use a binary you already have. The web console is compiled into the binary:
+# this script builds it first when it is missing and Node.js is there, and leaves a built one as it is.
 set -euo pipefail
 mode="${1:-}"
 case "$mode" in e2e | demo | console | story | shots) ;; *)
-  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
   ;;
 esac
@@ -20,6 +21,15 @@ cd "$(dirname "$0")/.."
 
 bin="${BIN:-}"
 if [ -z "$bin" ]; then
+  # The web console is compiled into the binary. Whoever runs the demo wants it, so it is built here when it is missing.
+  if [ "$mode" != e2e ] && [ ! -d console/dist/assets ]; then
+    if command -v npm >/dev/null 2>&1; then
+      (cd console && npm ci --no-audit --no-fund && npm run build)
+    else
+      echo "Node.js is not installed, so the web console cannot be built, and the gateway will show a page that says so." >&2
+      echo "Everything else works. Install Node.js and run this again to get the console." >&2
+    fi
+  fi
   cargo build --locked
   bin=target/debug/kronborg
 fi

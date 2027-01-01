@@ -46,7 +46,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 
 ## Known limits
 
-Version 0.1 does not have:
+Version 0.2 does not have:
 
 - Single sign-on in the console. It accepts a token in its form instead.
 - Per-user access to upstream APIs. All callers of a service share its credential, so the API's own log shows the gateway. Token exchange (RFC 8693) is the likely way to add it.

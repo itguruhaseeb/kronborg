@@ -1,34 +1,46 @@
-<p align="center"><img src="docs/brand/hero.png" alt="Kronborg. Nothing passes undeclared. The open source gateway between AI agents and your organization's APIs." width="100%"></p>
+<p align="center"><img src="docs/brand/hero.png" alt="Kronborg. Nothing passes undeclared. One open source gateway for what AI agents think with and what they act on. A person can approve or stop any of it, and one record shows what happened." width="100%"></p>
 
 # Kronborg
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25641309.svg)](https://doi.org/10.5281/zenodo.25641309)
 
-**Turn your organization's APIs into governed MCP servers.**
+**One gateway for what AI agents think with and what they act on.**
 
-Kronborg is a self-hosted gateway between AI agents and the systems they use. You register an API, the gateway compiles it into tools, a person reviews them, and agents get one MCP endpoint with access control, confirmation, masking, limits and an audit log.
+Kronborg is a self-hosted gateway between AI agents and what they use: your organization's APIs, published as MCP tools once a person has reviewed them, and the models the agents call. Each agent has one identity. Its model calls and its tool calls pass the same gate, a person can approve or stop any of it, and one record shows what happened.
 
-It is one Rust binary with a built-in web console. It needs no other service for a single instance, and PostgreSQL for several.
+It is built for the platform or security engineer who has to let a team's agents use an internal API and answer for it afterwards. It is one Rust binary with a built-in web console. It needs no other service for a single instance, and PostgreSQL for several.
 
-**Try it without installing anything:** [paste an API definition into this page](https://itguruhaseeb.github.io/kronborg/) and see which of its operations an agent could not take back. The check runs in your browser and nothing is uploaded.
+<p align="center"><img src="docs/images/approval-phone.png" alt="A refund that an agent asked for, on a phone: what it does, that it cannot be undone, who asked, the arguments, and the buttons Approve and Refuse" width="330"></p>
 
-![Reviewing an API update that hides instructions for the model](docs/images/review.png)
+*An agent asked for a refund. The API's definition says that a refund cannot be undone, so the call waits until a person approves or refuses it, here on a phone. The yes is for this call with these arguments and for no other.*
 
-*An API changed its definition and slipped in instructions for the model. The gateway kept serving the approved version, left the changed tool off, and shows the reviewer what is different.*
+![One run of an agent on one page: its model calls and tool calls in order, the refund that waited, who approved it, and the pause](docs/images/run.png)
+
+*The same run afterwards, in order: what the agent asked a model, which tools it called, who approved the refund, and the moment an operator paused the agent. The call after the pause was refused.*
+
+**See this in five minutes.** The [quick start](#quick-start) plays the story above on your machine, with a sample API, a mock model provider and a scripted agent. It needs no account and no key of a model provider.
+
+**Try one part without installing anything.** [Paste an API definition into this page](https://itguruhaseeb.github.io/kronborg/) and see which of its operations an agent could not take back. The check runs in your browser and nothing is uploaded.
 
 ## Why another gateway
 
-Most MCP gateways route to servers that already exist and trust what those servers say about their tools. Kronborg treats every tool definition as untrusted input that needs a decision.
+Most gateways for agents route calls and count them. Kronborg is built around the decisions a person has to make: which tools an agent may see, which calls need a yes, when an agent has to stop, and what happened afterwards. It treats every tool definition as untrusted input, and every agent as something that has an owner.
 
 - **Any API becomes tools.** Register OpenAPI 3.x, Swagger 2.0 or another MCP server. For an application with no definition, record its traffic in a browser and register the HAR file.
 - **Agents see only what a person approved.** An approval is tied to a hash of the exact definitions. When the source changes later, agents keep the approved version and the change waits for review.
 - **Risk is explicit.** Each tool is read, write or destructive. An API's author can [declare what an operation does](standards/operation-effects.md), and the gateway treats that as a claim: it can raise a risk at once, and lower one only after a reviewer accepts it.
 - **Definitions are pinned.** Every published tool carries a [digest](standards/tool-definition-digest.md) of exactly what the agent reads. Approvals, confirmations and audit records refer to it, and clients can check it themselves.
-- **People stay in the loop.** Destructive calls ask a person: the one at the client through MCP elicitation, or an approver in the console's inbox when the agent runs by itself. One approval covers one call with those exact arguments.
-- **Every agent has an owner and a stop button.** An operator pauses one agent, or stops all agent traffic, with a reason on record. It holds on every replica within two seconds.
+- **A person says yes to what cannot be undone.** Destructive calls ask a person: the one at the client through MCP elicitation, or an approver in the console's [inbox](docs/governance.md#approvals-inbox) when the agent runs by itself. The call waits, the approver sees every argument, and one approval covers one call with exactly those arguments.
+- **Every agent has an owner and a stop button.** An operator pauses one agent, or stops all agent traffic, with a reason on record. It holds on every replica within two seconds, for tools and for models.
+- **Models pass the same gate.** An agent calls its [models](docs/models.md) through the gateway with the key it uses for tools, in the OpenAI or the Anthropic format. The provider's key stays in the gateway, each agent can have a daily budget in tokens or in money, and a pause cuts off an answer that is still being written.
+- **One page per run.** What an agent did in one piece of work is on [one page](docs/governance.md#runs), in order: model calls, tool calls, who approved what, what was refused and why. The record holds names and digests, never a prompt, an answer or the value of an argument.
 - **Credentials stay put.** Upstream secrets are encrypted and bound to the host they were stored for. Agents never see them.
 - **Large APIs fit.** Search mode replaces GitHub's 1,307 tools, about 565,000 tokens of definitions, with two tools of about 275 tokens.
 - **Current protocol.** It serves the stateless MCP 2026-07-28 and older clients (2025-03-26 to 2025-11-25) at the same URL.
+
+![Reviewing an API update that hides instructions for the model](docs/images/review.png)
+
+*An API changed its definition and slipped in instructions for the model. The gateway kept serving the approved version, left the changed tool off, and shows the reviewer what is different.*
 
 ## Quick start
 
@@ -49,13 +61,22 @@ This pulls the released image, about 21 MB for amd64 or arm64, and starts two ga
 Fill it with sample data, then sign in at <http://localhost:8080> with the bootstrap token from `.env`:
 
 ```bash
-scripts/demo.py --token "$(sed -n 's/^KRONBORG_BOOTSTRAP_TOKEN=//p' .env)" \
-    --api http://172.31.250.10:9100 --api-direct http://localhost:9100
+key=$(scripts/demo.py --token "$(sed -n 's/^KRONBORG_BOOTSTRAP_TOKEN=//p' .env)" \
+    --api http://172.31.250.10:9100 --api-direct http://localhost:9100)
+echo "Agent key: $key"
 ```
 
-The sample API has two addresses here. The gateway reaches it inside Docker's network at the first one, and the script reaches it from your machine at the second.
+The sample API has two addresses here. The gateway reaches it inside Docker's network at the first one, and the script reaches it from your machine at the second. The same program also answers as a mock model provider, so nothing here calls a real model.
 
-The script prints an agent key. Point any MCP client at the published server:
+Now let an agent work, and keep the console open beside it:
+
+```bash
+scripts/demo_agent.py --url http://localhost:8080 --key "$key"
+```
+
+`demo_agent.py` is a script with canned model answers, not an agent that decides. What the gateway does with it is real. It asks a model, reads an order and asks for a refund, and the refund waits under **Approvals** until you approve or refuse it. Then pause the agent on its page under **Agents**, and the script ends because the gateway stops answering it. **Runs** has all of it on one page.
+
+To connect an MCP client of your own, give it the key and the address of the published server:
 
 ```json
 {
@@ -69,16 +90,17 @@ The script prints an agent key. Point any MCP client at the published server:
 }
 ```
 
-To register your own API instead, follow [Publish your first API](docs/getting-started.md).
+To register an API of your own, follow [Publish your first API](docs/getting-started.md), or [Put Kronborg in front of your own API](docs/own-api.md) for an internal one with a credential.
 
-Without Docker, with Rust and Python 3 installed, `make demo` starts a gateway and the sample API on your machine and prints how to sign in.
+Without Docker, with Rust, Node.js and Python 3 installed, `make demo` builds the gateway with its console, starts it with the sample API on your machine, and prints how to sign in and the command for the demo agent.
 
 ## Check that it works
 
-The repository carries a [sample application](examples/orders/README.md) and an end-to-end test that uses it the way a team would: register the API, review it, connect clients, make calls that should work and calls that should be stopped, change the API behind the gateway's back, and read the audit log. After each step the test looks at the sample API directly.
+The repository carries a [sample application](examples/orders/README.md) and an end-to-end test that uses it the way a team would: register the API, review it, connect clients, make calls that should work and calls that should be stopped, wait for an approval, use up a budget, stop everything, change the API behind the gateway's back, and read the audit log. After each step the test looks at the sample API directly.
 
 ```bash
-make e2e                # a local gateway and the sample API: 82 checks, about ten seconds once built
+make e2e                # a local gateway and the sample API: about a hundred checks in under a minute once built
+make story              # the demo above from a fresh start, with its agent, an approval and a pause
 examples/orders/e2e.py --url http://localhost:8080 --token kbo_... \
     --api http://172.31.250.10:9100 --api-direct http://127.0.0.1:9100     # the Compose stack above
 ```
@@ -114,9 +136,12 @@ Both are version 0.1, published as public drafts for comment. The entry for `x-e
 
 | | |
 |---|---|
-| ![Overview](docs/images/overview.png) Overview | ![An MCP server and its rules](docs/images/server.png) Who may use a server, and what they see |
-| ![Audit log](docs/images/audit.png) Audit log | ![Review in dark mode](docs/images/review-dark.png) Review, dark mode |
+| ![Overview](docs/images/overview.png) Overview: what waits for a person, which agents are active, what was stopped and why, what today cost | ![Calls that wait for an approver](docs/images/approvals.png) Approvals: each call that waits, with what it would do |
 | ![Agents, one paused, with all agent traffic stopped](docs/images/agents.png) Agents, one paused, and all agent traffic stopped | ![The dialog that stops all agent traffic](docs/images/stop.png) Stopping everything takes a reason and the words |
+| ![An MCP server and its rules](docs/images/server.png) Who may use a server, and what they see | ![Model routes, usage and budgets](docs/images/models.png) Model routes, with each agent's usage and budget |
+| ![Audit log](docs/images/audit.png) Audit log | ![Review in dark mode](docs/images/review-dark.png) Review, dark mode |
+
+Every page also works on a phone. `make screenshots` takes these pictures again from the sample data.
 
 ## Measured
 
@@ -139,11 +164,12 @@ The gateway works the same way. An API declares what each tool does and is held 
 
 ## When to use something else
 
-- You mainly need to route LLM traffic or agent-to-agent traffic: look at [agentgateway](https://github.com/agentgateway/agentgateway) or [Bifrost](https://github.com/maximhq/bifrost).
+- You need agent-to-agent traffic: Kronborg does not carry it. [agentgateway](https://github.com/agentgateway/agentgateway) describes itself as a gateway for models, MCP and A2A.
+- You mainly need to reach many model providers, with fallback between them and caching: look at [LiteLLM](https://github.com/BerriAI/litellm) or [Bifrost](https://github.com/maximhq/bifrost). Kronborg's model routes speak the OpenAI and the Anthropic chat formats, have no fallback and no cache, and were tested against a mock provider only.
 - You need MCP resources and prompts, or a plugin ecosystem, today: look at [ContextForge](https://github.com/IBM/mcp-context-forge).
 - You already run [Kong](https://github.com/Kong/kong) or [Tyk](https://github.com/TykTechnologies/tyk) and want MCP there: check their MCP features first.
 
-Kronborg is young. Version 0.1 has automated tests and no production users yet. The [known limits](docs/security.md#known-limits) are written down.
+Kronborg is young. Version 0.2 has automated tests and no production users yet, and nobody outside the project has audited it. It does not promise to stop prompt injection: it limits what an agent can reach and do, asks a person before what cannot be undone, and keeps the record. The [known limits](docs/security.md#known-limits) are written down.
 
 ## Documentation
 
@@ -151,7 +177,7 @@ Kronborg is young. Version 0.1 has automated tests and no production users yet. 
 |---|---|
 | [Publish your first API](docs/getting-started.md) | From a definition to a working agent |
 | [Put Kronborg in front of your own API](docs/own-api.md) | An internal API, its credential, a review, an agent and a client, in 30 minutes |
-| [Governance](docs/governance.md) | Reviews, risk, declared effects, digests, drift, agents, access rules, confirmation, pause and stop, audit |
+| [Governance](docs/governance.md) | Reviews, risk, declared effects, digests, drift, agents, access rules, confirmation and the approvals inbox, pause and stop, runs, audit |
 | [Standards](standards/README.md) | Operation Effects and Tool Definition Digest: specifications, vectors, reference code |
 | [Check a definition in a browser](https://itguruhaseeb.github.io/kronborg/) | A page that runs the compiler as WebAssembly and shows which operations change something without saying whether that can be undone. Nothing is uploaded. [How it is built](site/README.md) |
 | [Research](research/can-it-be-undone/README.md) | "Can It Be Undone?": what 13,255 delete operations in public API definitions say about recovery, with data and scripts |
