@@ -2,6 +2,7 @@ import { StrictMode, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Audit, Operators } from "./access";
 import { Agents, AgentsPanel, StopBanner, StopButton, useFresh } from "./agents";
+import { Models } from "./models";
 import { type Me, type Overview, api } from "./api";
 import { CallsChart } from "./chart";
 import { RevisionPage, Reviews } from "./review";
@@ -140,6 +141,7 @@ const NAV: [string, string, string[]][] = [
   ["reviews", "Reviews", []],
   ["servers", "MCP servers", []],
   ["agents", "Agents", []],
+  ["models", "Models", []],
   ["audit", "Audit log", ["auditor"]],
   ["operators", "Operators", ["none"]],
 ];
@@ -178,6 +180,7 @@ function App() {
     if (section === "servers") return <Servers />;
     // The page was called Consumers at first, and old links still lead here.
     if (section === "agents" || section === "consumers") return <Agents me={me} />;
+    if (section === "models") return <Models me={me} />;
     if (section === "operators") return <Operators />;
     // A link can carry the words to search for, as in #/audit/service.credential.
     if (section === "audit") return <Audit key={id ?? ""} search={decodeURIComponent(id ?? "")} />;
