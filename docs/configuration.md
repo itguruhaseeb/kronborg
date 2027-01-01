@@ -16,6 +16,10 @@ Every setting is an environment variable and a flag of `kronborg serve`. For exa
 | `KRONBORG_OIDC_SCOPE` | `mcp:tools` | Scope a caller's token must carry. Empty skips the check |
 | `KRONBORG_OIDC_GROUPS_CLAIM` | `groups` | Claim that lists a user's groups |
 | `KRONBORG_ROLE_GROUP_PREFIX` | `kronborg-` | Groups with this prefix give operator roles |
+| `KRONBORG_OIDC_CLIENT_ID` | none | The client the gateway is at the operator issuer. Setting it turns on [sign-in to the console through your provider](sign-in.md) |
+| `KRONBORG_OIDC_CLIENT_SECRET` | none | That client's secret, where the provider gave one |
+| `KRONBORG_OIDC_CONSOLE_SCOPES` | `openid profile` | Scopes asked for at console sign-in. Some providers give a refresh token only for `offline_access` |
+| `KRONBORG_SESSION_HOURS` | `12` | Hours after which a console session from your provider ends, whatever the provider says. 1 to 168 |
 | `KRONBORG_TWO_PERSON_REVIEW` | `false` (`true` in the Helm chart) | Refuse approval by a revision's own authors |
 | `KRONBORG_ALLOWED_ORIGINS` | none | Browser origins whose pages may call MCP endpoints, besides the gateway's own. They get the answers a browser asks for first (CORS) |
 | `KRONBORG_EGRESS_ALLOW` | none | Private networks the gateway may call, as CIDRs |

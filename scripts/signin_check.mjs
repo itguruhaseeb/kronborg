@@ -77,6 +77,8 @@ async function signIn(page, user) {
 
 // Asked without an address: for an address that is not HTTPS, Playwright leaves Secure cookies out, though the browser itself
 // takes 127.0.0.1 as a safe place for them. For the same reason the requests below carry the cookie by hand.
+/** With SHOTS=<directory>, pictures of the pages on the way, for a look by eye. */
+const shot = async (page, name) => process.env.SHOTS && page.screenshot({ path: `${process.env.SHOTS}/${name}.png`, fullPage: true });
 const sessionCookie = async (context) => (await context.cookies()).find((c) => c.name === COOKIE);
 const withCookie = (value, headers = {}) => ({ Cookie: `${COOKIE}=${value}`, ...headers });
 const audit = async () => (await api("GET", "/audit?limit=1000")).json ?? [];
@@ -90,6 +92,7 @@ try {
     await signIn(page, "erin");
     await page.getByRole("alert").first().waitFor();
     check("a person without a console group is told so", (await page.getByRole("alert").first().innerText()).includes("no role in this console"));
+    await shot(page, "no-role");
     check("and gets no session", !(await sessionCookie(context)));
     check("and the address no longer carries the reason", !page.url().includes("signin="), page.url());
     const refused = (await audit()).find((r) => r.action === "session.refuse");
@@ -157,9 +160,15 @@ try {
   await page.goto(`${url}/#/sign-in`);
   await page.getByRole("heading", { name: "Signed in now" }).waitFor();
   check("the sign-in page lists the person's session", (await page.locator("main table tbody tr").count()) === 1);
+  await shot(page, "settings");
+  await page.setViewportSize({ width: 390, height: 844 });
+  check("on a phone the page is not wider than the screen", await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await shot(page, "settings-phone");
+  await page.setViewportSize({ width: 1280, height: 720 });
   await page.getByRole("button", { name: "Switch operator tokens off" }).click();
   await page.getByRole("button", { name: "Switch operator tokens off" }).click();
   await page.getByText("Operator tokens are switched off.").waitFor();
+  await shot(page, "settings-off");
   check("an administrator signed in through Keycloak switches them off", true);
   check("an operator token is then refused on the management API", (await api("GET", "/operators", { bearer: operator })).status === 401);
   const tokenSignIn = await fetch(`${url}/api/session`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: operator }) });
@@ -188,6 +197,9 @@ try {
   await page.click("#kc-logout");
   await page.waitForURL(`${url}/`);
   await page.getByRole("link", { name: "Sign in with your company account" }).waitFor();
+  await shot(page, "sign-in");
+  await page.locator("summary").click();
+  await shot(page, "sign-in-token");
   check("Keycloak sends the browser back to the console's sign-in page", true);
   check("the sign-out is in the audit log", (await audit()).some((r) => r.action === "session.end" && r.detail?.reason === "the person signed out" && r.detail?.issuer === realm));
 

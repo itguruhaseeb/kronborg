@@ -394,6 +394,8 @@ for (const [size, options, keyboard, larger] of sizes) {
   // The sample gateway sends no notices, and the page says what to set so that it does.
   await open("notifications", "main .empty a[href='#/approvals']");
   await seen("notifications");
+  await open("sign-in", "main .empty a[href$='docs/sign-in.md']");
+  await seen("sign-in");
   await open("audit");
   await seen("audit log");
   await page.click("main td button");

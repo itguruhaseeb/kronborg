@@ -93,7 +93,7 @@ export function SignInSettings({ me }: { me: Me }) {
           <div className="pad">
             <p>
               People sign in at <b className="mono">{me.operator_issuer ?? me.issuers[0]}</b>. Their groups there decide their role here, and are read again at least once an hour. A session ends
-              after twelve hours at the latest, or sooner where the gateway is set so.
+              after twelve hours and the person signs in again, unless the gateway is set to another length.
             </p>
             <p className="note">
               You are signed in {me.through_provider ? "through it" : "with an operator token"}. <a href={SIGN_IN_DOCS}>How it is set up</a>.

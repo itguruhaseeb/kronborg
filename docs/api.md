@@ -10,7 +10,15 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/me` | any | Who the token belongs to, and which issuers are trusted (`issuers`, `operator_issuer`) |
+| `GET /api/me` | any | Who the token belongs to, and which issuers are trusted (`issuers`, `operator_issuer`). `through_provider` says whether the request came with a console session from [your provider](sign-in.md) |
+| `GET /api/session/options` | none | What the console's sign-in page offers: `provider`, `issuer`, and `tokens`, which is false while operator tokens are switched off |
+| `GET /api/session/start?return_to=` | none | Sends the browser to the provider. `return_to` is a console address such as `/#/approvals`; anything else leads to the first page |
+| `GET /api/session/callback` | none | Where the provider sends the browser back. Gives the session cookie, or leads to the sign-in page with the reason |
+| `DELETE /api/session` | none | Signs the browser out. Answers `provider` with the provider's own sign-out address, where it publishes one |
+| `GET /api/sessions` | admin | The open console sessions from the provider: `person`, `issuer`, `subject`, `roles`, `since`, `until` |
+| `POST /api/sessions/end` | admin | Ends every session of `person`, such as `user:alice`. Answers `ended` with their number |
+| `GET /api/settings/operator-tokens` | admin | Whether operator tokens are taken (`allowed`) |
+| `PUT /api/settings/operator-tokens` | admin | `{"allowed": false}` [switches operator tokens off](sign-in.md#switching-operator-tokens-off), except the first administrator's. 403 unless the request comes with a console session from the provider. `{"allowed": true}` takes them again |
 | `GET /api/overview` | any | The figures of the console's first page. Under `waiting`, what waits for a person: `approvals` and `reviews`. Under `active`, who called a tool or a model in the last 24 hours: `callers`, `agents`, and `busiest`, the five who called most. Under `stopped`, what the gateway itself stopped in that time, [by reason](#shapes), the most frequent first. Under `today`, what the UTC day cost so far: `tokens`, `cost_micro`, `requests` and `resets_in_seconds`. Under `hours`, the tool calls of the last 24 hours by hour and `outcome`, each with `stopped`, which is true where the gateway stopped the call. Beside them the totals of what is in service |
 | `POST /api/compile` | publisher | Compiles a definition without storing it |
 | `GET /api/services` | any | Lists services |

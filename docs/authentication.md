@@ -58,4 +58,4 @@ The management API also accepts access tokens from the configured issuer with th
 
 A role is a group name, and a group name means what one issuer says it means. So with more than one issuer, name the one that signs operators in with `KRONBORG_OIDC_OPERATOR_ISSUER`. Tokens of the other issuers never give a role. Without that setting, operators sign in with operator tokens only, and the log says so at startup.
 
-The console itself has no single sign-on button yet. It takes either kind of token in its sign-in form and keeps an encrypted, HTTP-only session cookie for 8 hours.
+The console signs people in through the same issuer once the gateway is registered there as a client: see [Sign-in to the console](sign-in.md). Without that, the console takes an operator token in its sign-in form and keeps an encrypted, HTTP-only session cookie for 8 hours.

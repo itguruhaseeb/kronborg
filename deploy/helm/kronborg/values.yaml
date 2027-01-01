@@ -19,6 +19,13 @@ oidc:
   issuers: []
   operatorIssuer: ""  # with several issuers: the one whose groups give operator roles
   modelScope: models:use  # the scope an access token needs for model routes; agent keys need none
+  # Sign-in to the console through the operator issuer (docs/sign-in.md). Set clientId to the client
+  # the gateway is registered as there. A client secret is the key oidc-client-secret of existingSecret.
+  console:
+    clientId: ""
+    clientSecretFromSecret: false
+    scopes: "openid profile"  # add offline_access where the provider gives a refresh token only for it
+    sessionHours: 12  # a session ends after this long, whatever the provider says
 egressAllow: []  # private networks the gateway may call, such as 10.20.0.0/16
 twoPersonReview: true
 # Seconds for which a replica serves agents without having read the database. After that it reports not

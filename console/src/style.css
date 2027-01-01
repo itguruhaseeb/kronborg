@@ -233,7 +233,9 @@ dialog footer .note { margin-right: auto; font-size: 0.88rem; }
 .signin form { display: grid; gap: 1rem; width: min(400px, 100%); }
 .signin h1 { font-size: 2.4rem; }
 .signin .motto { font: 600 1.15rem/1.3 var(--display); color: var(--accent); margin-top: -0.6rem; }
-.signin .primary { padding: 0.55rem; }
+.signin .primary { padding: 0.55rem; text-align: center; }
+.signin details { display: grid; gap: 0.6rem; }
+.signin details > * + * { margin-top: 0.6rem; }
 
 @media (max-width: 760px) {
   /* The line at the top keeps its height on a short page: what is left of the screen goes to the page. */
