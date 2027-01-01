@@ -29,6 +29,8 @@ To build it yourself, run `docker build -t kronborg .` in a clone of the reposit
 
 Put TLS in front of it before real use, and set `KRONBORG_PUBLIC_URL` to the `https://` address.
 
+The gateway gets the settings that `compose.yaml` lists under `environment`, with their values from `.env`: the database, the keys, the public address, the networks it may call, and everything for sign-in. `.env.example` names them. A setting that is not in that list does nothing when it is only written into `.env`: add a line for it under `environment` in `compose.yaml` as well.
+
 ## Kubernetes
 
 ```bash

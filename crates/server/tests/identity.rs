@@ -549,6 +549,13 @@ async fn under_load_nobody_is_seen_as_somebody_else() {
     let (seen, base, at) = stand_ins().await;
     ready(&g, &base, &at, json!({ "rate_per_minute": 100000 })).await;
     let (_two, second) = g.second(&["--oidc-issuers", &idp.url]).await;
+    // Each replica holds a token of alice's before the load begins, so that from the first call on
+    // a kept token is there for whoever would be given somebody else's.
+    let first = person(&idp, &g, "alice", json!({}));
+    for replica in [g.url.clone(), second.clone()] {
+        let r = g.rpc_to(&replica, &first, "tools/call", json!({ "name": "who_whoami", "arguments": { "expect": "alice" } })).await.ok();
+        assert_eq!(r["result"]["structuredContent"]["you_are"], "up-alice", "{r}");
+    }
     let g = Arc::new(g);
     let mut work = vec![];
     for i in 0..120u32 {
@@ -567,7 +574,7 @@ async fn under_load_nobody_is_seen_as_somebody_else() {
         assert_eq!(saw, format!("up-{who}"));
     }
     let api = seen.api.lock().unwrap().clone();
-    assert_eq!(api.len(), 120);
+    assert_eq!(api.len(), 122);
     for (auth, expect) in &api {
         assert_eq!(claims(auth.trim_start_matches("Bearer "))["sub"], format!("up-{expect}"), "a call carried another person's token");
     }
@@ -940,6 +947,19 @@ async fn the_token_address_comes_from_the_issuer_where_none_is_set() {
         .unwrap();
     let (status, body) = (r.status().as_u16(), r.text().await.unwrap());
     assert!(status == 400 && body.contains("the address of the service's own API"), "{status} {body}");
+
+    // Later still the issuer publishes an address that is not encrypted, outside the opened networks.
+    // The rules of the setting are asked again when a call is made, so no caller's token is sent there.
+    idp.published.lock().unwrap()["token_endpoint"] = "http://203.0.113.9:9/token".into();
+    let (_app, fourth) = g.second(&["--oidc-issuers", &idp.url]).await;
+    let asked = std::time::Instant::now();
+    let r = g.rpc_to(&fourth, &bob, "tools/call", json!({ "name": "who_whoami", "arguments": {} })).await.ok()["result"].clone();
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text(&r).contains("its token address cannot be used"), "{r}");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(5), "the address was tried before it was refused");
+    assert_eq!(g.audit("kind=call").await[0]["outcome"], "misconfigured");
+    assert_eq!(seen.exchanges.lock().unwrap().len(), 1);
+    assert_eq!(seen.api.lock().unwrap().len(), 1);
 }
 
 fn unset_again(at: &str) -> Value {
