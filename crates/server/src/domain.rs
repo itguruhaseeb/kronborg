@@ -301,12 +301,28 @@ pub struct CredentialSeen {
     /// replica of version 0.1 changes the credential without raising the number, and the time
     /// shows that.
     pub stored: Option<(String, String)>,
+    /// The note of who made the last change. It is written with the change, so it is as old as the
+    /// number. It is no part of the hash: who changed the credential follows from which change it was.
+    pub noted: Option<CredentialChange>,
 }
 
 impl CredentialSeen {
     pub fn hash(&self) -> String {
         let v = serde_json::json!([self.version, self.auth, self.stored]);
         crate::crypto::token_hash(&kronborg_compiler::canonical(&v))
+    }
+
+    /// The last change of the credential as it is now, where a person is on record for it: who
+    /// stored what is stored, or who removed what was there.
+    ///
+    /// 0.1 kept the time only. A replica that still runs it stores a credential without saying who,
+    /// and the time in the row shows that, so that nobody is named for a change they did not make.
+    pub fn changed(&self) -> Option<&CredentialChange> {
+        match (&self.stored, &self.noted) {
+            (Some((_, at)), Some(c)) if c.stored && c.at == *at => Some(c),
+            (None, Some(c)) if !c.stored => Some(c),
+            _ => None,
+        }
     }
 }
 

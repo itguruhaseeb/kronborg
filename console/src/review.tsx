@@ -321,7 +321,8 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
   const can = (...roles: string[]) => me.roles.some((x) => x === "admin" || roles.includes(x));
   const pending = r.status === "pending";
   const editable = pending && can("publisher", "reviewer");
-  const mine = me.two_person_review && [r.created_by, ...r.edited_by, ...(r.contributors ?? [])].includes(me.label);
+  const setCredential = !!r.credential?.set_by_you;
+  const mine = me.two_person_review && ([r.created_by, ...r.edited_by, ...(r.contributors ?? [])].includes(me.label) || setCredential);
   const changes = new Map(r.diff?.changed.map((c) => [c.name, c]));
   const added = new Set(r.diff?.added);
   const attention = (t: Tool) => {
@@ -549,8 +550,9 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
       )}
       {pending && mine && (
         <p className="notice">
-          Two-person review is on. You worked on this revision, so someone else has to approve it. Choosing the address its content was read from, and asking
-          for the check that found it, count as working on it.
+          {setCredential
+            ? "Two-person review is on. You set the credential that calls of this revision would carry, and it is part of what is approved, so someone else has to approve it."
+            : "Two-person review is on. You worked on this revision, so someone else has to approve it. Choosing the address its content was read from, asking for the check that found it, and storing, replacing or removing its credential count as working on it."}
         </p>
       )}
     </Page>

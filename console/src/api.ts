@@ -142,6 +142,8 @@ export interface Revision extends Omit<RevisionRow, "tools"> {
     at: string | null;
     /** Whether calls of this revision carry it: one is stored, and for the host this revision calls. */
     sent: boolean;
+    /** The reader made the last change of it. With two-person review they cannot approve what carries it. */
+    set_by_you?: boolean;
   };
   effective: { name: string; exposed_name: string; enabled: boolean; risk: Risk; description: string; est_tokens: number; declared?: Declared | null }[];
   previous?: Record<string, Tool>;

@@ -298,9 +298,10 @@ async fn get_service(State(app): State<App>, _op: Operator, Path(id): Path<Strin
     let s = find_service(&app, &id).await?;
     let revisions = app.db.revisions(&s.id).await?;
     let watch = registry::current(&app, &s, &revisions).await?;
-    let stored = app.db.secret_stored(&s.id).await?;
-    let mut v = summary(&app, &s, &watch, &revisions, stored.as_ref().map(|(o, _)| o));
-    v["credential_changed"] = credential_change(&watch, stored.as_ref());
+    // Read after the watch, and from one moment, so that nobody is named for a change that was another's.
+    let seen = credential_seen(&app, &s).await?;
+    let mut v = summary(&app, &s, &watch, &revisions, seen.stored.as_ref().map(|(o, _)| o));
+    v["credential_changed"] = credential_change(seen.noted.as_ref(), seen.stored.as_ref());
     v["revisions"] = revisions
         .iter()
         .map(|r| {
@@ -459,7 +460,7 @@ async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog,
         })
         .await?;
     if svc.auth != UpstreamAuth::None {
-        store_secret(app, op, &svc.id, &base, &secret, false).await?;
+        write_credential(app, op, &svc.id, &svc.auth, Some((&base, &secret)), false).await?;
     }
     let r = registry::submit(app, &svc, catalog, base, "upload", &op.label, "", vec![]).await?;
     log(app, op, "service.create", &svc.slug, json!({ "tools": r.catalog.tools.len(), "base_url": r.base_url, "catalog": r.catalog_hash }))
@@ -467,58 +468,67 @@ async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog,
     Ok((StatusCode::CREATED, Json(json!({ "id": svc.id, "slug": svc.slug, "revision": r.id }))).into_response())
 }
 
-/// Stores the credential and notes who did, for the service's page and for a reviewer.
+/// Stores, replaces or removes the credential of a service, with who did it and how it is sent,
+/// as one change. `secret` is the base URL that the secret is for and the secret, or `None` to
+/// remove what is stored.
 ///
-/// With `unless_live`, nothing is stored if the service has a live revision at the moment of the
+/// With `unless_live`, nothing changes if the service has a live revision at the moment of the
 /// write, and the answer is `false`.
-async fn store_secret(app: &App, op: &Operator, service_id: &str, base: &str, secret: &str, unless_live: bool) -> Result<bool, ApiError> {
-    let bound = origin(base).ok_or_else(|| bad("The base URL is not valid."))?;
-    let sealed = app.keys.seal(&secret_context(service_id, &bound), secret.as_bytes());
-    let Some(at) = app.db.set_secret(service_id, &bound, &sealed, unless_live).await? else { return Ok(false) };
-    credential_changed_by(app, op, service_id, at, true).await?;
-    Ok(true)
+async fn write_credential(
+    app: &App,
+    op: &Operator,
+    service_id: &str,
+    auth: &UpstreamAuth,
+    secret: Option<(&str, &str)>,
+    unless_live: bool,
+) -> Result<bool, ApiError> {
+    let sealed = match secret {
+        Some((base, secret)) => {
+            let bound = origin(base).ok_or_else(|| bad("The base URL is not valid."))?;
+            let sealed = app.keys.seal(&secret_context(service_id, &bound), secret.as_bytes());
+            Some((bound, sealed))
+        }
+        None => None,
+    };
+    let change =
+        crate::db::CredentialWrite { secret: sealed.as_ref().map(|(o, s)| (o.as_str(), s.as_str())), auth, by: &op.label, unless_live };
+    Ok(app.db.change_credential(service_id, &change).await?)
 }
 
 /// The service's credential as it is at this moment: what a reviewer is shown, and what the hash
 /// of an approval names.
 async fn credential_seen(app: &App, s: &Service) -> Result<CredentialSeen, ApiError> {
-    Ok(CredentialSeen {
-        version: app.db.credential_version(&s.id).await?,
-        auth: s.auth.clone(),
-        stored: app.db.secret_stored(&s.id).await?,
-    })
+    app.db.credential_seen(&s.id).await?.ok_or_else(|| missing("service"))
 }
 
 /// What a reviewer is shown of the credential that the calls of a revision would carry: how it is
 /// sent, the host it is bound to, who stored it and when. Never the secret, and nothing made from it.
-fn credential_view(seen: &CredentialSeen, watch: &Watch, r: &Revision) -> Value {
-    let change = credential_change(watch, seen.stored.as_ref());
+///
+/// `set_by_you` says that the reader made the last change of the credential. With two-person
+/// review that makes them an author of what is reviewed.
+fn credential_view(seen: &CredentialSeen, r: &Revision, reader: &str) -> Value {
+    let change = credential_change(seen.noted.as_ref(), seen.stored.as_ref());
     let bound = seen.stored.as_ref().map(|(o, _)| o);
     // The gateway sends a secret only to the host it was stored for.
     let sent = seen.auth != UpstreamAuth::None && bound.is_some() && bound == origin(&r.base_url).as_ref();
     json!({ "version": seen.version, "stored": bound.is_some(), "auth": seen.auth, "origin": bound,
-            "by": change["by"], "at": change["at"], "sent": sent })
+            "by": change["by"], "at": change["at"], "sent": sent, "set_by_you": credential_set_by(seen, reader) })
+}
+
+/// Whether `operator` made the last change of the credential as it is now.
+fn credential_set_by(seen: &CredentialSeen, operator: &str) -> bool {
+    seen.changed().is_some_and(|c| crate::auth::same_person(&c.by, operator))
 }
 
 const CREDENTIAL_CHANGED: &str = "The credential of this service changed after you opened this page, or the page did not show it. \
      What the tools can do at the API depends on it. Reload the page and look at the credential before you approve.";
 
-async fn credential_changed_by(app: &App, op: &Operator, service_id: &str, at: String, stored: bool) -> Result<(), ApiError> {
-    let change = CredentialChange { by: op.label.clone(), at, stored };
-    let note = |w: &mut Watch| {
-        w.credential = Some(change.clone());
-        true
-    };
-    app.db.modify_watch(service_id, note).await?;
-    Ok(())
-}
-
 /// When a service's credential last changed, and who changed it where that is on record.
 ///
 /// 0.1.0 kept the time only. A replica that still runs it stores a credential without saying who,
 /// and the time in the row shows that, so that nobody is named for a change they did not make.
-fn credential_change(watch: &Watch, stored: Option<&(String, String)>) -> Value {
-    match (stored, &watch.credential) {
+fn credential_change(noted: Option<&CredentialChange>, stored: Option<&(String, String)>) -> Value {
+    match (stored, noted) {
         (Some((_, at)), Some(c)) if c.stored && c.at == *at => json!({ "by": c.by, "at": at, "stored": true }),
         (Some((_, at)), _) => json!({ "by": null, "at": at, "stored": true }),
         (None, Some(c)) if !c.stored => json!({ "by": c.by, "at": c.at, "stored": false }),
@@ -637,14 +647,11 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     let unless_live = app.config.two_person_review && !op.has(Role::Admin);
     let changed = if unless_live && live {
         false
-    } else if b.auth == UpstreamAuth::None {
-        let cleared = app.db.clear_secret(&s.id, unless_live).await?;
-        if cleared {
-            credential_changed_by(&app, &op, &s.id, now(), false).await?;
-        }
-        cleared
     } else {
-        store_secret(&app, &op, &s.id, &target.base_url, &b.secret, unless_live).await?
+        // The secret, how it is sent and who changed it are one change. A reviewer never reads a
+        // credential of which only a part is written yet.
+        let secret = (b.auth != UpstreamAuth::None).then_some((target.base_url.as_str(), b.secret.as_str()));
+        write_credential(&app, &op, &s.id, &b.auth, secret, unless_live).await?
     };
     if !changed {
         let detail = json!({ "auth": b.auth, "origin": origin(&target.base_url), "reason": "live_credential" });
@@ -665,13 +672,8 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         ));
     }
     s.auth = b.auth;
-    app.db
-        .modify(Table::Services, &s.id, |x: &mut Service| {
-            x.auth = s.auth.clone();
-            true
-        })
-        .await?;
-    app.commit().await?;
+    // The change told the other replicas already. This one loads it before it answers.
+    app.refresh().await?;
     // The secret itself is never logged.
     let was = before.map(|(o, _)| o);
     let detail = json!({ "auth": s.auth, "origin": origin(&target.base_url), "replaced": replaces, "origin_before": was });
@@ -823,10 +825,10 @@ async fn find_revision(app: &App, id: &str) -> Result<Revision, ApiError> {
     app.db.revision(id).await?.ok_or_else(|| missing("revision"))
 }
 
-fn revision_view(r: &Revision, slug: &str, seen: &CredentialSeen, watch: &Watch) -> Value {
+fn revision_view(r: &Revision, slug: &str, seen: &CredentialSeen, reader: &str) -> Value {
     let mut v = json!(r);
     v["content_hash"] = r.approval_hash(seen).into();
-    v["credential"] = credential_view(seen, watch, r);
+    v["credential"] = credential_view(seen, r, reader);
     v["effective"] = r
         .catalog
         .tools
@@ -848,11 +850,11 @@ fn revision_view(r: &Revision, slug: &str, seen: &CredentialSeen, watch: &Watch)
     v
 }
 
-async fn get_revision(State(app): State<App>, _op: Operator, Path(id): Path<String>) -> Api {
+async fn get_revision(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api {
     let r = find_revision(&app, &id).await?;
     let s = find_service(&app, &r.service_id).await?;
     let watch = app.db.watch(&s.id).await?;
-    let mut v = revision_view(&r, &s.slug, &credential_seen(&app, &s).await?, &watch);
+    let mut v = revision_view(&r, &s.slug, &credential_seen(&app, &s).await?, &op.label);
     v["service"] = json!({ "id": s.id, "slug": s.slug, "name": s.name, "kind": s.kind, "source_set_by": watch.chosen(&s) });
     if let Some(live) = s.live_revision.as_ref().filter(|l| **l != r.id) {
         // The reviewer sees the old text next to the new.
@@ -917,7 +919,7 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
     }
     let s = find_service(&app, &r.service_id).await?;
     log(&app, &op, "revision.edit", &s.slug, json!({ "revision": r.number, "overrides": r.overrides })).await?;
-    Ok(Json(revision_view(&r, &s.slug, &credential_seen(&app, &s).await?, &app.db.watch(&s.id).await?)))
+    Ok(Json(revision_view(&r, &s.slug, &credential_seen(&app, &s).await?, &op.label)))
 }
 
 #[derive(Deserialize)]
@@ -955,11 +957,14 @@ async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, J
         let choosers = registry::source_choosers(&app.db, &s, &watch, &r.base_url).await?;
         chose_source = choosers.iter().any(|c| crate::auth::same_person(c, &op.label));
     }
-    if app.config.two_person_review && (r.is_author(&op.label) || chose_source) {
+    // The credential is part of what is approved, so whoever set it last is an author of that part,
+    // whatever their roles. Where an older version changed it and named nobody, nobody is held back.
+    if app.config.two_person_review && (r.is_author(&op.label) || chose_source || credential_set_by(&seen, &op.label)) {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             "Two-person review is on, so someone who did not work on this revision has to approve it. Working on it \
-             includes choosing the address its content was read from and asking for the check that found it."
+             includes choosing the address its content was read from, asking for the check that found it, and storing, \
+             replacing or removing the credential that its calls would carry."
                 .into(),
         ));
     }

@@ -1104,12 +1104,7 @@ async fn what_a_0_1_0_replica_puts_live_is_what_the_records_are_about() {
     let mut r = g.app.db.revisions_with(Status::Pending).await.unwrap().remove(0);
     (r.status, r.decided_by) = (Status::Live, Some("operator:ben".into()));
     let id = r.id.clone();
-    let stored: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
-    let seen = kronborg::domain::CredentialSeen {
-        version: g.app.db.credential_version(&svc).await.unwrap(),
-        auth: stored.auth.clone(),
-        stored: g.app.db.secret_stored(&svc).await.unwrap(),
-    };
+    let seen = g.app.db.credential_seen(&svc).await.unwrap().unwrap();
     assert_eq!(g.app.db.approve(&r, &seen, |s| s.live_revision = Some(id.clone())).await.unwrap(), kronborg::db::Approved::Live);
     g.app.refresh().await.unwrap();
     assert!(shown(&g, &svc).await["kept_over"].is_null(), "that decision was about the revision before");
@@ -2006,7 +2001,11 @@ async fn the_review_page_shows_the_credential_and_nothing_of_the_secret() {
         .api_as(&pat, "PATCH", &format!("/revisions/{rev}"), json!({ "overrides": { "getOrder": { "description": "One order." } } }))
         .await;
     let edited = edited.ok();
-    assert_eq!(edited["credential"], shown_to_reviewer["credential"], "the answer to an edit carries it too");
+    // The answer to an edit carries it too, and says to the one who stored it that it was them.
+    let mut as_the_publisher_gets_it = shown_to_reviewer["credential"].clone();
+    assert_eq!(as_the_publisher_gets_it["set_by_you"], false);
+    as_the_publisher_gets_it["set_by_you"] = true.into();
+    assert_eq!(edited["credential"], as_the_publisher_gets_it);
     let approved = approve_seen(&g, &rae, &rev, &edited).await;
     assert_eq!(approved.status, 200, "{}", approved.body);
     let mut said = vec![v.to_string(), shown_to_reviewer.to_string(), edited.to_string(), approved.body.to_string()];
@@ -2069,7 +2068,11 @@ async fn an_approval_and_a_credential_change_at_the_same_moment_never_both_win()
     let micros = std::time::Duration::from_micros;
     let (mut approved, mut changed) = (0, 0);
     let (mut early, mut late) = (micros(0), takes * 2);
-    for i in 0..60 {
+    // Sixty rounds, and more on a machine so busy that the order did not turn often enough by then.
+    for i in 0..240 {
+        if i >= 60 && approved > 5 && changed > 5 {
+            break;
+        }
         let with = i % 2 == 1;
         let (svc, rev) = service(format!("s{i}"), with).await;
         let seen = page(&g, &rev).await;
@@ -2116,4 +2119,234 @@ async fn an_approval_and_a_credential_change_at_the_same_moment_never_both_win()
     }
     println!("an approval takes {takes:?}; the order turns near {early:?}; approved first {approved} times, changed first {changed} times");
     assert!(approved > 5 && changed > 5, "both orders were tried: {approved} and {changed}");
+}
+
+// ---------- Whoever set the credential is an author of what is approved ----------
+
+/// A service that `by` registered without a credential, and its first revision, which waits.
+async fn registered_by(g: &Gateway, by: &str) -> (String, String) {
+    let new = json!({ "slug": "shop", "name": "Shop", "spec": demo::spec(1).to_string(), "base_url": g.demo_url });
+    let v = g.api_as(by, "POST", "/services", new).await.ok();
+    (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string())
+}
+/// The revision as the review page of one operator gets it.
+async fn page_of(g: &Gateway, token: &str, rev: &str) -> Value {
+    g.api_as(token, "GET", &format!("/revisions/{rev}"), Value::Null).await.ok()
+}
+fn refused_as_an_author(r: &Reply) -> bool {
+    r.status == 403 && r.body.to_string().contains("storing, replacing or removing the credential")
+}
+
+/// The credential is part of what is approved, so a second person has to see it. Someone with both
+/// roles who puts a credential of their choice on another person's revision does not approve it
+/// alone, and the admin role changes nothing about that.
+#[tokio::test]
+async fn whoever_set_the_credential_does_not_approve_what_carries_it() {
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let bo = operator(&g, "bo", &["publisher", "reviewer"]).await;
+    let ada = operator(&g, "ada", &["admin"]).await;
+    let rae = operator(&g, "rae", &["reviewer"]).await;
+    let (svc, rev) = registered_by(&g, &pat).await;
+    let path = format!("/services/{svc}/credential");
+
+    // Before anybody set a credential, the one with both roles is a second person like any other.
+    assert_eq!(page_of(&g, &bo, &rev).await["credential"]["set_by_you"], false);
+
+    // Stored.
+    g.api_as(&bo, "PUT", &path, header_key("a-key-of-my-choice")).await.ok();
+    let seen = page_of(&g, &bo, &rev).await;
+    assert_eq!((&seen["credential"]["by"], &seen["credential"]["set_by_you"]), (&json!("operator:bo"), &json!(true)), "{seen}");
+    let r = approve_seen(&g, &bo, &rev, &seen).await;
+    assert!(refused_as_an_author(&r), "{} {}", r.status, r.body);
+    assert_eq!(page_of(&g, &rae, &rev).await["credential"]["set_by_you"], false, "that is said to the one who did it only");
+
+    // Replaced, by an administrator. Now it is the administrator who cannot, and the other one can again:
+    // what waits carries a credential that the other one did not choose.
+    g.api_as(&ada, "PUT", &path, header_key(demo::API_KEY)).await.ok();
+    let seen = page_of(&g, &ada, &rev).await;
+    assert_eq!(seen["credential"]["set_by_you"], true);
+    let r = approve_seen(&g, &ada, &rev, &seen).await;
+    assert!(refused_as_an_author(&r), "{} {}", r.status, r.body);
+    assert_eq!(page_of(&g, &bo, &rev).await["credential"]["set_by_you"], false);
+
+    // Removed.
+    g.api_as(&bo, "PUT", &path, json!({ "auth": { "type": "none" } })).await.ok();
+    let seen = page_of(&g, &bo, &rev).await;
+    assert_eq!((&seen["credential"]["stored"], &seen["credential"]["set_by_you"]), (&json!(false), &json!(true)), "{seen}");
+    let r = approve_seen(&g, &bo, &rev, &seen).await;
+    assert!(refused_as_an_author(&r), "removing is a choice about the credential too: {} {}", r.status, r.body);
+
+    // Stored again, and still pending after all of that.
+    g.api_as(&bo, "PUT", &path, header_key(demo::API_KEY)).await.ok();
+    let seen = page_of(&g, &bo, &rev).await;
+    assert!(refused_as_an_author(&approve_seen(&g, &bo, &rev, &seen).await));
+    assert_eq!(status_of(&g, &rev).await, "pending");
+    let denied = g.audit("kind=admin&q=revision.approve").await;
+    assert!(denied.iter().all(|a| a["action"] != "revision.approve"), "nothing was approved: {denied:?}");
+
+    // A reviewer who had no hand in it approves, and the calls carry what that reviewer was shown.
+    let seen = page_of(&g, &rae, &rev).await;
+    assert_eq!(approve_seen(&g, &rae, &rev, &seen).await.status, 200);
+    let key = served(&g, &svc).await;
+    assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], false);
+    assert_eq!(last_key(&g), demo::API_KEY);
+}
+
+/// The same person under another spelling of their name is the same person.
+#[tokio::test]
+async fn the_one_who_registered_and_the_one_who_set_the_credential_both_count() {
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher", "reviewer"]).await;
+    let bo = operator(&g, "bo", &["publisher", "reviewer"]).await;
+    let rae = operator(&g, "rae", &["reviewer"]).await;
+    let (svc, rev) = registered_by(&g, &pat).await;
+    g.api_as(&bo, "PUT", &format!("/services/{svc}/credential"), header_key(demo::API_KEY)).await.ok();
+    // Two people worked on what waits: one on the tools, one on the credential. Neither approves it.
+    for who in [&pat, &bo] {
+        let seen = page_of(&g, who, &rev).await;
+        assert_eq!(approve_seen(&g, who, &rev, &seen).await.status, 403);
+    }
+    let seen = page_of(&g, &rae, &rev).await;
+    assert_eq!(approve_seen(&g, &rae, &rev, &seen).await.status, 200);
+}
+
+/// Where no second person is asked for, whoever set the credential approves as before.
+#[tokio::test]
+async fn without_two_person_review_whoever_set_the_credential_approves() {
+    let g = start().await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let bo = operator(&g, "bo", &["publisher", "reviewer"]).await;
+    let (svc, rev) = registered_by(&g, &pat).await;
+    g.api_as(&bo, "PUT", &format!("/services/{svc}/credential"), header_key(demo::API_KEY)).await.ok();
+    let seen = page_of(&g, &bo, &rev).await;
+    assert_eq!(seen["credential"]["set_by_you"], true, "the page says so all the same");
+    assert_eq!(approve_seen(&g, &bo, &rev, &seen).await.status, 200);
+}
+
+/// A credential from a 0.1 database names nobody. Then nobody is held back for it: the gateway
+/// does not guess who it was.
+#[tokio::test]
+async fn a_credential_that_names_nobody_holds_no_reviewer_back() {
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let bo = operator(&g, "bo", &["publisher", "reviewer"]).await;
+    let (svc, rev) = registered_by(&g, &pat).await;
+    let path = format!("/services/{svc}/credential");
+    g.api_as(&bo, "PUT", &path, header_key(demo::API_KEY)).await.ok();
+    let seen = page_of(&g, &bo, &rev).await;
+    assert!(refused_as_an_author(&approve_seen(&g, &bo, &rev, &seen).await));
+
+    // The row as 0.1 wrote it: a secret and a time, and no note of who.
+    stored_by_0_1(&g, &svc).await;
+    let seen = page_of(&g, &bo, &rev).await;
+    assert_eq!((&seen["credential"]["by"], &seen["credential"]["set_by_you"]), (&Value::Null, &json!(false)), "{seen}");
+    assert_eq!(approve_seen(&g, &bo, &rev, &seen).await.status, 200);
+
+    // And a database that never had a note at all.
+    let new = json!({ "slug": "second", "name": "Second", "spec": demo::spec(1).to_string(), "base_url": g.demo_url,
+                      "auth": { "type": "header", "name": "X-Api-Key" }, "secret": demo::API_KEY });
+    let v = g.api_as(&pat, "POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    let without = |w: &mut kronborg::domain::Watch| {
+        w.credential = None;
+        true
+    };
+    g.app.db.modify_watch(&svc, without).await.unwrap();
+    let seen = page_of(&g, &bo, &rev).await;
+    assert_eq!((&seen["credential"]["by"], &seen["credential"]["stored"]), (&Value::Null, &json!(true)), "{seen}");
+    assert_eq!(approve_seen(&g, &bo, &rev, &seen).await.status, 200);
+}
+
+/// The approval asks once more, in the step that makes the revision live, who changed the
+/// credential last. If that is not who the reviewer was judged against, nothing goes live.
+#[tokio::test]
+async fn an_approval_fails_if_the_note_of_who_set_the_credential_changed() {
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let (svc, rev) = registered_by(&g, &pat).await;
+    g.api_as(&pat, "PUT", &format!("/services/{svc}/credential"), header_key(demo::API_KEY)).await.ok();
+    let seen = g.app.db.credential_seen(&svc).await.unwrap().unwrap();
+    assert_eq!(seen.changed().map(|c| c.by.as_str()), Some("operator:pat"));
+    let mut r = g.app.db.revision(&rev).await.unwrap().unwrap();
+    (r.status, r.decided_by) = (Status::Live, Some("operator:rae".into()));
+    let live = |s: &mut Service| s.live_revision = Some(rev.clone());
+    for noted in [None, Some(kronborg::domain::CredentialChange { by: "operator:somebody-else".into(), ..seen.noted.clone().unwrap() })] {
+        let other = kronborg::domain::CredentialSeen { noted, ..seen.clone() };
+        assert_eq!(other.hash(), seen.hash(), "who changed it is no part of the hash");
+        assert_eq!(g.app.db.approve(&r, &other, live).await.unwrap(), kronborg::db::Approved::CredentialChanged);
+        assert_eq!(status_of(&g, &rev).await, "pending");
+    }
+    assert_eq!(g.app.db.approve(&r, &seen, live).await.unwrap(), kronborg::db::Approved::Live);
+}
+
+/// A credential changes whole or not at all. Its number, the stored secret, who changed it and how
+/// it is sent are written in one step, so nobody reads a credential of which only a part is there
+/// yet: not the database's own readers, and not a reviewer's page. A reviewer who could read one
+/// would approve calls without a credential and get calls with one.
+///
+/// The changes here take turns: an odd number stores a secret that is sent in a header named after
+/// the number, an even number removes it. So every state that is read says which change it is
+/// from, and each part of it can be held against that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_credential_is_never_seen_half_changed() {
+    let g = start().await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let (svc, rev) = registered_by(&g, &pat).await;
+    let path = format!("/services/{svc}/credential");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let header = |n: i64| json!({ "type": "header", "name": format!("X-Key-{n}") });
+
+    let changes = async {
+        for n in 1..=80 {
+            let body = if n % 2 == 1 {
+                json!({ "auth": header(n), "secret": format!("secret-{n}") })
+            } else {
+                json!({ "auth": { "type": "none" } })
+            };
+            g.api_as(&pat, "PUT", &path, body).await.ok();
+        }
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    // What the database's readers get, which is what an approval is held against.
+    let stored = async {
+        let mut read = std::collections::BTreeSet::new();
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            let c = g.app.db.credential_seen(&svc).await.unwrap().unwrap();
+            let n = c.version;
+            let noted = c.noted.as_ref().map(|x| (x.by.as_str(), x.stored));
+            let sent = json!(c.auth);
+            match n {
+                0 => assert!(c.stored.is_none() && noted.is_none() && sent == json!({ "type": "none" }), "{c:?}"),
+                n if n % 2 == 1 => {
+                    assert_eq!(noted, Some(("operator:pat", true)), "{c:?}");
+                    assert_eq!(c.stored.as_ref().map(|(_, at)| at), c.noted.as_ref().map(|x| &x.at), "{c:?}");
+                    assert_eq!(sent, header(n), "{c:?}");
+                }
+                _ => assert!(c.stored.is_none() && noted == Some(("operator:pat", false)) && sent == json!({ "type": "none" }), "{c:?}"),
+            }
+            read.insert(n);
+        }
+        read.len()
+    };
+    // What a reviewer's page gets.
+    let pages = async {
+        let mut read = std::collections::BTreeSet::new();
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            let c = page(&g, &rev).await["credential"].clone();
+            let n = c["version"].as_i64().unwrap();
+            let want = match n {
+                0 => json!([false, false, { "type": "none" }, null]),
+                n if n % 2 == 1 => json!([true, true, header(n), "operator:pat"]),
+                _ => json!([false, false, { "type": "none" }, "operator:pat"]),
+            };
+            assert_eq!(json!([c["stored"], c["sent"], c["auth"], c["by"]]), want, "{c}");
+            read.insert(n);
+        }
+        read.len()
+    };
+    let ((), stored, pages) = tokio::join!(changes, stored, pages);
+    println!("80 changes; the database was read at {stored} of them and the page at {pages}");
+    assert!(stored > 10 && pages > 10, "the readers kept up with the changes: {stored} and {pages}");
+    assert_eq!(g.app.db.credential_seen(&svc).await.unwrap().unwrap().version, 80);
 }
