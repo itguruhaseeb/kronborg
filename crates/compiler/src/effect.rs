@@ -260,7 +260,7 @@ fn duration(s: &str) -> bool {
 }
 
 /// A valid duration in words, for people: `P7D` is "7 days", `P1DT12H` is "1 day and 12 hours".
-fn spoken(s: &str) -> String {
+pub fn spoken(s: &str) -> String {
     let (date, time) = s[1..].split_once('T').unwrap_or((&s[1..], ""));
     let mut parts = Vec::new();
     for (text, units) in [

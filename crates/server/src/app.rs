@@ -89,7 +89,7 @@ pub async fn build(cfg: Config) -> anyhow::Result<(App, tokio::task::JoinHandle<
         }
         let generated = given.is_none();
         let token = given.unwrap_or_else(|| new_token("kbo"));
-        match admin::issue(&db, "bootstrap", Holder::Operator { roles: vec![Role::Admin] }, None, Some(token.clone())).await {
+        match admin::issue(&db, "bootstrap", Holder::Operator { roles: vec![Role::Admin] }, None, Some(token.clone()), None).await {
             Ok(_) if generated => {
                 eprintln!("\n  First administrator token, shown only once:\n\n      {token}\n\n  Sign in at {}\n", cfg.public_url());
             }

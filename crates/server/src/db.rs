@@ -68,6 +68,48 @@ pub struct AuditRow {
     pub hash: String,
 }
 
+/// A call that waits, or waited, for an approver.
+#[derive(Debug, Clone)]
+pub struct ApprovalRow {
+    pub id: String,
+    /// What the request is bound to: caller, server, tool definition and arguments, as one keyed digest.
+    pub binding: String,
+    pub caller: String,
+    /// `waiting`, `approved`, `refused`, `used` or `expired`.
+    pub status: String,
+    pub created_at: i64,
+    /// Until when the request waits, or a decision holds.
+    pub expires_at: i64,
+    pub decided_at: i64,
+    pub doc: String,
+    /// The arguments, sealed. Empty once the request is used, refused or expired.
+    pub sealed: String,
+}
+
+/// What came of asking for an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requested {
+    Created,
+    /// A request for the same call is there already.
+    Exists,
+    /// The caller has as many open requests as it may have.
+    Full,
+}
+
+fn approval_row(r: &AnyRow) -> anyhow::Result<ApprovalRow> {
+    Ok(ApprovalRow {
+        id: r.try_get("id")?,
+        binding: r.try_get("binding")?,
+        caller: r.try_get("caller")?,
+        status: r.try_get("status")?,
+        created_at: r.try_get("created_at")?,
+        expires_at: r.try_get("expires_at")?,
+        decided_at: r.try_get("decided_at")?,
+        doc: r.try_get("doc")?,
+        sealed: r.try_get("sealed")?,
+    })
+}
+
 /// What a revision says about who submitted it, read without its content.
 #[derive(serde::Deserialize)]
 pub struct Submitted {
@@ -127,6 +169,18 @@ impl Db {
             "CREATE TABLE IF NOT EXISTS pauses (subject TEXT PRIMARY KEY, doc TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS replicas (id TEXT PRIMARY KEY, at BIGINT NOT NULL, doc TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS credential_changes (service_id TEXT PRIMARY KEY REFERENCES services (id) ON DELETE CASCADE, n BIGINT NOT NULL)",
+            // Calls that wait for an approver. `sealed` holds the arguments and is emptied when the
+            // request is used, refused or expires. Times are seconds, because they are compared.
+            "CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, binding TEXT NOT NULL, caller TEXT NOT NULL, \
+             status TEXT NOT NULL, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, decided_at BIGINT NOT NULL, \
+             doc TEXT NOT NULL, sealed TEXT NOT NULL)",
+            // One request at a time for one call: the same caller, server, tool definition and arguments.
+            "CREATE UNIQUE INDEX IF NOT EXISTS approvals_open ON approvals (binding) WHERE status IN ('waiting', 'approved')",
+            "CREATE INDEX IF NOT EXISTS approvals_caller ON approvals (caller, status)",
+            // A row per caller that asks, taken before its open requests are counted.
+            "CREATE TABLE IF NOT EXISTS approval_callers (caller TEXT PRIMARY KEY, n BIGINT NOT NULL)",
+            // Counts decisions, so that a replica that holds a call open hears of one taken elsewhere.
+            "INSERT INTO meta (name, value) VALUES ('approvals', 0) ON CONFLICT (name) DO NOTHING",
         ];
         for q in later {
             sqlx::query(q).execute(&pool).await.context("cannot prepare the database")?;
@@ -654,22 +708,163 @@ impl Db {
         Ok(rows.iter().filter_map(|r| Some((r.try_get::<String, _>(0).ok()?, r.try_get::<Option<String>, _>(1).ok()??))).collect())
     }
 
-    /// The stored epoch and every stop in force, in one question and from one moment.
+    /// The stored epoch, every stop in force and the number of approval decisions so far, in one
+    /// question and from one moment.
     ///
-    /// Every replica asks this twice a second. It is what carries a stop from one to the others.
-    pub async fn epoch_and_pauses(&self) -> anyhow::Result<(i64, Vec<Pause>)> {
-        let q =
-            "SELECT 'epoch' AS what, CAST(value AS TEXT) AS doc FROM meta WHERE name = 'epoch' UNION ALL SELECT 'pause', doc FROM pauses";
-        let (mut epoch, mut pauses) = (None, vec![]);
+    /// Every replica asks this twice a second. It is what carries a stop from one to the others,
+    /// and what tells a replica that holds a call open that an approver has decided somewhere.
+    pub async fn epoch_and_pauses(&self) -> anyhow::Result<(i64, Vec<Pause>, i64)> {
+        let q = "SELECT name AS what, CAST(value AS TEXT) AS doc FROM meta WHERE name IN ('epoch', 'approvals') \
+                 UNION ALL SELECT 'pause', doc FROM pauses";
+        let (mut epoch, mut pauses, mut decisions) = (None, vec![], 0);
         for row in sqlx::query(q).fetch_all(&self.pool).await? {
             let text: String = row.try_get("doc")?;
-            if row.try_get::<String, _>("what")? == "epoch" {
-                epoch = Some(text.trim().parse()?);
-            } else {
-                pauses.push(serde_json::from_str(&text)?);
+            match row.try_get::<String, _>("what")?.as_str() {
+                "epoch" => epoch = Some(text.trim().parse()?),
+                "approvals" => decisions = text.trim().parse()?,
+                _ => pauses.push(serde_json::from_str(&text)?),
             }
         }
-        Ok((epoch.context("the database has no epoch")?, pauses))
+        Ok((epoch.context("the database has no epoch")?, pauses, decisions))
+    }
+
+    /// The request that stands for a call now: one that waits or is approved, or a refusal that
+    /// still holds. A request whose time is over is returned too, so that the caller can end it.
+    pub async fn approval_open(&self, binding: &str, now: i64) -> anyhow::Result<Option<ApprovalRow>> {
+        let q = "SELECT * FROM approvals WHERE binding = $1 AND (status IN ('waiting', 'approved') OR (status = 'refused' AND expires_at >= $2)) \
+                 ORDER BY created_at DESC LIMIT 1";
+        sqlx::query(q).bind(binding).bind(now).fetch_optional(&self.pool).await?.as_ref().map(approval_row).transpose()
+    }
+
+    pub async fn approval(&self, id: &str) -> anyhow::Result<Option<ApprovalRow>> {
+        sqlx::query("SELECT * FROM approvals WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(approval_row)
+            .transpose()
+    }
+
+    /// The requests that wait for a decision, oldest first.
+    pub async fn approvals_waiting(&self, now: i64) -> anyhow::Result<Vec<ApprovalRow>> {
+        let q = "SELECT * FROM approvals WHERE status = 'waiting' AND expires_at >= $1 ORDER BY created_at, id LIMIT 200";
+        sqlx::query(q).bind(now).fetch_all(&self.pool).await?.iter().map(approval_row).collect()
+    }
+
+    pub async fn approvals_waiting_count(&self, now: i64) -> anyhow::Result<i64> {
+        let q = "SELECT COUNT(*) FROM approvals WHERE status = 'waiting' AND expires_at >= $1";
+        Ok(sqlx::query(q).bind(now).fetch_one(&self.pool).await?.try_get(0)?)
+    }
+
+    /// The requests that no longer wait, the latest first.
+    pub async fn approvals_closed(&self, now: i64, limit: i64) -> anyhow::Result<Vec<ApprovalRow>> {
+        let q = "SELECT * FROM approvals WHERE status <> 'waiting' OR expires_at < $1 ORDER BY created_at DESC, id LIMIT $2";
+        sqlx::query(q).bind(now).bind(limit).fetch_all(&self.pool).await?.iter().map(approval_row).collect()
+    }
+
+    /// Stores a request, unless the caller has `most` open ones or there is one for this call.
+    ///
+    /// The caller's own row is taken first. Two requests of one caller that arrive together, on
+    /// one replica or on two, are thereby counted one after the other, and the limit holds.
+    pub async fn request_approval(&self, a: &ApprovalRow, most: i64, now: i64) -> anyhow::Result<Requested> {
+        let mut tx = self.pool.begin().await?;
+        let lock =
+            "INSERT INTO approval_callers (caller, n) VALUES ($1, 0) ON CONFLICT (caller) DO UPDATE SET n = approval_callers.n RETURNING n";
+        sqlx::query(lock).bind(&a.caller).fetch_one(&mut *tx).await?;
+        let exists = sqlx::query("SELECT 1 FROM approvals WHERE binding = $1 AND status IN ('waiting', 'approved')")
+            .bind(&a.binding)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        if exists {
+            return Ok(Requested::Exists);
+        }
+        let open: i64 =
+            sqlx::query("SELECT COUNT(*) FROM approvals WHERE caller = $1 AND status IN ('waiting', 'approved') AND expires_at >= $2")
+                .bind(&a.caller)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await?
+                .try_get(0)?;
+        if open >= most {
+            return Ok(Requested::Full);
+        }
+        let stored = sqlx::query(
+            "INSERT INTO approvals (id, binding, caller, status, created_at, expires_at, decided_at, doc, sealed) \
+             VALUES ($1, $2, $3, 'waiting', $4, $5, 0, $6, $7)",
+        )
+        .bind(&a.id)
+        .bind(&a.binding)
+        .bind(&a.caller)
+        .bind(a.created_at)
+        .bind(a.expires_at)
+        .bind(&a.doc)
+        .bind(&a.sealed)
+        .execute(&mut *tx)
+        .await;
+        match stored {
+            Ok(_) => {}
+            // Another caller's request for a call with the same binding cannot exist: the caller is part of it.
+            Err(e) if e.as_database_error().is_some_and(|d| d.is_unique_violation()) => return Ok(Requested::Exists),
+            Err(e) => return Err(e.into()),
+        }
+        tx.commit().await?;
+        Ok(Requested::Created)
+    }
+
+    /// Records an approver's decision on a request that still waits. `false` says that it no longer
+    /// did: somebody decided first, or its time was over.
+    ///
+    /// `until` is how long the decision holds: an approval has to be used by then, and a refusal
+    /// answers the same call until then. A refusal empties the stored arguments.
+    pub async fn decide_approval(&self, id: &str, approve: bool, doc: &str, now: i64, until: i64) -> anyhow::Result<bool> {
+        let q = if approve {
+            "UPDATE approvals SET status = 'approved', decided_at = $1, expires_at = $2, doc = $3 WHERE id = $4 AND status = 'waiting' AND expires_at >= $5"
+        } else {
+            "UPDATE approvals SET status = 'refused', decided_at = $1, expires_at = $2, doc = $3, sealed = '' WHERE id = $4 AND status = 'waiting' AND expires_at >= $5"
+        };
+        let mut tx = self.pool.begin().await?;
+        let decided = sqlx::query(q).bind(now).bind(until).bind(doc).bind(id).bind(now).execute(&mut *tx).await?.rows_affected() == 1;
+        if decided {
+            sqlx::query("UPDATE meta SET value = value + 1 WHERE name = 'approvals'").execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(decided)
+    }
+
+    /// Uses an approval up. `true` for exactly one of all the calls that try, on whatever replica.
+    pub async fn use_approval(&self, id: &str, now: i64) -> anyhow::Result<bool> {
+        let q = "UPDATE approvals SET status = 'used', sealed = '' WHERE id = $1 AND status = 'approved' AND expires_at >= $2";
+        Ok(sqlx::query(q).bind(id).bind(now).execute(&self.pool).await?.rows_affected() == 1)
+    }
+
+    /// Ends a request whose time is over. `true` for the one that ended it, so that it is recorded once.
+    pub async fn expire_approval(&self, id: &str, now: i64) -> anyhow::Result<bool> {
+        let q =
+            "UPDATE approvals SET status = 'expired', sealed = '' WHERE id = $1 AND status IN ('waiting', 'approved') AND expires_at < $2";
+        Ok(sqlx::query(q).bind(id).bind(now).execute(&self.pool).await?.rows_affected() == 1)
+    }
+
+    /// Requests whose time is over and that nobody has ended yet.
+    pub async fn approvals_overdue(&self, now: i64) -> anyhow::Result<Vec<ApprovalRow>> {
+        let q = "SELECT * FROM approvals WHERE status IN ('waiting', 'approved') AND expires_at < $1 ORDER BY expires_at LIMIT 100";
+        sqlx::query(q).bind(now).fetch_all(&self.pool).await?.iter().map(approval_row).collect()
+    }
+
+    /// The requests decided since `since`, whatever became of them after.
+    pub async fn approvals_decided_since(&self, since: i64) -> anyhow::Result<Vec<String>> {
+        let rows = sqlx::query("SELECT id FROM approvals WHERE decided_at >= $1").bind(since).fetch_all(&self.pool).await?;
+        rows.iter().map(|r| Ok(r.try_get(0)?)).collect()
+    }
+
+    /// Forgets requests that ended before `before`. The audit log keeps what happened to them.
+    pub async fn forget_approvals(&self, before: i64) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM approvals WHERE status IN ('used', 'refused', 'expired') AND expires_at < $1")
+            .bind(before)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Every stop that is in force.

@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod agent_page;
 pub mod app;
+pub mod approvals;
 pub mod audit;
 pub mod auth;
 pub mod call;

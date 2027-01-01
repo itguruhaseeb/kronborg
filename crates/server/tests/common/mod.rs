@@ -1,11 +1,17 @@
 //! Starts a real gateway and a real upstream on local ports.
 #![allow(dead_code)]
 
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+use axum::{Json, Router, routing::get};
 use clap::Parser;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::Jwk};
 use kronborg::demo::{self, Demo};
 use kronborg::state::App;
 use kronborg::{app, config::Config};
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 pub const ADMIN: &str = "kbo_test-administrator-token-0123456789abcdef";
 pub const MODERN: &str = "2026-07-28";
@@ -137,7 +143,9 @@ impl Gateway {
         let (svc, rev) = self.register().await;
         self.approve(&rev).await.ok();
         let (con, key) = self.consumer("bot").await;
-        let mut s = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }],
+        // The person at the client confirms, as on every server from before 0.2. The tests of the
+        // approvals inbox name another setting.
+        let mut s = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "confirm_by": "client",
                             "access": [{ "subject": format!("consumer:{con}"), "max_risk": "destructive" }] });
         for (k, v) in server.as_object().unwrap() {
             s[k] = v.clone();
@@ -234,4 +242,54 @@ pub async fn flush(app: &App) {
 
 pub fn text(result: &Value) -> &str {
     result["content"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()
+}
+
+// ---------- Sign-in ----------
+
+pub struct Issuer {
+    pub url: String,
+    pub key: jsonwebtoken::EncodingKey,
+    /// How often the keys were asked for, and how long the issuer takes to answer, in milliseconds.
+    pub asked: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub slow: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// An OpenID Connect issuer with a key made for this test run.
+pub async fn issuer() -> Issuer {
+    let der = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &aws_lc_rs::rand::SystemRandom::new()).unwrap();
+    let key = EncodingKey::from_ec_der(der.as_ref());
+    let mut jwk = Jwk::from_encoding_key(&key, Algorithm::ES256).unwrap();
+    jwk.common.key_id = Some("k1".into());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let meta = Arc::new(json!({ "issuer": url, "jwks_uri": format!("{url}/keys") }));
+    let (asked, slow) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (a, w) = (asked.clone(), slow.clone());
+    let keys = move || async move {
+        a.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(w.load(Ordering::SeqCst))).await;
+        Json(json!({ "keys": [jwk] }))
+    };
+    let r = Router::new()
+        .route("/.well-known/openid-configuration", get(move || async move { Json((*meta).clone()) }))
+        .route("/keys", get(keys));
+    tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+    Issuer { url, key, asked, slow }
+}
+
+impl Issuer {
+    pub fn token(&self, change: Value) -> String {
+        self.signed("k1", change)
+    }
+    /// A token that says it was signed with the key `kid`.
+    pub fn signed(&self, kid: &str, change: Value) -> String {
+        let now = chrono::Utc::now().timestamp();
+        let mut c = json!({ "iss": self.url, "sub": "alice", "exp": now + 300, "nbf": now - 5, "scope": "openid mcp:tools", "groups": ["support"] });
+        for (k, v) in change.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        let mut h = Header::new(Algorithm::ES256);
+        h.kid = Some(kid.into());
+        encode(&h, &c, &self.key).unwrap()
+    }
 }

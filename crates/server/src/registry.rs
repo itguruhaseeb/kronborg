@@ -649,6 +649,10 @@ pub async fn background(app: App) {
             let _ = app.db.report(&app.replica, now, &json!({ "at_upstream": mine }).to_string()).await;
             reported = !mine.is_empty();
         }
+        // Requests that nobody decided in time are ended, by whichever replica gets to them first.
+        if n.is_multiple_of(5) {
+            crate::approvals::sweep(&app, n.is_multiple_of(3600)).await;
+        }
         if n.is_multiple_of(60) {
             let _ = app.db.forget_replicas(now - 300).await;
             app.limiter.sweep(now);

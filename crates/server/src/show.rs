@@ -9,7 +9,9 @@
 //! place. Characters that a person cannot see, or that reorder text on a screen, are written as
 //! escapes.
 
-use kronborg_compiler::analyze::reveal;
+use crate::redact::Redactor;
+use kronborg_compiler::DataClass;
+use kronborg_compiler::analyze::{classify, reveal};
 use serde_json::Value;
 
 /// Characters of one value before it is shortened.
@@ -42,6 +44,11 @@ impl Shown {
 
 struct Line {
     text: String,
+    /// The two halves of `text`: the value's name and the value.
+    label: String,
+    value: String,
+    /// The server's masking would cover this value, or its name.
+    sensitive: bool,
     shortened: bool,
     /// The tool's definition names this value.
     declared: bool,
@@ -108,6 +115,18 @@ struct At<'a> {
     name: String,
     /// The parts of the definition that describe this place. Empty where it names no such place.
     schemas: Vec<&'a Value>,
+    /// A name on the way here says that what is under it is sensitive, or is itself such data.
+    sensitive: bool,
+}
+
+/// What holds for every value of one call.
+struct Call<'a> {
+    /// The tool's definition of its arguments.
+    root: &'a Value,
+    /// The classes of data that the server masks. Values of these are marked, not changed.
+    classes: &'a [DataClass],
+    /// Nothing is shortened.
+    whole: bool,
 }
 
 enum Step<'s> {
@@ -140,12 +159,18 @@ fn below<'a>(root: &'a Value, schemas: &[&'a Value], step: &Step<'_>) -> Vec<&'a
     out
 }
 
-fn leaf(at: At<'_>, v: &Value) -> Line {
-    let (name, mut shortened) = named(&at.path);
+fn leaf(call: &Call<'_>, at: At<'_>, v: &Value) -> Line {
+    let (name, mut shortened) = if call.whole { (at.path.clone(), false) } else { named(&at.path) };
+    let sensitive = at.sensitive || {
+        // Asked of the value alone, as the masking of a result would look at it.
+        let mut red = Redactor::new(call.classes);
+        red.value(&mut v.clone());
+        !red.hits.is_empty()
+    };
     let (value, what) = match v {
         Value::String(s) => {
             let n = s.chars().count();
-            let text = if n > VALUE {
+            let text = if n > VALUE && !call.whole {
                 shortened = true;
                 let (a, b, between) = ends(s, HEAD, TAIL);
                 format!("{} [{} characters not shown] {} ({} characters in all)", quoted(&a), count(between), quoted(&b), count(n))
@@ -168,6 +193,9 @@ fn leaf(at: At<'_>, v: &Value) -> Line {
     };
     Line {
         text: format!("{name}: {value}"),
+        label: name,
+        value,
+        sensitive,
         shortened,
         declared: !at.schemas.is_empty(),
         path: at.path,
@@ -178,31 +206,40 @@ fn leaf(at: At<'_>, v: &Value) -> Line {
     }
 }
 
-fn flatten<'a>(root: &'a Value, v: &Value, at: At<'a>, out: &mut Vec<Line>) {
+fn flatten<'a>(call: &Call<'a>, v: &Value, at: At<'a>, out: &mut Vec<Line>) {
     match v {
         Value::Object(m) if !m.is_empty() => {
             for (k, x) in m {
                 let name = key(k);
                 let path = if at.path.is_empty() { name.clone() } else { format!("{}.{name}", at.path) };
                 let place = if at.in_list { at.place.clone() } else { at.path.clone() };
-                let schemas = below(root, &at.schemas, &Step::Key(k));
-                flatten(root, x, At { path, place, in_list: at.in_list, name, schemas }, out);
+                let schemas = below(call.root, &at.schemas, &Step::Key(k));
+                // As the masking of a result reads a name: it can say what is under it, and it can be data itself.
+                let sensitive = at.sensitive || classify(k).is_some_and(|c| call.classes.contains(&c)) || {
+                    let mut red = Redactor::new(call.classes);
+                    red.text(k);
+                    !red.hits.is_empty()
+                };
+                flatten(call, x, At { path, place, in_list: at.in_list, name, schemas, sensitive }, out);
             }
         }
         Value::Array(a) if !a.is_empty() => {
             // Everything in a list, however deep, is counted under the outermost list.
             let place = if at.in_list { at.place.clone() } else { at.path.clone() };
             for (i, x) in a.iter().enumerate() {
-                let schemas = below(root, &at.schemas, &Step::Index(i));
-                flatten(
-                    root,
-                    x,
-                    At { path: format!("{}[{i}]", at.path), place: place.clone(), in_list: true, name: String::new(), schemas },
-                    out,
-                );
+                let schemas = below(call.root, &at.schemas, &Step::Index(i));
+                let here = At {
+                    path: format!("{}[{i}]", at.path),
+                    place: place.clone(),
+                    in_list: true,
+                    name: String::new(),
+                    schemas,
+                    sensitive: at.sensitive,
+                };
+                flatten(call, x, here, out);
             }
         }
-        other => out.push(leaf(at, other)),
+        other => out.push(leaf(call, at, other)),
     }
 }
 
@@ -256,37 +293,58 @@ fn unshown(left: &[&Line], shown: &[&Line]) -> String {
     out.join("\n")
 }
 
-/// The arguments of a call, for a person to read. `schema` is the tool's definition of them.
-pub fn arguments(args: &Value, schema: &Value) -> Shown {
+/// Every value of a call as a line, in the call's own order.
+fn lines(args: &Value, schema: &Value, classes: &[DataClass], whole: bool) -> Vec<Line> {
     let mut lines = vec![];
     if args.as_object().is_none_or(|m| !m.is_empty()) {
-        let top = At { path: String::new(), place: String::new(), in_list: false, name: String::new(), schemas: vec![schema] };
-        flatten(schema, args, top, &mut lines);
+        let call = Call { root: schema, classes, whole };
+        let top =
+            At { path: String::new(), place: String::new(), in_list: false, name: String::new(), schemas: vec![schema], sensitive: false };
+        flatten(&call, args, top, &mut lines);
     }
+    lines
+}
+
+fn size(l: &Line) -> usize {
+    l.text.chars().count() + 1
+}
+
+/// Whether every line fits as it is.
+fn fits(lines: &[Line]) -> bool {
+    lines.iter().map(size).sum::<usize>() <= TOTAL && lines.iter().all(|l| !l.shortened)
+}
+
+/// Sorts the lines of a call that is too large to show whole, and says how many of them fit.
+///
+/// What the tool's definition names comes first, so that a call cannot bury it under values of its
+/// own invention. Among those, single fields come before the items of lists, which a call can make
+/// as long as it likes. Then short before long: a long value must not cost a short one its place.
+fn select(lines: &mut [Line]) -> usize {
+    lines.sort_by_key(|l| (!l.declared, l.in_list, size(l)));
+    let (mut used, mut shown) = (0, 0);
+    for l in lines.iter() {
+        if used + size(l) > TOTAL {
+            break;
+        }
+        used += size(l);
+        shown += 1;
+    }
+    shown
+}
+
+/// The arguments of a call, for a person to read. `schema` is the tool's definition of them.
+pub fn arguments(args: &Value, schema: &Value) -> Shown {
+    let mut lines = lines(args, schema, &[], false);
     let values = lines.len();
     if values == 0 {
         return Shown { text: "(no arguments)".into(), values, shortened: 0, left_out: 0 };
     }
-    let size = |l: &Line| l.text.chars().count() + 1;
-    let fits = lines.iter().map(size).sum::<usize>() <= TOTAL;
-    if fits && lines.iter().all(|l| !l.shortened) {
+    if fits(&lines) {
         let text = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
         return Shown { text, values, shortened: 0, left_out: 0 };
     }
-    // Too much to show whole. What the tool's definition names comes first, so that a call cannot
-    // bury it under values of its own invention. Among those, single fields come before the items
-    // of lists, which a call can make as long as it likes. Then short before long: a long value
-    // must not cost a short one its place.
-    lines.sort_by_key(|l| (!l.declared, l.in_list, size(l)));
-    let (mut used, mut shown, mut left) = (0, vec![], vec![]);
-    for l in &lines {
-        if left.is_empty() && used + size(l) <= TOTAL {
-            used += size(l);
-            shown.push(l);
-        } else {
-            left.push(l);
-        }
-    }
+    let n = select(&mut lines);
+    let (shown, left): (Vec<&Line>, Vec<&Line>) = (lines[..n].iter().collect(), lines[n..].iter().collect());
     let shortened = shown.iter().filter(|l| l.shortened).count();
     let mut parts = vec![];
     if shortened > 0 {
@@ -308,6 +366,47 @@ pub fn arguments(args: &Value, schema: &Value) -> Shown {
         text.push_str(&unshown(&left, &shown));
     }
     Shown { text, values, shortened, left_out: left.len() }
+}
+
+/// One value of a call on an approver's page.
+#[derive(Debug, serde::Serialize)]
+pub struct PageLine {
+    pub name: String,
+    /// As JSON writes it, with hidden characters written as escapes.
+    pub value: String,
+    /// A part of the value is left out here, and the value says how much.
+    pub shortened: bool,
+    /// The server's masking covers this value, so the page hides it until it is asked for.
+    pub sensitive: bool,
+}
+
+/// The arguments of a call on an approver's page.
+#[derive(Debug, serde::Serialize)]
+pub struct Page {
+    pub lines: Vec<PageLine>,
+    /// All values of the call.
+    pub values: usize,
+    pub shortened: usize,
+    /// Values with no line here, named in `not_shown`.
+    pub left_out: usize,
+    pub not_shown: String,
+}
+
+/// The arguments of a call for an approver: the values of `classes` marked, and with `whole` every
+/// value complete and in the call's own order. Without it, what `arguments` would show.
+pub fn page(args: &Value, schema: &Value, classes: &[DataClass], whole: bool) -> Page {
+    let mut lines = lines(args, schema, classes, whole);
+    let values = lines.len();
+    let n = if whole || fits(&lines) { values } else { select(&mut lines) };
+    let not_shown = {
+        let (shown, left): (Vec<&Line>, Vec<&Line>) = (lines[..n].iter().collect(), lines[n..].iter().collect());
+        if left.is_empty() { String::new() } else { unshown(&left, &shown) }
+    };
+    lines.truncate(n);
+    let shortened = lines.iter().filter(|l| l.shortened).count();
+    let lines =
+        lines.into_iter().map(|l| PageLine { name: l.label, value: l.value, shortened: l.shortened, sensitive: l.sensitive }).collect();
+    Page { lines, values, shortened, left_out: values - n, not_shown }
 }
 
 /// A name or title from a definition, on one line and with nothing hidden.

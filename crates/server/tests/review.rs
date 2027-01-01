@@ -101,7 +101,7 @@ fn with_preview(value: &str) -> Value {
 }
 async fn publish(g: &Gateway, svc: &str) -> String {
     let (con, key) = g.consumer("bot").await;
-    g.api("POST", "/servers", json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "access": [{ "subject": format!("consumer:{con}"), "max_risk": "destructive" }] })).await.ok();
+    g.api("POST", "/servers", json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "confirm_by": "client", "access": [{ "subject": format!("consumer:{con}"), "max_risk": "destructive" }] })).await.ok();
     key
 }
 

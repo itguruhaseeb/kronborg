@@ -53,6 +53,13 @@ pub struct Inner {
     pub replica: String,
     /// Model providers, routes and budgets. Reloaded with the rest of the configuration.
     pub models: crate::models::Models,
+    /// The approval requests decided lately, on whatever replica. A call that is held open for
+    /// one waits on this, and uses no database connection while it does.
+    pub decided: watch::Sender<Arc<HashSet<String>>>,
+    /// The count of decisions that `decided` was last read at.
+    decisions: std::sync::atomic::AtomicI64,
+    /// Calls held open for an approver right now, by caller.
+    held: DashMap<String, usize>,
 }
 
 #[derive(Clone)]
@@ -440,6 +447,21 @@ struct Refused {
     more: u64,
 }
 
+/// A call that is held open for an approver. Dropping it says that it no longer is.
+pub struct Held<'a>(&'a App, String);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.metrics.approvals_held.dec();
+        if let dashmap::mapref::entry::Entry::Occupied(mut e) = self.0.held.entry(std::mem::take(&mut self.1)) {
+            *e.get_mut() -= 1;
+            if *e.get() == 0 {
+                e.remove();
+            }
+        }
+    }
+}
+
 /// A call that is at an upstream. Dropping it says that it is back.
 pub struct AtUpstream(Arc<std::sync::atomic::AtomicI64>);
 
@@ -477,6 +499,10 @@ impl App {
             refused: DashMap::new(),
             replica: new_id("rep"),
             models: crate::models::Models::start(&db, &keys).await?,
+            decided: watch::Sender::new(Arc::default()),
+            // Not a count that the database can have, so the first pass reads what was decided lately.
+            decisions: std::sync::atomic::AtomicI64::new(-1),
+            held: DashMap::new(),
             config,
             db,
             keys,
@@ -507,6 +533,15 @@ impl App {
         caller.subjects.iter().filter(named).any(|s| pauses.contains_key(s)).then_some(Stopped::Caller)
     }
 
+    /// The stop on a caller that is known by name only, as a stored request names it.
+    pub fn stopped_by_name(&self, subject: &str) -> Option<Stopped> {
+        let pauses = self.pauses.borrow();
+        if pauses.contains_key(Pause::EVERYTHING) {
+            return Some(Stopped::Everything);
+        }
+        pauses.keys().any(|k| crate::auth::same_person(k, subject)).then_some(Stopped::Caller)
+    }
+
     /// Takes the stops as they are stored. Whoever waits on them hears of a change.
     fn take_stops(&self, stored: Vec<Pause>) {
         let next: HashMap<String, Pause> = stored.into_iter().map(|p| (p.subject.clone(), p)).collect();
@@ -529,8 +564,24 @@ impl App {
         let mut confirmed = self.reload.lock().await;
         // A question this small is answered at once or not at all. Without a limit, a connection
         // that has gone silent would hold every later pass up behind this one.
-        let asked = tokio::time::timeout(std::time::Duration::from_secs(5), self.db.epoch_and_pauses());
-        let (epoch, stops) = asked.await.map_err(|_| anyhow::anyhow!("the database did not answer within 5 seconds"))??;
+        let ask = || async {
+            let asked = tokio::time::timeout(std::time::Duration::from_secs(5), self.db.epoch_and_pauses());
+            asked.await.map_err(|_| anyhow::anyhow!("the database did not answer within 5 seconds"))?
+        };
+        let (mut epoch, mut stops, decisions) = ask().await?;
+        // An approver decided somewhere. Whoever holds a call open for that request hears of it
+        // at the end of this pass, and the stops and the configuration are read once more after
+        // the decisions were: a call goes on under the rules that held when it was approved, or
+        // newer ones, never older ones. A stop that an operator set before the approval holds.
+        let mut heard = None;
+        if self.decisions.load(std::sync::atomic::Ordering::Relaxed) != decisions {
+            let lately = chrono::Utc::now().timestamp() - crate::approvals::DECIDED_LATELY;
+            // If this fails, the count stays as it was, and the next pass asks again.
+            if let Ok(ids) = self.db.approvals_decided_since(lately).await {
+                heard = Some(ids);
+                (epoch, stops, _) = ask().await?;
+            }
+        }
         self.take_stops(stops);
         if epoch != self.snap().epoch {
             // A replica that runs an earlier version may be what changed the configuration.
@@ -541,6 +592,10 @@ impl App {
             self.metrics.config_epoch.set(epoch);
             self.snapshot.store(Arc::new(next));
             self.changed.send_replace(epoch);
+        }
+        if let Some(ids) = heard {
+            self.decisions.store(decisions, std::sync::atomic::Ordering::Relaxed);
+            self.decided.send_replace(Arc::new(ids.into_iter().collect()));
         }
         *confirmed = Instant::now();
         let was_stale = self.stale();
@@ -605,6 +660,33 @@ impl App {
                 detail,
             });
         }
+    }
+
+    /// Says on this replica that an approver decided a request, so that a call held open for it
+    /// goes on at once. The other replicas learn of it from the database within half a second.
+    pub fn note_decided(&self, id: &str) {
+        self.decided.send_modify(|now| {
+            let mut next = (**now).clone();
+            next.insert(id.to_string());
+            *now = Arc::new(next);
+        });
+    }
+
+    /// Holds a call open for an approver, unless this caller has `most` held open here already.
+    /// A call that is not held is answered at once, and asks again later.
+    pub fn hold(&self, caller: &str, most: usize) -> Option<Held<'_>> {
+        let mut n = self.held.entry(caller.to_string()).or_insert(0);
+        if *n >= most {
+            return None;
+        }
+        *n += 1;
+        self.metrics.approvals_held.inc();
+        Some(Held(self, caller.to_string()))
+    }
+
+    /// How many calls this replica holds open for approvers.
+    pub fn held_open(&self) -> usize {
+        self.held.iter().map(|e| *e.value()).sum()
     }
 
     /// Counts a call as being at an upstream until the returned guard is dropped.

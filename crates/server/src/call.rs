@@ -1,6 +1,8 @@
 //! The path of one tool call: grant, limits, validation, confirmation, upstream, redaction, audit.
 
+use crate::approvals::{self, Look, Waited};
 use crate::audit::{Event, Slot};
+use crate::domain::ConfirmBy;
 use crate::limits::Verdict;
 use crate::redact::{Redactor, class_name};
 use crate::show::{self, Shown};
@@ -107,6 +109,27 @@ impl Recorder<'_> {
         let _ = self.event("paused");
         self.slot = None;
         Outcome::Result(body)
+    }
+
+    /// Records that the call starts to wait for an approver, and gives its place in the log back.
+    ///
+    /// A call can wait for a minute, and there can be many of them. A place in the log that was
+    /// kept for all that time would be missing for the calls that do run. So a call that waits
+    /// has this record now, and a second one if it goes on, from a place it asks for then.
+    fn wait(&mut self, outcome: &str) {
+        let Some(slot) = self.slot.take() else { return };
+        let kept = self.detail.clone();
+        slot.fill(self.event(outcome));
+        self.detail = kept;
+        self.start = Instant::now();
+    }
+
+    /// Takes a place in the log again, for a call that goes on after waiting.
+    async fn go_on(&mut self) -> bool {
+        if self.slot.is_none() {
+            self.slot = self.app.audit.reserve().await.ok();
+        }
+        self.slot.is_some()
     }
 
     async fn finish(mut self, outcome: &str) -> Result<(), &'static str> {
@@ -272,29 +295,124 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     if preview {
         rec.detail["preview"] = true.into();
     }
+    // The tool that runs. After a wait for an approver it is the one served then, which has to be
+    // the one the approval was given for.
+    let mut tool = tool.clone();
     if rq.server.server.confirm_at.is_some_and(|c| tool.tool.risk >= c) && !grant.skip_confirmation && !preview {
-        match confirm(app, &rq.server.server.slug, rq.caller, tool, &args, rq.input_responses, rq.request_state, now).await {
-            Confirmed::Yes => rec.detail["confirmed"] = true.into(),
-            Confirmed::Declined => stop!("declined", "The person declined this call. Do not retry it without asking them."),
-            Confirmed::Rejected(why) => stop!("confirmation_rejected", why),
-            Confirmed::Ask(state) if rq.modern && rq.can_elicit => {
-                let shown = show::arguments(&args, &tool.tool.input_schema);
-                if !shown.complete() {
-                    // The record says when a person decided on less than the whole call.
-                    rec.detail["shown"] = json!({ "values": shown.values, "shortened": shown.shortened, "left_out": shown.left_out });
+        // Who is asked: the person at the client, or an approver. A caller without an identity
+        // cannot ask an approver, so where the server would let the client ask, it does.
+        let by = rq.server.server.confirm_by;
+        let client_can = rq.modern && rq.can_elicit;
+        let inbox = match by {
+            ConfirmBy::Client => false,
+            ConfirmBy::Inbox => true,
+            ConfirmBy::ClientOrInbox => !client_can && approvals::can_ask(rq.caller),
+        };
+        if inbox && !approvals::can_ask(rq.caller) {
+            stop!("confirmation_unavailable", "This tool needs an approver's yes, and a caller without an identity cannot ask for one.");
+        }
+        if inbox {
+            let wait = std::time::Duration::from_secs(u64::from(rq.server.server.approval_wait_seconds.min(60)));
+            let until = tokio::time::Instant::now() + wait;
+            // Subscribed before the first look, so that no decision falls between a look and a wait.
+            let mut heard = app.decided.subscribe();
+            let mut rounds = 0;
+            let granted = loop {
+                rounds += 1;
+                match approvals::look(app, rq.server, rq.caller, &tool, &args, &rec.detail).await {
+                    Look::Run(g) => break g,
+                    Look::Refused { id, note } => {
+                        rec.detail["approval"] = json!({ "id": id });
+                        return rec.done("approval_refused", approvals::refused(&id, &note)).await;
+                    }
+                    Look::Full => stop!(
+                        "approval_inbox_full",
+                        format!(
+                            "{} of your calls are waiting for an approver already, which is the most that may. \
+                             Wait until one of them is decided or expires.",
+                            approvals::OPEN_PER_CALLER
+                        )
+                    ),
+                    Look::TooLarge(n) => stop!(
+                        "approval_too_large",
+                        format!(
+                            "This call needs an approver, and its arguments are too large to put before a person: \
+                             {n} bytes, where {} is the most.",
+                            approvals::MAX_ARGUMENT_BYTES
+                        )
+                    ),
+                    Look::Unavailable => stop!("approval_unavailable", "The gateway cannot ask an approver right now. Try again shortly."),
+                    Look::Waiting { id, expires_at, created } => {
+                        rec.detail["approval"] = json!({ "id": id });
+                        rec.wait(if created { "approval_requested" } else { "waiting_for_approval" });
+                        let waited =
+                            if rounds > 4 { Waited::NotYet } else { approvals::wait(app, rq.caller, &id, until, &mut heard).await };
+                        // A decision and a stop can arrive together, and then the stop holds: the
+                        // approval is not used up. A replica that no longer knows whether it is
+                        // current does not go on either, as it would take no new call.
+                        let waited = match waited {
+                            Waited::Decided => match app.stopped(rq.caller) {
+                                Some(stop) => Waited::Stopped(stop),
+                                None if app.stale() => Waited::NotYet,
+                                None => Waited::Decided,
+                            },
+                            other => other,
+                        };
+                        match waited {
+                            Waited::NotYet => return Outcome::Result(approvals::waiting(&id, expires_at)),
+                            Waited::Decided | Waited::Stopped(_) if !rec.go_on().await => {
+                                return Outcome::Unavailable("The audit log is unavailable, so calls are paused.");
+                            }
+                            Waited::Decided => {}
+                            Waited::Stopped(stop) => {
+                                rec.detail["stopped"] = stop.scope().into();
+                                stop!("paused", stop.message())
+                            }
+                        }
+                    }
                 }
-                let _ = rec.finish("confirmation_requested").await;
-                return Outcome::Result(ask(tool, &shown, &state));
+            };
+            rec.detail["confirmed"] = true.into();
+            rec.detail["approval"] = json!({ "id": granted.id, "by": granted.by, "by_key_issuer": granted.by_key_issuer });
+            // The call may have waited. What it was approved for has to be what is served now: the
+            // same definition, on a server that still lets this caller use it.
+            let snap = app.snap();
+            let now_served = snap.servers.get(&rq.server.server.slug);
+            let same = now_served
+                .and_then(|s| s.tools.get(rq.name).filter(|t| s.grant(rq.caller, &t.name, t.tool.risk).is_some()))
+                .filter(|t| t.tool.hash == tool.tool.hash && t.digest == tool.digest);
+            match same {
+                Some(t) => tool = t.clone(),
+                None => stop!(
+                    "approval_outdated",
+                    "The tool or your access to it changed while this call waited for its approval, so it was not run. \
+                     Call again if it is still needed."
+                ),
             }
-            Confirmed::Ask(_) if rq.modern => {
-                let _ = rec.finish("confirmation_unavailable").await;
-                return Outcome::NeedsElicitation;
+        } else {
+            match confirm(app, &rq.server.server.slug, rq.caller, &tool, &args, rq.input_responses, rq.request_state, now).await {
+                Confirmed::Yes => rec.detail["confirmed"] = true.into(),
+                Confirmed::Declined => stop!("declined", "The person declined this call. Do not retry it without asking them."),
+                Confirmed::Rejected(why) => stop!("confirmation_rejected", why),
+                Confirmed::Ask(state) if client_can => {
+                    let shown = show::arguments(&args, &tool.tool.input_schema);
+                    if !shown.complete() {
+                        // The record says when a person decided on less than the whole call.
+                        rec.detail["shown"] = json!({ "values": shown.values, "shortened": shown.shortened, "left_out": shown.left_out });
+                    }
+                    let _ = rec.finish("confirmation_requested").await;
+                    return Outcome::Result(ask(&tool, &shown, &state));
+                }
+                Confirmed::Ask(_) if rq.modern => {
+                    let _ = rec.finish("confirmation_unavailable").await;
+                    return Outcome::NeedsElicitation;
+                }
+                Confirmed::Ask(_) => stop!(
+                    "confirmation_unavailable",
+                    "This tool needs a person to confirm each call, and this client's protocol version cannot ask. \
+                     Use a client that supports MCP 2026-07-28 elicitation, or ask an administrator to exempt this caller."
+                ),
             }
-            Confirmed::Ask(_) => stop!(
-                "confirmation_unavailable",
-                "This tool needs a person to confirm each call, and this client's protocol version cannot ask. \
-                 Use a client that supports MCP 2026-07-28 elicitation, or ask an administrator to exempt this caller."
-            ),
         }
     }
 

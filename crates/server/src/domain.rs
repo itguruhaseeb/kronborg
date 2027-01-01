@@ -431,6 +431,23 @@ fn default_confirm() -> Option<Risk> {
 fn default_redact() -> Vec<DataClass> {
     vec![DataClass::Credential, DataClass::Financial]
 }
+fn default_wait() -> u32 {
+    20
+}
+
+/// Who is asked before a call that needs a person's yes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmBy {
+    /// The person at the agent's own client, through the protocol's form. What 0.1 did, and what a
+    /// server stored by 0.1 keeps doing.
+    #[default]
+    Client,
+    /// An approver in the console. The caller never decides about its own call.
+    Inbox,
+    /// The client if it can show the form, and the inbox if it cannot.
+    ClientOrInbox,
+}
 
 /// A published MCP endpoint at `/mcp/<slug>`. With no access rules, nobody can use it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -455,6 +472,13 @@ pub struct Server {
     /// Ask a person before running tools at or above this risk. Null never asks.
     #[serde(default = "default_confirm")]
     pub confirm_at: Option<Risk>,
+    /// Who that person is: the one at the client, or an approver in the console.
+    #[serde(default)]
+    pub confirm_by: ConfirmBy,
+    /// How long a call is held open for an approver's decision before the agent is told to ask
+    /// again, in seconds. 0 answers at once.
+    #[serde(default = "default_wait")]
+    pub approval_wait_seconds: u32,
     /// Data classes masked in responses.
     #[serde(default = "default_redact")]
     pub redact: Vec<DataClass>,
@@ -592,6 +616,10 @@ pub struct Credential {
     #[serde(default)]
     pub revoked_at: Option<String>,
     pub created_at: String,
+    /// The operator who issued it. Nobody approves the calls of an agent whose key they issued
+    /// while two-person review is on. Keys from before 0.2 do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_by: Option<String>,
 }
 
 impl Credential {

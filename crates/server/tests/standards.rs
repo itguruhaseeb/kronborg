@@ -127,7 +127,7 @@ async fn a_reviewer_can_accept_a_declaration() {
     g.api(
         "POST",
         "/servers",
-        json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }],
+        json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "confirm_by": "client",
                 "access": [{ "subject": format!("consumer:{con}"), "max_risk": "destructive" }] }),
     )
     .await
@@ -186,7 +186,7 @@ async fn an_undo_that_the_agent_cannot_call_does_not_count() {
     let svc = reviewed(&g, &["cancelOrder"]).await;
     let (con, key) = g.consumer("bot").await;
     let access = json!([{ "subject": format!("consumer:{con}"), "max_risk": "destructive" }]);
-    let server = |slug: &str, members: Value, access: &Value| json!({ "slug": slug, "name": slug, "members": members, "access": access });
+    let server = |slug: &str, members: Value, access: &Value| json!({ "slug": slug, "name": slug, "members": members, "access": access, "confirm_by": "client" });
 
     // Both halves on the server: cancelling is reversible.
     g.api("POST", "/servers", server("all", json!([{ "service_id": svc }]), &access)).await.ok();

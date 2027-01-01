@@ -79,6 +79,22 @@ pub struct Config {
     #[arg(long, env = "KRONBORG_MAX_CONFIG_AGE", default_value_t = 60)]
     pub max_config_age: u64,
 
+    /// Seconds an approval request waits for a decision before it expires. From 60 to 86400.
+    #[arg(long, env = "KRONBORG_APPROVAL_EXPIRY", default_value_t = 3600)]
+    pub approval_expiry: u64,
+
+    /// Where a notice goes when a call starts to wait for an approver. Empty sends none.
+    #[arg(long, env = "KRONBORG_APPROVAL_WEBHOOK_URL", hide_env_values = true)]
+    pub approval_webhook_url: Option<String>,
+
+    /// `generic` for signed JSON, or `slack` for a Slack incoming webhook.
+    #[arg(long, env = "KRONBORG_APPROVAL_WEBHOOK_FORMAT", default_value = "generic")]
+    pub approval_webhook_format: String,
+
+    /// Signs `generic` notices, so that the receiver knows they are from this gateway. At least 16 characters.
+    #[arg(long, env = "KRONBORG_APPROVAL_WEBHOOK_SECRET", hide_env_values = true)]
+    pub approval_webhook_secret: Option<String>,
+
     /// Wait for the audit record to be committed before returning a tool result.
     #[arg(long, env = "KRONBORG_AUDIT_SYNC", default_value_t = false)]
     pub audit_sync: bool,
@@ -178,7 +194,28 @@ impl Config {
         {
             return Err(format!("KRONBORG_OIDC_OPERATOR_ISSUER: {named} is not among KRONBORG_OIDC_ISSUERS"));
         }
+        if !(60..=86_400).contains(&self.approval_expiry) {
+            return Err("KRONBORG_APPROVAL_EXPIRY must be between 60 and 86400 seconds".into());
+        }
+        if self.approval_webhook().is_some() {
+            let secret = self.approval_webhook_secret.as_deref().map(str::trim).unwrap_or_default();
+            match self.approval_webhook_format.trim() {
+                "slack" => {}
+                "generic" if secret.chars().count() >= 16 => {}
+                "generic" => {
+                    return Err("KRONBORG_APPROVAL_WEBHOOK_SECRET must have at least 16 characters: it signs each notice, \
+                                and the receiver cannot tell a notice from a forgery without it"
+                        .into());
+                }
+                other => return Err(format!("KRONBORG_APPROVAL_WEBHOOK_FORMAT: {other} is neither generic nor slack")),
+            }
+        }
         Ok(())
+    }
+
+    /// Where notices about waiting approvals go, if anywhere.
+    pub fn approval_webhook(&self) -> Option<&str> {
+        self.approval_webhook_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
     }
 }
 
@@ -215,5 +252,26 @@ mod tests {
         let odd = with(&["--oidc-issuers", "https://a.example/#x,https://b.example"]);
         assert_eq!((odd.issuers().collect::<Vec<_>>(), odd.unusable_issuers().count()), (vec!["https://b.example"], 1));
         assert_eq!(with(&[]).operator_issuer(), None);
+    }
+
+    #[test]
+    fn approvals_have_limits() {
+        let with = |args: &[&str]| Cli::parse_from([&["x"], args].concat()).config;
+        assert_eq!((with(&[]).approval_expiry, with(&[]).approval_webhook(), with(&[]).check()), (3600, None, Ok(())));
+        for ok in ["60", "86400"] {
+            assert_eq!(with(&["--approval-expiry", ok]).check(), Ok(()));
+        }
+        for bad in ["59", "86401"] {
+            assert!(with(&["--approval-expiry", bad]).check().is_err(), "{bad}");
+        }
+        // A notice that nobody can check is not sent: the generic form needs a secret to sign with.
+        let hook = ["--approval-webhook-url", "https://hooks.example/kronborg"];
+        assert!(with(&hook).check().is_err());
+        assert!(with(&[&hook[..], &["--approval-webhook-secret", "too-short"]].concat()).check().is_err());
+        let signed = with(&[&hook[..], &["--approval-webhook-secret", "sixteen-or-more-characters"]].concat());
+        assert_eq!((signed.check(), signed.approval_webhook()), (Ok(()), Some("https://hooks.example/kronborg")));
+        assert_eq!(with(&[&hook[..], &["--approval-webhook-format", "slack"]].concat()).check(), Ok(()));
+        assert!(with(&[&hook[..], &["--approval-webhook-format", "teams"]].concat()).check().is_err());
+        assert_eq!(with(&["--approval-webhook-url", " "]).approval_webhook(), None);
     }
 }

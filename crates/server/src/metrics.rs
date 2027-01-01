@@ -15,6 +15,10 @@ pub struct Metrics {
     pub model_requests: IntCounterVec,
     pub model_tokens: IntCounterVec,
     pub model_first_byte_seconds: HistogramVec,
+    pub approvals: IntCounterVec,
+    pub approvals_waiting: IntGauge,
+    pub approvals_held: IntGauge,
+    pub approval_notices: IntCounterVec,
 }
 
 const BUCKETS: &[f64] = &[0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
@@ -61,6 +65,14 @@ impl Metrics {
                 "kronborg_model_first_byte_seconds",
                 "Time until a provider began to answer, from the moment the request was read.",
                 &["route"],
+            ),
+            approvals: counter("kronborg_approvals_total", "Approval requests by what happened to them on this replica.", &["event"]),
+            approvals_waiting: gauge("kronborg_approvals_waiting", "Calls that wait for an approver."),
+            approvals_held: gauge("kronborg_approvals_held", "Calls this replica holds open for an approver's decision."),
+            approval_notices: counter(
+                "kronborg_approval_notices_total",
+                "Notices about waiting approvals, by whether they were delivered.",
+                &["outcome"],
             ),
             registry,
         }

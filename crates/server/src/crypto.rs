@@ -72,6 +72,11 @@ impl Keys {
     }
 }
 
+/// HMAC-SHA256 of `data` under a secret that a receiver shares, as hex.
+pub fn sign(secret: &str, data: &[u8]) -> String {
+    hex(&hmac(secret.as_bytes(), data))
+}
+
 /// A fresh credential. Tokens carry 256 random bits, so a fast hash is enough to store them.
 pub fn new_token(prefix: &str) -> String {
     format!("{prefix}_{}", URL_SAFE_NO_PAD.encode(random_bytes::<32>()))

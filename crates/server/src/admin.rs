@@ -19,9 +19,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
-pub struct ApiError(StatusCode, String);
+pub struct ApiError(pub StatusCode, pub String);
 
-type Api<T = Json<Value>> = Result<T, ApiError>;
+pub type Api<T = Json<Value>> = Result<T, ApiError>;
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -45,13 +45,13 @@ impl From<audit::AuditUnavailable> for ApiError {
     }
 }
 
-fn bad(m: impl Into<String>) -> ApiError {
+pub(crate) fn bad(m: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, m.into())
 }
-fn missing(what: &str) -> ApiError {
+pub(crate) fn missing(what: &str) -> ApiError {
     ApiError(StatusCode::NOT_FOUND, format!("No such {what}."))
 }
-fn conflict(m: impl Into<String>) -> ApiError {
+pub(crate) fn conflict(m: impl Into<String>) -> ApiError {
     ApiError(StatusCode::CONFLICT, m.into())
 }
 
@@ -96,7 +96,7 @@ impl FromRequestParts<App> for Operator {
     }
 }
 
-fn need(op: &Operator, role: Role) -> Result<(), ApiError> {
+pub(crate) fn need(op: &Operator, role: Role) -> Result<(), ApiError> {
     if op.has(role) {
         return Ok(());
     }
@@ -150,6 +150,7 @@ pub fn router() -> Router<App> {
         .route("/credentials/{id}", delete(revoke))
         .route("/audit", get(read_audit))
         .route("/audit/verify", get(verify_audit))
+        .merge(crate::approvals::router())
         .fallback(|| async { missing("endpoint") })
 }
 
@@ -1070,6 +1071,9 @@ async fn check_server(app: &App, s: &Server, old: Option<&Server>) -> Result<(),
     if !s.prefix_names && s.members.len() > 1 {
         return Err(bad("Tool names need the service prefix when a server offers more than one service."));
     }
+    if s.approval_wait_seconds > 60 {
+        return Err(bad("A call can be held open for an approver for up to 60 seconds. Use 0 to answer at once."));
+    }
     for m in &s.members {
         if app.db.get::<Service>(Table::Services, &m.service_id).await?.is_none() {
             return Err(bad(format!("There is no service with the id {}.", m.service_id)));
@@ -1113,7 +1117,13 @@ fn server_from(mut body: Value) -> Result<Server, ApiError> {
 
 async fn create_server(State(app): State<App>, op: Operator, Json(body): Json<Value>) -> Api<Response> {
     need(&op, Role::Admin)?;
+    // A new server asks an approver where the client cannot ask its user. One that is stored
+    // without the setting, by an earlier version, keeps asking the client only.
+    let names_who_confirms = body.get("confirm_by").is_some();
     let mut s = server_from(body)?;
+    if !names_who_confirms {
+        s.confirm_by = ConfirmBy::ClientOrInbox;
+    }
     check_server(&app, &s, None).await?;
     (s.id, s.created_at) = (new_id("srv"), now());
     app.db.put(Table::Servers, &s.id, &s.slug, &s).await?;
@@ -1163,9 +1173,17 @@ async fn get_server(State(app): State<App>, _op: Operator, Path(id): Path<String
 
 async fn put_server(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(body): Json<Value>) -> Api {
     need(&op, Role::Admin)?;
+    // A client of 0.1 sends a server back without the settings it does not know. They stay as they are.
+    let (names_who_confirms, names_the_wait) = (body.get("confirm_by").is_some(), body.get("approval_wait_seconds").is_some());
     let mut s = server_from(body)?;
     let old = find_server(&app, &id).await?;
     (s.id, s.created_at) = (old.id.clone(), old.created_at.clone());
+    if !names_who_confirms {
+        s.confirm_by = old.confirm_by;
+    }
+    if !names_the_wait {
+        s.approval_wait_seconds = old.approval_wait_seconds;
+    }
     check_server(&app, &s, Some(&old)).await?;
     app.db.put(Table::Servers, &s.id, &s.slug, &s).await?;
     app.commit().await?;
@@ -1227,7 +1245,7 @@ impl Agents {
             .iter()
             .filter(|(_, k)| matches!(&k.holder, Holder::Consumer { consumer_id } if *consumer_id == c.id))
             .map(|(_, k)| {
-                json!({ "id": k.id, "name": k.name, "hint": k.hint, "created_at": k.created_at,
+                json!({ "id": k.id, "name": k.name, "hint": k.hint, "created_at": k.created_at, "issued_by": k.issued_by,
                         "expires_at": k.expires_at, "revoked_at": k.revoked_at, "active": k.active() })
             })
             .collect();
@@ -1459,6 +1477,8 @@ async fn stop_state(State(app): State<App>, _op: Operator) -> Api {
         "paused": stops.iter().filter(|p| p.subject != Pause::EVERYTHING).count(),
         "at_upstream": busy,
         "current": !app.stale(),
+        // What waits for an approver, for the mark beside the page's name.
+        "approvals_waiting": app.db.approvals_waiting_count(chrono::Utc::now().timestamp()).await?,
     })))
 }
 
@@ -1508,6 +1528,7 @@ pub async fn issue(
     holder: Holder,
     expires_at: Option<String>,
     token: Option<String>,
+    issued_by: Option<String>,
 ) -> anyhow::Result<(Credential, String)> {
     let prefix = if matches!(holder, Holder::Operator { .. }) { "kbo" } else { "kbk" };
     let token = token.unwrap_or_else(|| new_token(prefix));
@@ -1519,6 +1540,7 @@ pub async fn issue(
         expires_at,
         revoked_at: None,
         created_at: now(),
+        issued_by,
     };
     app_db.insert_credential(&token_hash(&token), &c).await?;
     Ok((c, token))
@@ -1534,7 +1556,9 @@ struct NewKey {
 async fn create_key(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<NewKey>) -> Api<Response> {
     need(&op, Role::Admin)?;
     let c = find_consumer(&app, &id).await?;
-    let (k, token) = issue(&app.db, b.name.trim(), Holder::Consumer { consumer_id: c.id }, expiry(b.expires_days)?, None).await?;
+    let (k, token) =
+        issue(&app.db, b.name.trim(), Holder::Consumer { consumer_id: c.id }, expiry(b.expires_days)?, None, Some(op.label.clone()))
+            .await?;
     app.commit().await?;
     log(&app, &op, "key.create", &c.slug, json!({ "key": k.id, "expires_at": k.expires_at })).await?;
     Ok((StatusCode::CREATED, Json(json!({ "key": k, "token": token }))).into_response())
@@ -1575,7 +1599,8 @@ async fn create_operator(State(app): State<App>, op: Operator, Json(b): Json<New
     if taken {
         return Err(conflict("An operator with that name exists or existed. Choose another name."));
     }
-    let (c, token) = issue(&app.db, name, Holder::Operator { roles: b.roles }, expiry(b.expires_days)?, None).await?;
+    let (c, token) =
+        issue(&app.db, name, Holder::Operator { roles: b.roles }, expiry(b.expires_days)?, None, Some(op.label.clone())).await?;
     app.commit().await?;
     // The API and the audit log name every role in one list. That the database keeps the roles of
     // later versions apart, for the sake of earlier replicas, is not theirs to show.

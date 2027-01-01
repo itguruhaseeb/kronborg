@@ -106,7 +106,8 @@ fn elicits() -> Value {
 #[tokio::test]
 async fn destructive_calls_need_a_single_use_confirmation() {
     let g = start().await;
-    let (_, key) = g.ready(json!({})).await;
+    // The person at the client is asked, as on every server from before 0.2.
+    let (_, key) = g.ready(json!({ "confirm_by": "client" })).await;
     let exists = || g.demo.with(|d| d.orders.contains_key(&1001));
     let name = "shop_deleteOrder";
 
@@ -160,7 +161,7 @@ async fn destructive_calls_need_a_single_use_confirmation() {
 #[tokio::test]
 async fn exempt_callers_skip_confirmation_and_legacy_clients_get_an_explanation() {
     let g = start().await;
-    let (_, key) = g.ready(json!({})).await;
+    let (_, key) = g.ready(json!({ "confirm_by": "client" })).await;
     let legacy =
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "shop_deleteOrder", "arguments": { "id": 1004 } } });
     let r = g.send("ops", &key, &[("mcp-protocol-version", "2025-11-25")], legacy.to_string()).await.ok();
@@ -256,7 +257,7 @@ async fn upstream_trouble_is_contained() {
 #[tokio::test]
 async fn search_mode_shows_two_tools_and_applies_the_same_rules() {
     let g = start().await;
-    let (_, key) = g.ready(json!({ "mode": "search" })).await;
+    let (_, key) = g.ready(json!({ "mode": "search", "confirm_by": "client" })).await;
     assert_eq!(g.tools(&key).await, ["search_tools", "call_tool"]);
     let r = g.call(&key, "search_tools", json!({ "query": "give the money back for an order", "limit": 2 })).await;
     let r2 = g.call(&key, "search_tools", json!({ "query": "refund" })).await;

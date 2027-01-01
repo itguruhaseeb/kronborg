@@ -1,62 +1,10 @@
 mod common;
-use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-use axum::{Json, Router, routing::get};
 use common::*;
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::Jwk};
 use kronborg::db::Table;
 use kronborg::domain::{AccessRule, Server};
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-
-struct Issuer {
-    url: String,
-    key: EncodingKey,
-    /// How often the keys were asked for, and how long the issuer takes to answer, in milliseconds.
-    asked: Arc<AtomicU64>,
-    slow: Arc<AtomicU64>,
-}
-
-/// An OpenID Connect issuer with a key made for this test run.
-async fn issuer() -> Issuer {
-    let der = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &aws_lc_rs::rand::SystemRandom::new()).unwrap();
-    let key = EncodingKey::from_ec_der(der.as_ref());
-    let mut jwk = Jwk::from_encoding_key(&key, Algorithm::ES256).unwrap();
-    jwk.common.key_id = Some("k1".into());
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    let meta = Arc::new(json!({ "issuer": url, "jwks_uri": format!("{url}/keys") }));
-    let (asked, slow) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    let (a, w) = (asked.clone(), slow.clone());
-    let keys = move || async move {
-        a.fetch_add(1, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(w.load(Ordering::SeqCst))).await;
-        Json(json!({ "keys": [jwk] }))
-    };
-    let r = Router::new()
-        .route("/.well-known/openid-configuration", get(move || async move { Json((*meta).clone()) }))
-        .route("/keys", get(keys));
-    tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
-    Issuer { url, key, asked, slow }
-}
-
-impl Issuer {
-    fn token(&self, change: Value) -> String {
-        self.signed("k1", change)
-    }
-    /// A token that says it was signed with the key `kid`.
-    fn signed(&self, kid: &str, change: Value) -> String {
-        let now = chrono::Utc::now().timestamp();
-        let mut c = json!({ "iss": self.url, "sub": "alice", "exp": now + 300, "nbf": now - 5, "scope": "openid mcp:tools", "groups": ["support"] });
-        for (k, v) in change.as_object().unwrap() {
-            c[k] = v.clone();
-        }
-        let mut h = Header::new(Algorithm::ES256);
-        h.kid = Some(kid.into());
-        encode(&h, &c, &self.key).unwrap()
-    }
-}
 
 /// Gives the server "ops" these access rules through the management API: read, changed, sent back.
 async fn rules(g: &Gateway, subjects: &[&str]) -> Reply {
