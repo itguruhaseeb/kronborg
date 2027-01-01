@@ -53,6 +53,25 @@ async function look(page, where, kind, stopped = false) {
         }
       }
     }
+    if (!phone) {
+      // In a wider window a table has room, and a name in it that is broken in the middle of a word was
+      // given too little of it. An address is long and may break where it has to.
+      const broken = new Set();
+      for (const cell of document.querySelectorAll("main :is(td, th)")) {
+        const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+        for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+          if (n.parentElement.closest("pre") || n.data.includes("://")) continue;
+          for (const m of n.data.matchAll(/[^\s\-/]+/g)) {
+            const r = document.createRange();
+            r.setStart(n, m.index);
+            r.setEnd(n, m.index + m[0].length);
+            const lines = new Set([...r.getClientRects()].filter((b) => b.width > 0).map((b) => Math.round(b.top)));
+            if (lines.size > 1) broken.add(m[0]);
+          }
+        }
+      }
+      if (broken.size) out.push(`in a table, broken in the middle of a word: ${[...broken].slice(0, 4).join(", ")}`);
+    }
     // A phone's browser widens its window to fit a page that is too wide, so the screen is the measure.
     const width = Math.min(innerWidth, screen.width);
     const wide = document.documentElement.scrollWidth - width;

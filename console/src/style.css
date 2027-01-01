@@ -164,7 +164,7 @@ legend { margin-bottom: 0.4rem; }
 .tiles b.small { font-size: 1.15rem; line-height: 1.4; padding-block: 0.3em; letter-spacing: 0; }
 td.step { min-width: 13rem; }
 /* A cell that begins with a name keeps room for one of ordinary length, so that it does not break in the middle. */
-td.named { min-width: 13rem; }
+td.named { min-width: 14rem; }
 /* The steps of a run have seven columns. In a window of a small laptop they do not fit side by side:
    "What" was squeezed to a word a line. There a step takes two lines, its facts in columns and under
    them what it was. Every row has the same columns. Narrower than that, a table is a list of blocks. */
@@ -192,6 +192,24 @@ td.date { white-space: nowrap; }
   table.runs :is(th, td.nowrap, td.date) { white-space: normal; }
   table.runs th:last-child, table.runs td:last-child:empty { display: none; }
   table.runs td:last-child { grid-column: 1 / -1; border-top: 0; padding: 0 1.1rem 0.6rem; }
+
+  /* The audit log has six columns, and two of them hold names that are not to be broken. Here a record
+     takes two lines: when, who, what and how it ended in columns, and under what was done, what it was done to. */
+  table.audit > * > tr:not(.open) { display: grid; grid-template-columns: 13rem minmax(0, 1fr) minmax(0, 1.2fr) 11rem 6.4rem; }
+  table.audit > tbody > tr.open, table.audit > tbody > tr.open > td { display: block; }
+  table.audit :is(th, td) { min-width: 0; padding-left: 0.5rem; padding-right: 0.5rem; }
+  table.audit :is(th, td):first-child { padding-left: 1.1rem; }
+  table.audit :is(th, td):last-child { padding-right: 1.1rem; }
+  table.audit td.nowrap { white-space: normal; }
+  table.audit th:nth-child(4), table.audit tr:not(.open) > td:nth-child(4):empty { display: none; }
+  table.audit tr:not(.open) > td:nth-child(4) { grid-column: 3 / -1; grid-row: 2; border-top: 0; padding-top: 0; color: var(--soft); }
+  table.audit tr:not(.open) > td:nth-child(4)::before { content: "To"; content: "To" / ""; margin-right: 0.5rem; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 0.82rem; font-weight: 550; }
+  table.audit tr.open pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+/* Narrower than that, the time of a record stands under its date, which leaves the names their room. */
+@media (min-width: 1001px) and (max-width: 1179px) {
+  table.audit > * > tr:not(.open) { grid-template-columns: 8.4rem minmax(0, 1fr) minmax(0, 1.2fr) 11rem 6.4rem; }
+  table.audit > tbody > tr:not(.open) > td:first-child { grid-row: 1 / span 2; }
 }
 .shares { gap: 0.9rem; }
 .share .bar { display: block; height: 6px; margin-top: 0.35rem; border-radius: 3px; background: var(--wash); max-width: 28rem; overflow: hidden; }

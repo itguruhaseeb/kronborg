@@ -175,7 +175,7 @@ export function Audit({ search = "" }: { search?: string }) {
           </p>
         )}
         <div className="scroll">
-          <table>
+          <table className="audit">
             <thead>
               <tr>
                 <th>Time</th>
