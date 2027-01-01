@@ -9,6 +9,7 @@ pub mod auth;
 pub mod call;
 pub mod codeflow;
 pub mod config;
+pub mod connections;
 pub mod console;
 pub mod crypto;
 pub mod db;

@@ -2,6 +2,7 @@
 
 use crate::approvals::{self, Look, Waited};
 use crate::audit::{Event, Slot};
+use crate::connections;
 use crate::domain::ConfirmBy;
 use crate::limits::Verdict;
 use crate::redact::{Redactor, class_name};
@@ -22,6 +23,8 @@ pub struct Request<'a> {
     pub args: Map<String, Value>,
     /// Whether the client can show a confirmation form.
     pub can_elicit: bool,
+    /// Whether the client can ask the person to open an address in their browser (elicitation in URL mode).
+    pub can_open: bool,
     /// Whether the protocol version has multi round-trip requests at all.
     pub modern: bool,
     pub input_responses: Option<&'a Value>,
@@ -292,18 +295,56 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
         stop!("invalid_arguments", format!("The arguments do not match the tool's schema:\n- {}", problems.join("\n- ")));
     }
 
+    // What a caller is told who has no account connected at the tool's service. A person is told
+    // where to connect one, as a question where the client can open an address for them and as a
+    // normal result otherwise. An agent's key cannot connect anything: an administrator does that.
+    macro_rules! unconnected {
+        ($service:expr, $owner:expr) => {{
+            let (svc, owner): (&crate::domain::Service, &str) = ($service, $owner);
+            if rq.caller.person.is_none() {
+                stop!("no_person", connections::agent_unconnected(svc));
+            }
+            let answered = rq.input_responses.and_then(|r| r.get(connections::CONNECT_KEY)).and_then(|a| a["action"].as_str());
+            match answered {
+                Some("decline" | "cancel") => {
+                    rec.detail["identity"]["asked"] = "declined".into();
+                    stop!("connection_needed", connections::declined(svc));
+                }
+                // Asked once. A client that comes back and still has no account gets the plain words.
+                None if rq.modern && rq.can_open => {
+                    rec.detail["identity"]["asked"] = "url".into();
+                    return rec.done("connection_needed", connections::ask(app, svc, owner)).await;
+                }
+                _ => return rec.done("connection_needed", connections::needed(app, svc, owner)).await,
+            }
+        }};
+    }
+
     // A service where the API sees each caller as themselves is called for a person who signed in
-    // at the issuer it names. Asked here, before anybody is asked to approve: a call that cannot be
-    // sent needs no approval.
+    // at the issuer it names, or with the account that this caller connected. Asked here, before
+    // anybody is asked to approve: a call that cannot be sent needs no approval.
+    let owner = connections::owner_of(rq.caller);
+    let whom = upstream::Whom { person: rq.caller.person.as_ref(), owner: owner.as_deref() };
     if let Some(identity) = &tool.service.service.identity {
         rec.detail["identity"] = json!({ "mode": identity.mode() });
-        match upstream::callable_as(identity, rq.caller.person.as_ref()) {
-            Ok(()) => {
-                let p = rq.caller.person.as_ref().expect("a person was found");
+        if let Err(e) = upstream::callable_as(identity, whom) {
+            stop!(e.code(), e.to_string())
+        }
+        match &rq.caller.person {
+            Some(p) => {
                 rec.detail["identity"]["issuer"] = p.issuer.as_str().into();
                 rec.detail["identity"]["subject"] = p.subject.as_str().into();
             }
-            Err(e) => stop!(e.code(), e.to_string()),
+            // An account that was connected for the agent itself.
+            None => rec.detail["identity"]["agent"] = true.into(),
+        }
+        if connections::settings(Some(identity)).is_some() {
+            let owner = owner.as_deref().expect("a caller that is somebody was found");
+            match connections::exists(app, &tool.service.service.id, owner).await {
+                Ok(true) => {}
+                Ok(false) => unconnected!(&tool.service.service, owner),
+                Err(e) => stop!(e.code(), e.to_string()),
+            }
         }
     }
 
@@ -467,7 +508,7 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     let at_upstream = app.at_upstream(&rq.caller.label);
     let args = args.as_object().cloned().unwrap_or_default();
     let sent = tokio::select! {
-        r = upstream::call(app, &tool.service, &tool.tool, &args, &traceparent, rq.caller.person.as_ref()) => r,
+        r = upstream::call(app, &tool.service, &tool.tool, &args, &traceparent, whom) => r,
         stop = app.until_stopped(rq.caller) => {
             // The call is at the upstream, which may have acted on it or may yet. What it answers
             // is not passed on, and the record says that the call had left.
@@ -480,6 +521,11 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     drop(at_upstream);
     let reply = match sent {
         Ok(r) => r,
+        // The account was there when the call was checked and is gone now: it ended while the call
+        // waited, or its token could not be renewed.
+        Err(upstream::UpstreamError::ConnectionNeeded) => {
+            unconnected!(&tool.service.service, owner.as_deref().unwrap_or_default())
+        }
         Err(e) => {
             if let upstream::UpstreamError::Unreachable(why) = &e {
                 rec.detail["cause"] = why.as_str().into();

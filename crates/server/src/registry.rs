@@ -667,6 +667,10 @@ pub async fn background(app: App) {
         if n.is_multiple_of(3600) {
             crate::signin::sweep(&app).await;
         }
+        // Accounts that nobody used for long, and those of a service that is gone.
+        if n == 1 || n.is_multiple_of(3600) {
+            crate::connections::sweep(&app).await;
+        }
         if n.is_multiple_of(60) {
             let _ = app.db.forget_replicas(now - 300).await;
             app.limiter.sweep(now);

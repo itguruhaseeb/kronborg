@@ -417,6 +417,7 @@ impl Ctx<'_> {
         let elicitation = meta(&format!("{META}clientCapabilities")).and_then(|c| c.get("elicitation"));
         // An empty object means form mode, for compatibility. URL mode alone cannot show a form.
         let can_elicit = elicitation.and_then(Value::as_object).is_some_and(|e| e.is_empty() || e.contains_key("form"));
+        let can_open = elicitation.and_then(Value::as_object).is_some_and(|e| e.contains_key("url"));
         let client = meta(&format!("{META}clientInfo"))
             .and_then(|c| Some(format!("{} {}", c.get("name")?.as_str()?, c.get("version")?.as_str()?)))
             .or_else(|| headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(String::from))
@@ -430,6 +431,7 @@ impl Ctx<'_> {
                 name: &name,
                 args,
                 can_elicit,
+                can_open,
                 modern: self.modern,
                 input_responses: self.params.get("inputResponses"),
                 request_state: self.params.get("requestState").and_then(Value::as_str),

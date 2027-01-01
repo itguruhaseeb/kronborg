@@ -191,7 +191,9 @@ async fn callback(State(app): State<App>, headers: HeaderMap, Query(q): Query<Ha
     let subject = claims["sub"].as_str().unwrap_or_default().to_string();
     let label = crate::auth::user_label(&app.config, &issuer, &subject);
     let roles = crate::auth::roles_of(&app.config, &claims);
-    if roles.is_empty() {
+    // A person without a console role is let in only while a service lets people connect their own
+    // account. They reach their own connections and nothing else (`member`).
+    if roles.is_empty() && !crate::connections::offered(&app).await {
         record(
             &app,
             &label,
@@ -353,8 +355,13 @@ async fn renew(app: &App, row: &SessionRow) -> Result<SessionRow, ApiError> {
     }
     let roles = crate::auth::roles_of(&app.config, &claims);
     let before: Vec<Role> = serde_json::from_str(&row.roles).unwrap_or_default();
-    if roles.is_empty() {
-        end(app, row, "none of the person's groups gives a console role any more").await;
+    if roles.is_empty() && !crate::connections::offered(app).await {
+        let why = if before.is_empty() {
+            "no service lets people connect an account any more, and the person has no console role"
+        } else {
+            "none of the person's groups gives a console role any more"
+        };
+        end(app, row, why).await;
         return Err(unauthorized("Your account no longer has a role in this console."));
     }
     let sealed = tokens.refresh_token.map(|t| app.keys.seal("session-refresh", t.as_bytes())).unwrap_or_else(|| row.refresh.clone());
@@ -402,12 +409,16 @@ pub async fn person(app: &App, headers: &HeaderMap) -> Option<Identity> {
     session(app, headers).await.ok().flatten()
 }
 
-/// The operator that a request's session stands for. `Ok(None)` where the request carries no session cookie.
+/// The person that a request's session stands for, with or without a console role. `Ok(None)`
+/// where the request carries no session cookie.
 ///
 /// A request that changes something must also show that the console sent it: it repeats the
 /// session's own value in a header, which a page of another site cannot read, and if the browser
 /// names an origin it must be the gateway's.
-pub async fn operator(app: &App, method: &Method, headers: &HeaderMap) -> Result<Option<Operator>, ApiError> {
+///
+/// A person without a role is signed in only to connect their own accounts (`connections`).
+/// Everything else in the console asks for an `Operator`, which they are not.
+pub async fn member(app: &App, method: &Method, headers: &HeaderMap) -> Result<Option<Identity>, ApiError> {
     let Some(who) = session(app, headers).await? else { return Ok(None) };
     if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         let sent = headers.get("x-kronborg-console").and_then(|v| v.to_str().ok()).unwrap_or_default();
@@ -418,6 +429,13 @@ pub async fn operator(app: &App, method: &Method, headers: &HeaderMap) -> Result
             return Err(ApiError(StatusCode::FORBIDDEN, "This request did not come from the console.".into()));
         }
     }
+    Ok(Some(who))
+}
+
+/// The operator that a request's session stands for. `Ok(None)` where the request carries no session cookie.
+/// A person who is signed in and has no console role is refused here, whatever they ask for.
+pub async fn operator(app: &App, method: &Method, headers: &HeaderMap) -> Result<Option<Operator>, ApiError> {
+    let Some(who) = member(app, method, headers).await? else { return Ok(None) };
     if who.roles.is_empty() {
         return Err(ApiError(StatusCode::FORBIDDEN, "Your account has no role in this console.".into()));
     }

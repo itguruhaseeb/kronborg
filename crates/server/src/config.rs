@@ -149,6 +149,11 @@ pub struct Config {
     #[arg(long, env = "KRONBORG_SESSION_HOURS", default_value_t = 12, value_parser = clap::value_parser!(u32).range(1..=168))]
     pub session_hours: u32,
 
+    /// Days after which an account that a person connected at an API is disconnected when no call used it. 0 keeps it until
+    /// the person or an administrator ends it.
+    #[arg(long, env = "KRONBORG_CONNECTION_IDLE_DAYS", default_value_t = 90, value_parser = clap::value_parser!(u32).range(0..=3650))]
+    pub connection_idle_days: u32,
+
     /// Scope an access token must carry to use model routes. Agent keys need none.
     #[arg(long, env = "KRONBORG_OIDC_MODEL_SCOPE", default_value = "models:use")]
     pub oidc_model_scope: String,

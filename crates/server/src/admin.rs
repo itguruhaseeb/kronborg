@@ -119,6 +119,7 @@ pub fn router() -> Router<App> {
         .merge(crate::models::admin_router())
         .merge(crate::runs::router())
         .merge(crate::agent_page::router())
+        .merge(crate::connections::router())
         .route("/session", post(sign_in).delete(sign_out))
         .route("/me", get(me))
         .route("/overview", get(overview))
@@ -198,17 +199,31 @@ async fn sign_out(State(app): State<App>, headers: HeaderMap) -> Response {
     r
 }
 
-async fn me(State(app): State<App>, headers: HeaderMap, op: Operator) -> Json<Value> {
+async fn me(State(app): State<App>, headers: HeaderMap, op: Result<Operator, ApiError>) -> Result<Json<Value>, ApiError> {
+    let op = match op {
+        Ok(op) => op,
+        // A person who signed in and has no console role. They are told who they are and nothing
+        // about the gateway, and the console shows them their own connections and nothing else.
+        Err(refused) => {
+            return match crate::signin::member(&app, &Method::GET, &headers).await {
+                Ok(Some(who)) if who.roles.is_empty() => Ok(Json(json!({
+                    "label": who.label, "roles": [], "member": true, "version": env!("CARGO_PKG_VERSION"),
+                    "through_provider": true, "console": who.csrf, "name": Some(who.name.as_str()).filter(|n| !n.is_empty()),
+                }))),
+                _ => Err(refused),
+            };
+        }
+    };
     // What the console repeats in a header of its changing requests. A token sign-in has none, and any value does.
     // And what the provider calls the person, which the console shows beside the name that everything goes by.
     let person = if op.through_provider { crate::signin::person(&app, &headers).await } else { None };
     let (console, name) = (person.as_ref().map(|p| p.csrf.as_str()), person.as_ref().map(|p| p.name.as_str()).filter(|n| !n.is_empty()));
-    Json(json!({
+    Ok(Json(json!({
         "label": op.label, "roles": op.roles, "version": env!("CARGO_PKG_VERSION"),
         "through_provider": op.through_provider, "console": console, "name": name,
         "public_url": app.config.public_url(), "two_person_review": app.config.two_person_review,
         "issuers": app.config.issuers().collect::<Vec<_>>(), "operator_issuer": app.config.operator_issuer(),
-    }))
+    })))
 }
 
 /// Why the gateway itself stopped a call or a model request, as one word that the API and the console
@@ -218,7 +233,9 @@ pub fn stopped_because(outcome: &str) -> Option<&'static str> {
         "paused" => "paused",
         "denied" | "unknown_tool" | "unknown_model" | "blocked" | "approval_by_key_issuer" | "key_revoked" => "rule",
         "declined" | "approval_refused" => "person",
-        "confirmation_requested" | "confirmation_unavailable" | "approval_requested" | "waiting_for_approval" => "asked",
+        "confirmation_requested" | "confirmation_unavailable" | "approval_requested" | "waiting_for_approval" | "connection_needed" => {
+            "asked"
+        }
         "rate_limited" | "quota_exceeded" | "too_many" | "approval_inbox_full" => "limit",
         "budget_exceeded" => "budget",
         "invalid_arguments"
@@ -536,13 +553,13 @@ async fn check_identity(
             }
             let issuer = issuer.trim().to_string();
             if issuer.chars().count() > 300 || issuer.chars().any(char::is_control) {
-                return Err(bad("Issuer: it is the identifier that the API's authorization server names itself by, an address of up to 300 characters."));
+                return Err(bad(
+                    "Issuer: it is the identifier that the API's authorization server names itself by, an address of up to 300 characters.",
+                ));
             }
             if !crate::signin::offered(app) {
-                return Err(bad(
-                    "People connect their account on a page of the console, so they have to be able to sign in there. \
-                     Set up sign-in through your identity provider first (KRONBORG_OIDC_ISSUERS and KRONBORG_OIDC_CLIENT_ID).",
-                ));
+                return Err(bad("People connect their account on a page of the console, so they have to be able to sign in there. \
+                     Set up sign-in through your identity provider first (KRONBORG_OIDC_ISSUERS and KRONBORG_OIDC_CLIENT_ID)."));
             }
             return Ok(Some(UpstreamIdentity::Known(PerCaller::UserConnection {
                 authorization_url: parsed.to_string(),
@@ -923,6 +940,11 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     s.auth = b.auth;
     // The change told the other replicas already. This one loads it before it answers.
     app.refresh().await?;
+    // Accounts that people connected under the settings that were just replaced were given to
+    // another client or for other access. They end here, and everybody connects again.
+    if crate::connections::settings(s.identity.as_ref()).is_some() && json!(s.identity) != json!(identity) {
+        crate::connections::end_all(&app, &s.id, &op.label, "the way this service connects accounts was changed").await;
+    }
     // The secret itself is never logged.
     let was = before.map(|(o, _)| o);
     let mut detail = json!({ "auth": s.auth, "origin": origin(&target.base_url), "replaced": replaces, "origin_before": was });

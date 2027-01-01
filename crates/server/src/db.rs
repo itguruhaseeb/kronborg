@@ -1476,7 +1476,11 @@ pub struct ConnectionRow {
 impl std::fmt::Debug for ConnectionRow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Sealed or not, the tokens are never printed.
-        f.debug_struct("ConnectionRow").field("id", &self.id).field("service", &self.service).field("owner", &self.owner).finish_non_exhaustive()
+        f.debug_struct("ConnectionRow")
+            .field("id", &self.id)
+            .field("service", &self.service)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1515,7 +1519,13 @@ impl Db {
     }
 
     pub async fn connection_by_id(&self, id: &str) -> anyhow::Result<Option<ConnectionRow>> {
-        sqlx::query("SELECT * FROM connections WHERE id = $1").bind(id).fetch_optional(&self.pool).await?.as_ref().map(connection_row).transpose()
+        sqlx::query("SELECT * FROM connections WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(connection_row)
+            .transpose()
     }
 
     /// Every connection of one owner.
@@ -1527,7 +1537,12 @@ impl Db {
     /// The connections at one service, or all of them, the newest first. At most 1,000.
     pub async fn connections(&self, service: Option<&str>) -> anyhow::Result<Vec<ConnectionRow>> {
         let rows = match service {
-            Some(s) => sqlx::query("SELECT * FROM connections WHERE service = $1 ORDER BY created_at DESC LIMIT 1000").bind(s).fetch_all(&self.pool).await?,
+            Some(s) => {
+                sqlx::query("SELECT * FROM connections WHERE service = $1 ORDER BY created_at DESC LIMIT 1000")
+                    .bind(s)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
             None => sqlx::query("SELECT * FROM connections ORDER BY created_at DESC LIMIT 1000").fetch_all(&self.pool).await?,
         };
         rows.iter().map(connection_row).collect()
@@ -1548,26 +1563,40 @@ impl Db {
     /// Stores what a renewal brought, and gives the renewal up. `claim` is what `connection_claim` was given as `until`:
     /// a replica that held the answer for longer than its claim lasted writes nothing.
     pub async fn connection_renewed(&self, id: &str, access: &str, refresh: &str, expires_at: i64, claim: i64) -> anyhow::Result<bool> {
-        let q = "UPDATE connections SET access = $1, refresh = $2, expires_at = $3, renewing_until = 0 WHERE id = $4 AND renewing_until = $5";
+        let q =
+            "UPDATE connections SET access = $1, refresh = $2, expires_at = $3, renewing_until = 0 WHERE id = $4 AND renewing_until = $5";
         Ok(sqlx::query(q).bind(access).bind(refresh).bind(expires_at).bind(id).bind(claim).execute(&self.pool).await?.rows_affected() == 1)
     }
 
     /// Gives up a renewal that brought nothing. Another replica's claim is left alone.
     pub async fn connection_unclaim(&self, id: &str, claim: i64) -> anyhow::Result<()> {
-        sqlx::query("UPDATE connections SET renewing_until = 0 WHERE id = $1 AND renewing_until = $2").bind(id).bind(claim).execute(&self.pool).await?;
+        sqlx::query("UPDATE connections SET renewing_until = 0 WHERE id = $1 AND renewing_until = $2")
+            .bind(id)
+            .bind(claim)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
     /// Notes that a connection was used, once an hour at most, so that a busy caller writes nothing more.
     pub async fn connection_used(&self, id: &str, now: i64) -> anyhow::Result<()> {
-        sqlx::query("UPDATE connections SET used_at = $1 WHERE id = $2 AND used_at < $3").bind(now).bind(id).bind(now - 3600).execute(&self.pool).await?;
+        sqlx::query("UPDATE connections SET used_at = $1 WHERE id = $2 AND used_at < $3")
+            .bind(now)
+            .bind(id)
+            .bind(now - 3600)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
     /// Marks the access token as over, after the API refused it, so that the next call renews it first.
     /// Only while the token is the one that was refused: another replica may have renewed it since.
     pub async fn connection_refused(&self, id: &str, access: &str) -> anyhow::Result<()> {
-        sqlx::query("UPDATE connections SET expires_at = 1 WHERE id = $1 AND access = $2").bind(id).bind(access).execute(&self.pool).await?;
+        sqlx::query("UPDATE connections SET expires_at = 1 WHERE id = $1 AND access = $2")
+            .bind(id)
+            .bind(access)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 }

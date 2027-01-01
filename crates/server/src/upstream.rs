@@ -108,6 +108,10 @@ pub enum UpstreamError {
         "The call was not sent, because the identity provider that signs you in at this service could not be asked ({0}). Try again shortly."
     )]
     IdentityUnavailable(String),
+    /// The service is called with an account that the caller connects, and none is connected.
+    /// The caller is told where to connect one; these words are for a record only.
+    #[error("No account is connected for this caller at this service, so the call was not sent.")]
+    ConnectionNeeded,
 }
 
 impl UpstreamError {
@@ -123,6 +127,7 @@ impl UpstreamError {
             Self::NoPerson => "no_person",
             Self::Identity(_) => "identity_refused",
             Self::IdentityUnavailable(_) => "identity_unavailable",
+            Self::ConnectionNeeded => "connection_needed",
         }
     }
 }
@@ -146,15 +151,47 @@ impl Reply {
     }
 }
 
-/// Calls a tool at its service. `person` is who the call is for, where a person signed in: a
-/// service where the API sees each caller as themselves is called as that person and as nobody else.
+/// Who a call is made for, at a service where the API sees each caller as themselves.
+#[derive(Clone, Copy, Default)]
+pub struct Whom<'a> {
+    /// The person who signed in, with the token they signed in with. Token exchange needs it.
+    pub person: Option<&'a Person>,
+    /// Whose connected account is used where people connect their own: `user:<issuer>#<subject>`
+    /// or `agent:<id>` (`connections::owner_of`).
+    pub owner: Option<&'a str>,
+}
+
+/// The token a call goes out with in place of the service's shared credential.
+enum AsCaller {
+    Exchanged(Exchanged),
+    Connected(crate::connections::Connected),
+}
+
+impl AsCaller {
+    fn token(&self) -> &str {
+        match self {
+            Self::Exchanged(t) => &t.token,
+            Self::Connected(c) => &c.token,
+        }
+    }
+
+    fn subject(&self) -> Option<String> {
+        match self {
+            Self::Exchanged(t) => t.subject.clone(),
+            Self::Connected(c) => c.subject.clone(),
+        }
+    }
+}
+
+/// Calls a tool at its service. `whom` is who the call is for: a service where the API sees each
+/// caller as themselves is called as that caller and as nobody else.
 pub async fn call(
     app: &App,
     svc: &LiveService,
     tool: &Tool,
     args: &Map<String, Value>,
     traceparent: &str,
-    person: Option<&Person>,
+    whom: Whom<'_>,
 ) -> Result<Reply, UpstreamError> {
     let rt = app.runtime(&svc.service.id);
     if rt.breaker() == "open" {
@@ -172,7 +209,18 @@ pub async fn call(
     // it refuses is no failure of the service.
     let as_caller = match &svc.service.identity {
         None => None,
-        Some(identity) => Some(exchange(app, &rt, svc, tool, identity, person).await?),
+        Some(identity) => {
+            callable_as(identity, whom)?;
+            if !matches!(tool.binding, Binding::Http { .. }) {
+                return Err(UpstreamError::Config(
+                    "each caller's own identity is for an HTTP API, and this tool is at an upstream MCP server.".into(),
+                ));
+            }
+            Some(match (crate::connections::settings(Some(identity)), whom.owner) {
+                (Some(_), Some(owner)) => AsCaller::Connected(crate::connections::token_for(app, svc, owner).await?),
+                _ => AsCaller::Exchanged(exchange(app, &rt, svc, identity, whom.person).await?),
+            })
+        }
     };
     let start = Instant::now();
     let limit = Duration::from_millis(svc.service.settings.timeout_ms);
@@ -316,23 +364,28 @@ async fn authorize(
     Ok(req)
 }
 
-/// Whether a service that gives each caller their own identity can be called for `person`, in
+/// Whether a service that gives each caller their own identity can be called for `whom`, in
 /// words for the caller where it cannot. Asked before a call is held for a person's approval, so
-/// that nobody is asked to approve what cannot be sent.
-pub fn callable_as(identity: &UpstreamIdentity, person: Option<&Person>) -> Result<(), UpstreamError> {
-    let UpstreamIdentity::Known(PerCaller::TokenExchange { issuer, .. }) = identity else {
-        return Err(UpstreamError::Config(
+/// that nobody is asked to approve what cannot be sent. Whether an account is connected is not
+/// asked here: that is in the database (`connections::exists`).
+pub fn callable_as(identity: &UpstreamIdentity, whom: Whom<'_>) -> Result<(), UpstreamError> {
+    match identity {
+        UpstreamIdentity::Known(PerCaller::TokenExchange { issuer, .. }) => {
+            let person = whom.person.ok_or(UpstreamError::NoPerson)?;
+            if person.issuer != *issuer {
+                // Said without the other issuer's address: the caller knows where they signed in.
+                return Err(UpstreamError::Identity(
+                    "this service takes people who signed in at another identity provider than the one you signed in at.".into(),
+                ));
+            }
+            Ok(())
+        }
+        // A person's own account, or an account that an administrator connected for the agent itself.
+        UpstreamIdentity::Known(PerCaller::UserConnection { .. }) => whom.owner.map(|_| ()).ok_or(UpstreamError::NoPerson),
+        UpstreamIdentity::Later(_) => Err(UpstreamError::Config(
             "it gives each caller their own identity in a way that this version of the gateway does not know.".into(),
-        ));
-    };
-    let person = person.ok_or(UpstreamError::NoPerson)?;
-    if person.issuer != *issuer {
-        // Said without the other issuer's address: the caller knows where they signed in.
-        return Err(UpstreamError::Identity(
-            "this service takes people who signed in at another identity provider than the one you signed in at.".into(),
-        ));
+        )),
     }
-    Ok(())
 }
 
 /// Exchanges the caller's own token at the identity provider for one that the API takes: OAuth 2.0
@@ -347,21 +400,15 @@ async fn exchange(
     app: &App,
     rt: &ServiceRuntime,
     svc: &LiveService,
-    tool: &Tool,
     identity: &UpstreamIdentity,
     person: Option<&Person>,
 ) -> Result<Exchanged, UpstreamError> {
-    callable_as(identity, person)?;
     let (UpstreamIdentity::Known(PerCaller::TokenExchange { token_url, client_id, issuer, audience, scope }), Some(person)) =
         (identity, person)
     else {
-        unreachable!("checked above")
+        // `callable_as` let it through, so it is a mode for which nothing is exchanged.
+        return Err(UpstreamError::NoPerson);
     };
-    if !matches!(tool.binding, Binding::Http { .. }) {
-        return Err(UpstreamError::Config(
-            "each caller's own identity is for an HTTP API, and this tool is at an upstream MCP server.".into(),
-        ));
-    }
     let Some(secret) = svc.secret.as_deref() else {
         return Err(UpstreamError::Config("its client secret has not been stored yet.".into()));
     };
@@ -561,7 +608,7 @@ fn provider_words(v: &Value, never: &[&str]) -> (String, String) {
 
 /// The `sub` that a token names, where the token is a JWT. Nothing is verified: the API verifies
 /// the token, and this is read for the record.
-fn subject_of(token: &str) -> Option<String> {
+pub(crate) fn subject_of(token: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
@@ -616,7 +663,7 @@ async fn http_call(
     tool: &Tool,
     args: &Map<String, Value>,
     traceparent: &str,
-    as_caller: Option<&Exchanged>,
+    as_caller: Option<&AsCaller>,
 ) -> Result<Reply, UpstreamError> {
     let Binding::Http { method, path, params, body } = &tool.binding else { unreachable!("checked by the caller") };
     let url = build_url(&svc.base_url, path, params, args)?;
@@ -662,10 +709,10 @@ async fn http_call(
             };
         }
         req = match as_caller {
-            // The caller's exchanged token and nothing else: the stored secret is the client secret, which the API never sees.
+            // The caller's own token and nothing else: the stored secret is the client secret, which the API never sees.
             Some(t) => {
-                let mut v = HeaderValue::from_str(&format!("Bearer {}", t.token))
-                    .map_err(|_| UpstreamError::Identity("the identity provider issued a token that a header cannot carry.".into()))?;
+                let mut v = HeaderValue::from_str(&format!("Bearer {}", t.token()))
+                    .map_err(|_| UpstreamError::Identity("the token for this caller is one that a header cannot carry.".into()))?;
                 v.set_sensitive(true);
                 req.header("authorization", v)
             }
@@ -675,12 +722,15 @@ async fn http_call(
         match req.send().await {
             Ok(res) if again && matches!(res.status().as_u16(), 429 | 502 | 503 | 504) => {}
             Ok(res) => {
-                if let Some(t) = as_caller.filter(|_| res.status().as_u16() == 401) {
+                match as_caller.filter(|_| res.status().as_u16() == 401) {
                     // The API no longer takes this token. The next call asks the identity provider again.
-                    rt.exchanged.lock().expect("no code panics while holding this lock").remove(&t.key);
+                    Some(AsCaller::Exchanged(t)) => _ = rt.exchanged.lock().expect("no code panics while holding this lock").remove(&t.key),
+                    // The next call renews the connection's token first.
+                    Some(AsCaller::Connected(c)) => crate::connections::refused_by_api(app, c).await,
+                    None => {}
                 }
                 let mut r = reply(res, svc.service.settings.max_response_bytes).await?;
-                r.acted_as = as_caller.and_then(|t| t.subject.clone());
+                r.acted_as = as_caller.and_then(AsCaller::subject);
                 return Ok(r);
             }
             Err(_) if again => {}

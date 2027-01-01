@@ -164,9 +164,7 @@ pub fn start(p: &Provider, redirect_uri: &str, extra: &[(&str, &str)]) -> anyhow
         if !p.scopes.trim().is_empty() {
             q.append_pair("scope", &p.scopes);
         }
-        q.append_pair("state", &pending.state)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256");
+        q.append_pair("state", &pending.state).append_pair("code_challenge", &challenge).append_pair("code_challenge_method", "S256");
         if p.openid {
             q.append_pair("nonce", &pending.nonce);
         }

@@ -101,9 +101,15 @@ pub struct Settings<'a> {
 
 pub fn settings(identity: Option<&UpstreamIdentity>) -> Option<Settings<'_>> {
     match identity? {
-        UpstreamIdentity::Known(PerCaller::UserConnection { authorization_url, token_url, client_id, scope, revocation_url, issuer, client_auth }) => {
-            Some(Settings { authorization_url, token_url, client_id, scope, revocation_url, issuer, client_auth: *client_auth })
-        }
+        UpstreamIdentity::Known(PerCaller::UserConnection {
+            authorization_url,
+            token_url,
+            client_id,
+            scope,
+            revocation_url,
+            issuer,
+            client_auth,
+        }) => Some(Settings { authorization_url, token_url, client_id, scope, revocation_url, issuer, client_auth: *client_auth }),
         _ => None,
     }
 }
@@ -187,6 +193,27 @@ pub fn ask(app: &App, svc: &Service, owner: &str) -> Value {
 
 /// The name of the question in `inputRequests` and of its answer in `inputResponses`.
 pub const CONNECT_KEY: &str = "connect_account";
+
+/// What a caller is told after the person said no to connecting an account.
+pub fn declined(svc: &Service) -> String {
+    let name = crate::show::label(&svc.name);
+    format!(
+        "This tool works with the person's own account at {name}, and the person chose not to connect one. Nothing has run. \
+         Do not call it again without asking them."
+    )
+}
+
+/// What an agent's key is told at a service where people connect their own account and nothing
+/// is connected for the agent itself. An agent cannot connect an account, and it never uses its owner's.
+pub fn agent_unconnected(svc: &Service) -> String {
+    let name = crate::show::label(&svc.name);
+    format!(
+        "This tool works with an account at {name} that is connected for its caller, so that the API applies that caller's own permissions. \
+         This call came with an agent's key, and no account is connected for this agent. It was not sent. \
+         An administrator can connect an account for the agent itself on the agent's page in the console. \
+         An agent never uses the account of the person who owns it."
+    )
+}
 
 // ---------- The token a call goes out with ----------
 
@@ -277,7 +304,9 @@ pub async fn token_for(app: &App, svc: &LiveService, owner: &str) -> Result<Conn
             Ok(t) if !t.access_token.is_empty() => t,
             Ok(_) => {
                 app.db.connection_unclaim(&row.id, claim).await.map_err(down)?;
-                return Err(UpstreamError::IdentityUnavailable("the API's authorization server answered the renewal without a token".into()));
+                return Err(UpstreamError::IdentityUnavailable(
+                    "the API's authorization server answered the renewal without a token".into(),
+                ));
             }
             Err(e) => {
                 return Err(match e.provider_said() {
@@ -334,6 +363,10 @@ pub async fn refused_by_api(app: &App, used: &Connected) {
 /// that they are handed back to the API's authorization server where the service names an address
 /// for that. `true` for the one caller that ended it.
 pub async fn end(app: &App, row: &ConnectionRow, by: &str, why: &str) -> bool {
+    end_with(app, row, by, why, true).await
+}
+
+async fn end_with(app: &App, row: &ConnectionRow, by: &str, why: &str, hand_back: bool) -> bool {
     let service = app.db.get::<Service>(Table::Services, &row.service).await.ok().flatten();
     let slug = service.as_ref().map_or(row.service.as_str(), |s| s.slug.as_str()).to_string();
     let owner = shown(app, &row.owner);
@@ -360,7 +393,7 @@ pub async fn end(app: &App, row: &ConnectionRow, by: &str, why: &str) -> bool {
     }
     // Handed back after it is gone here: whatever the authorization server answers, the gateway no longer has it.
     let revocable = service.as_ref().and_then(|s| settings(s.identity.as_ref()).filter(|set| !set.revocation_url.is_empty()).map(|_| s));
-    if let Some(svc) = revocable {
+    if let Some(svc) = revocable.filter(|_| hand_back) {
         let outcome = revoke(app, svc, row).await;
         let e = Event {
             kind: "admin",
@@ -427,7 +460,7 @@ pub async fn sweep(app: &App) {
 pub async fn end_all(app: &App, service_id: &str, by: &str, why: &str) {
     let Ok(rows) = app.db.connections(Some(service_id)).await else { return };
     for row in rows {
-        end(app, &row, by, why).await;
+        end_with(app, &row, by, why, false).await;
     }
 }
 
@@ -449,7 +482,8 @@ async fn person(app: &App, method: &Method, headers: &HeaderMap) -> Result<Ident
 }
 
 fn set_cookie(value: &str, seconds: i64) -> HeaderValue {
-    HeaderValue::from_str(&format!("{PENDING}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={seconds}")).expect("cookie values are base64")
+    HeaderValue::from_str(&format!("{PENDING}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={seconds}"))
+        .expect("cookie values are base64")
 }
 
 fn cookie(headers: &HeaderMap) -> Option<&str> {
@@ -556,7 +590,15 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
         // An address that was made for somebody else's call connects nothing here. Whoever opens it
         // would connect their own account, which would not help that call and is not what they were told.
         if !b.made_for.is_empty() && b.made_for != made_for(&app, &mine) {
-            record(&app, &who.label, "connection.refuse", &svc.slug, "denied", json!({ "reason": "the address was made for another person's call" })).await;
+            record(
+                &app,
+                &who.label,
+                "connection.refuse",
+                &svc.slug,
+                "denied",
+                json!({ "reason": "the address was made for another person's call" }),
+            )
+            .await;
             return Err(forbidden(
                 "This address was made for another person's call, so nothing was connected. \
                  To connect your own account, open My connections in the console.",
@@ -581,15 +623,19 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
         "issuer": who.issuer, "subject": who.subject,
     });
     let mut r = Json(json!({ "url": url })).into_response();
-    r.headers_mut().append(header::SET_COOKIE, set_cookie(&app.keys.seal("connect", remembered.to_string().as_bytes()), codeflow::PENDING_SECONDS));
+    r.headers_mut()
+        .append(header::SET_COOKIE, set_cookie(&app.keys.seal("connect", remembered.to_string().as_bytes()), codeflow::PENDING_SECONDS));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(r)
 }
 
 /// Back to the console with a word that the page turns into a sentence.
 fn back(slug: &str, agent: &str, word: &str) -> Response {
-    let location =
-        if agent.is_empty() { format!("/#/connections?service={slug}&result={word}") } else { format!("/#/agents/{agent}?service={slug}&result={word}") };
+    let location = if agent.is_empty() {
+        format!("/#/connections?service={slug}&result={word}")
+    } else {
+        format!("/#/agents/{agent}?service={slug}&result={word}")
+    };
     let mut r = StatusCode::SEE_OTHER.into_response();
     r.headers_mut().insert(header::LOCATION, HeaderValue::from_str(&location).unwrap_or(HeaderValue::from_static("/")));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -598,7 +644,12 @@ fn back(slug: &str, agent: &str, word: &str) -> Response {
 }
 
 /// Takes the browser back from the API's authorization server and, when everything holds, stores the connection.
-async fn callback(State(app): State<App>, Path(slug): Path<String>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn callback(
+    State(app): State<App>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     // The path is text from outside until a remembered flow names the same service.
     let safe: String = slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect();
     // A refusal before anybody is known goes to the log and the failure count, and not to the audit
@@ -607,7 +658,9 @@ async fn callback(State(app): State<App>, Path(slug): Path<String>, headers: Hea
         app.metrics.auth_failures.with_label_values(&["connect"]).inc();
         tracing::warn!(reason, "an answer to a connection was refused");
     };
-    let remembered = cookie(&headers).and_then(|sealed| app.keys.open("connect", sealed).ok()).and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+    let remembered = cookie(&headers)
+        .and_then(|sealed| app.keys.open("connect", sealed).ok())
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
     let Some(v) = remembered else {
         quiet("this browser has no connection under way");
         return back(&safe, "", "expired");
@@ -747,7 +800,11 @@ struct Which {
 /// Every connection, for operators: who is connected where, who made it and when it was last used. Never a token.
 async fn list(State(app): State<App>, _op: Operator, Query(q): Query<Which>) -> Api {
     let all: Vec<Service> = app.db.list(Table::Services).await?;
-    let only = if q.service.is_empty() { None } else { Some(all.iter().find(|s| s.slug == q.service || s.id == q.service).ok_or_else(|| missing("service"))?) };
+    let only = if q.service.is_empty() {
+        None
+    } else {
+        Some(all.iter().find(|s| s.slug == q.service || s.id == q.service).ok_or_else(|| missing("service"))?)
+    };
     let rows = app.db.connections(only.map(|s| s.id.as_str())).await?;
     let connections: Vec<Value> = rows.iter().map(|r| row_json(&app, r, &all)).collect();
     Ok(Json(json!({ "connections": connections, "idle_days": app.config.connection_idle_days })))
@@ -773,6 +830,8 @@ pub fn router() -> Router<App> {
 
 /// The connections of one agent, for its page: the service, who connected the account and when.
 pub async fn of_agent(app: &App, agent_id: &str) -> Vec<Value> {
-    let (Ok(rows), Ok(all)) = (app.db.connections_of(&agent_owner(agent_id)).await, app.db.list::<Service>(Table::Services).await) else { return vec![] };
+    let (Ok(rows), Ok(all)) = (app.db.connections_of(&agent_owner(agent_id)).await, app.db.list::<Service>(Table::Services).await) else {
+        return vec![];
+    };
     rows.iter().map(|r| row_json(app, r, &all)).collect()
 }

@@ -17,6 +17,7 @@
 use crate::admin::{Api, ApiError, bad, conflict, missing, need};
 use crate::audit::{Event, Stored, Together};
 use crate::auth::Operator;
+use crate::connections;
 use crate::db::UndoRow;
 use crate::domain::*;
 use crate::show;
@@ -67,6 +68,10 @@ struct Kept {
     trace: Option<String>,
     argument_names: Vec<String>,
     arguments_digest: String,
+    /// Whose connected account the undo is made with, where the undo tool's service is called with
+    /// each caller's own account: the caller of the call, as `connections::owner_of` names them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
     /// The last undo that was started: who, when, and how it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<Last>,
@@ -143,9 +148,13 @@ pub async fn keep(
     }
     let (undo_tool, by, within) = declared(tool)?;
     // With token exchange nothing is kept: the undo could only be made as the caller, and the caller's sign-in ends with the call.
-    if tool.service.service.identity.is_some() || server.tools.get(&undo_tool)?.service.service.identity.is_some() {
+    // Where callers connect an account, the undo is made with the account of this call's caller, so who that is is kept.
+    let undo_service = &server.tools.get(&undo_tool)?.service.service;
+    let connects = |s: &crate::domain::Service| connections::settings(s.identity.as_ref()).is_some();
+    if [&tool.service.service, undo_service].iter().any(|s| s.identity.is_some() && !connects(s)) {
         return None;
     }
+    let owner = if connects(undo_service) { Some(connections::owner_of(caller)?) } else { None };
     let plain = canonical(&Value::Object(args.clone()));
     if plain.len() > MAX_ARGUMENT_BYTES {
         return None;
@@ -182,6 +191,7 @@ pub async fn keep(
         trace: run.filter(|(by, _)| *by == "trace").map(|(_, id)| id.to_string()),
         argument_names: args.keys().cloned().collect(),
         arguments_digest: app.keys.digest(&plain),
+        owner,
         last: None,
         tries: 0,
     };
@@ -292,10 +302,45 @@ fn standing(app: &App, row: &UndoRow, doc: &Kept) -> Result<(Arc<LiveServer>, Ar
     let Some(undo) = server.tools.get(&doc.undo_tool) else {
         return Err("The tool that undoes this call is not served on this server any more.".into());
     };
-    if undo.service.service.identity.is_some() {
-        return Err(ONLY_AS_CALLER.into());
+    match &undo.service.service.identity {
+        None => {}
+        Some(i) if connections::settings(Some(i)).is_some() => {
+            if doc.owner.is_none() {
+                return Err(
+                    "The service of the tool that undoes this call has since been set so that each caller uses their own account. \
+                            This call was made before that, so the gateway does not know whose account to undo it with."
+                        .into(),
+                );
+            }
+        }
+        Some(_) => return Err(ONLY_AS_CALLER.into()),
     }
     Ok((server.clone(), undo.clone()))
+}
+
+/// `standing`, and where the undo is made with the caller's connected account, whether that
+/// account is still connected. It is the caller's and nobody else's: not the approver's who undoes.
+async fn standing_now(app: &App, row: &UndoRow, doc: &Kept) -> Result<(Arc<LiveServer>, Arc<Exposed>), String> {
+    let (server, undo) = standing(app, row, doc)?;
+    if let (Some(owner), Some(_)) = (&doc.owner, connections::settings(undo.service.service.identity.as_ref())) {
+        match connections::exists(app, &undo.service.service.id, owner).await {
+            Ok(true) => {}
+            Ok(false) => return Err(gone(&row.caller, &undo.service.service.name)),
+            Err(_) => {
+                return Err("The gateway cannot read its connections right now, so it cannot say whether this call can be undone.".into());
+            }
+        }
+    }
+    Ok((server, undo))
+}
+
+/// Why a call cannot be undone whose caller's account is no longer connected.
+fn gone(caller: &str, service: &str) -> String {
+    format!(
+        "This call was made with the account that {caller} connected at {}, and that account is not connected any more. \
+         The undo would have to be made with it, and the gateway does not make it with anybody else's.",
+        show::label(service)
+    )
 }
 
 /// A parameter of the undo tool that the call's arguments do not supply.
@@ -440,13 +485,15 @@ async fn view(app: &App, row: &UndoRow, whole: bool) -> Result<Value, ApiError> 
         v["why_not"] = json!(why_not);
         return Ok(v);
     }
-    let (server, undo) = match standing(app, row, &doc) {
+    let (server, undo) = match standing_now(app, row, &doc).await {
         Ok(found) => found,
         Err(why) => {
             v["why_not"] = why.into();
             return Ok(v);
         }
     };
+    // Said on the page: the undo goes out with the caller's own account, and the record names both.
+    v["undo"]["as_caller"] = doc.owner.is_some().into();
     v["undo"]["title"] = show::label(&undo.tool.title).into();
     v["undo"]["text"] = wording(&doc, &undo).into();
     let Some(original) = open(app, row) else {
@@ -530,7 +577,7 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
         "running" => return Err(conflict("An undo of this call is at the API now. Wait for its end.")),
         _ => return Err(conflict("The arguments of this call were erased, so it cannot be undone from here any more.")),
     }
-    let (server, undo) = standing(&app, &row, &doc).map_err(|why| conflict(&why))?;
+    let (server, undo) = standing_now(&app, &row, &doc).await.map_err(|why| conflict(&why))?;
     let Some(original) = open(&app, &row) else { return Err(conflict("The kept arguments of this call cannot be read.")) };
     let (mut filled, missing, available) = fill(&original, &undo.tool.input_schema);
     if binding(&app, &row.id, &undo, &filled) != b.digest {
@@ -545,10 +592,15 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
 
     // Names and a keyed digest, as for every call. No value.
     let of = json!({ "id": row.id, "caller": row.caller, "tool": doc.tool, "run": doc.run, "trace": doc.trace, "arguments_digest": doc.arguments_digest });
-    let base = json!({ "undo": of, "with": undo.name, "by": doc.by, "service": undo.service.service.slug,
+    let mut base = json!({ "undo": of, "with": undo.name, "by": doc.by, "service": undo.service.service.slug,
                        "arguments": filled.keys().collect::<Vec<_>>(), "typed": missing.iter().map(|m| &m.name).collect::<Vec<_>>(), "added": b.add,
                        "arguments_digest": app.keys.digest(&canonical(&Value::Object(filled.clone()))),
                        "definition": undo.tool.hash[..16], "digest": undo.digest });
+    if doc.owner.is_some() {
+        // The operator undoes, with the caller's account: the record names both.
+        base["acting_as"] = row.caller.as_str().into();
+        base["identity"] = json!({ "mode": "user_connection" });
+    }
     let detail = |more: Value| {
         let mut d = base.clone();
         more.as_object().into_iter().flatten().for_each(|(k, v)| d[k.as_str()] = v.clone());
@@ -579,20 +631,25 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
 
     // From here the work goes on to its end even if the approver's connection goes away: what was
     // sent must get its record.
-    let (app2, id2, start_detail) = (app.clone(), row.id.clone(), base);
+    let (app2, id2, start_detail, caller) = (app.clone(), row.id.clone(), base, row.caller.clone());
     let work = tokio::spawn(async move {
-        let (app, base) = (app2, start_detail);
+        let (app, mut base) = (app2, start_detail);
+        let began = Instant::now();
+        let span = hex(&crate::crypto::random_bytes::<8>());
+        let traceparent = format!("00-{}-{span}-01", hex(&crate::crypto::random_bytes::<16>()));
+        // No person: an undo is never made with the sign-in of the operator who asks for it, and
+        // never with an account of theirs. Where callers connect an account, it is the caller's.
+        let whom = upstream::Whom { person: None, owner: doc.owner.as_deref() };
+        let sent = upstream::call(&app, &undo.service, &undo.tool, &filled, &traceparent, whom).await;
+        let ms = (began.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+        if let Ok(Some(who)) = sent.as_ref().map(|r| r.acted_as.as_deref()) {
+            base["identity"]["upstream_subject"] = who.into();
+        }
         let detail = |more: Value| {
             let mut d = base.clone();
             more.as_object().into_iter().flatten().for_each(|(k, v)| d[k.as_str()] = v.clone());
             d
         };
-        let began = Instant::now();
-        let span = hex(&crate::crypto::random_bytes::<8>());
-        let traceparent = format!("00-{}-{span}-01", hex(&crate::crypto::random_bytes::<16>()));
-        // No person: an undo is never made with the sign-in of the operator who asks for it.
-        let sent = upstream::call(&app, &undo.service, &undo.tool, &filled, &traceparent, None).await;
-        let ms = (began.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
         // What the API said, masked like any result. An undo that did not surely fail or surely
         // work is one with no known end.
         let (outcome, status, http, answer) = match sent {
@@ -624,6 +681,11 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
                 let text = red.text(&e.to_string());
                 match e {
                     UpstreamError::Arguments(_) | UpstreamError::Config(_) | UpstreamError::BreakerOpen => ("not_sent", "open", None, text),
+                    // Decided before anything left for the API.
+                    UpstreamError::NoPerson | UpstreamError::Identity(_) | UpstreamError::IdentityUnavailable(_) => {
+                        ("not_sent", "open", None, text)
+                    }
+                    UpstreamError::ConnectionNeeded => ("not_sent", "open", None, gone(&caller, &undo.service.service.name)),
                     _ => ("unknown", "unknown", None, text),
                 }
             }
