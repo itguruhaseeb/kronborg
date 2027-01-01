@@ -32,8 +32,8 @@ identifiers:
 repository-code: "https://github.com/itguruhaseeb/kronborg"
 url: "https://github.com/itguruhaseeb/kronborg"
 license: AGPL-3.0-only
-version: 0.1.0
-date-released: "2026-12-25"
+version: 0.1.1
+date-released: "2027-01-01"
 keywords:
   - Model Context Protocol
   - MCP

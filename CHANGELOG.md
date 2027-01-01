@@ -2,7 +2,9 @@
 
 This project follows [semantic versioning](https://semver.org). Before 1.0, a minor version can contain breaking changes, which are listed here.
 
-## Unreleased
+## 0.1.1, 2027-01-01
+
+A security release. Everyone who runs 0.1.0 should upgrade.
 
 - Security: four protections of a person's decision are stricter. Read the note on upgrading below the list.
   - **Confirmation.** The question lists every argument on a line of its own, under the name of the field it sits in. Line breaks, invisible characters and characters that reorder text are written as escapes. When a call is too large to show whole, the first line says so and counts what is shortened or left out, the values that the tool's definition names come first, single fields before the items of lists, and then the shortest, a shortened value says how many characters are missing, the last lines name what has no line, and the audit record notes how much was shown.

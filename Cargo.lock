@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "kronborg"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "kronborg-compiler"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jsonschema",
  "regex",
@@ -1503,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "kronborg-playground"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kronborg-compiler",
  "regex",
