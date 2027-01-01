@@ -271,3 +271,23 @@ async fn search_mode_shows_two_tools_and_applies_the_same_rules() {
     let r = g.rpc(&key, "tools/call", json!({ "name": "call_tool", "arguments": { "name": "nope" } })).await;
     assert_eq!(r.body["error"]["code"], -32602);
 }
+
+/// A chart that is installed starts its replicas at the same moment, on a database with nothing in
+/// it. On PostgreSQL two of them both found a table missing and both created it, and one gave up
+/// with "already exists" although the statement says IF NOT EXISTS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicas_that_start_together_on_an_empty_database_all_start() {
+    // SQLite is one file for one process. Only PostgreSQL has replicas that start together.
+    if std::env::var("TEST_POSTGRES_URL").is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path()).await;
+    let starts = (0..6).map(|n| {
+        let db = db.clone();
+        tokio::spawn(async move { replica(&format!("http://127.0.0.1:{}", 19_000 + n), &db, &[]).await })
+    });
+    for (n, started) in futures_util::future::join_all(starts).await.into_iter().enumerate() {
+        assert!(started.is_ok(), "replica {n} gave up at its start: {:?}", started.err());
+    }
+}
