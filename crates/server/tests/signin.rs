@@ -499,7 +499,7 @@ async fn a_changing_request_must_come_from_the_console() {
 async fn a_session_works_on_another_replica_and_sign_out_ends_it_on_both() {
     let idp = provider().await;
     let g = gateway(&idp, &[]).await;
-    let (_two, second) = g
+    let (two, second) = g
         .second(&["--oidc-issuers", &idp.url, "--oidc-client-id", "kronborg-console", "--oidc-client-secret", "s3cret-of-the-client"])
         .await;
     // The browser leaves from one replica and comes back to the other.
@@ -529,6 +529,7 @@ async fn a_session_works_on_another_replica_and_sign_out_ends_it_on_both() {
         assert_eq!(copy.get(&g, base, "/api/me").await.status, 401);
         assert_eq!(copy.change(&g, base, "POST", "/api/operators", json!({ "name": "late", "roles": ["admin"] })).await.status, 401);
     }
+    flush(&two).await;
     let r = &records(&g, "session.end").await[0];
     assert_eq!(
         (&r["actor"], &r["detail"]["issuer"], &r["detail"]["subject"], &r["detail"]["reason"]),
@@ -560,7 +561,7 @@ async fn sign_out_works_while_the_provider_is_away() {
 async fn a_renewal_reads_the_groups_again_and_a_removed_group_ends_access_on_every_replica() {
     let idp = provider().await;
     let g = gateway(&idp, &[]).await;
-    let (_two, second) = g
+    let (two, second) = g
         .second(&["--oidc-issuers", &idp.url, "--oidc-client-id", "kronborg-console", "--oidc-client-secret", "s3cret-of-the-client"])
         .await;
     let mut b = Browser::default();
@@ -580,6 +581,8 @@ async fn a_renewal_reads_the_groups_again_and_a_removed_group_ends_access_on_eve
     assert_eq!(b.get(&g, &g.url, "/api/me").await.body["roles"], json!(["auditor"]), "and the first replica has it as well");
     assert_eq!(b.change(&g, &g.url, "POST", "/api/operators", json!({ "name": "x", "roles": ["admin"] })).await.status, 403);
     assert_eq!(idp.refreshes(), 1, "one renewal, and the new refresh token replaced the old one");
+    // The second replica wrote the record of it, with a writer of its own.
+    flush(&two).await;
     let r = &records(&g, "session.renew").await[0];
     assert_eq!(
         (&r["detail"]["roles"], &r["detail"]["before"], &r["detail"]["subject"]),
@@ -597,6 +600,7 @@ async fn a_renewal_reads_the_groups_again_and_a_removed_group_ends_access_on_eve
     assert_eq!(b.get(&g, &second, "/api/me").await.status, 401);
     assert_eq!(b.get(&g, &g.url, "/api/me").await.status, 401);
     assert_eq!(b.get(&g, &g.url, "/api/operators").await.status, 401);
+    flush(&two).await;
     let ended = records(&g, "session.end").await;
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0]["detail"]["reason"], "none of the person's groups gives a console role any more");
@@ -680,7 +684,7 @@ async fn the_hard_end_holds_though_the_provider_would_renew() {
 async fn two_replicas_renew_a_session_once() {
     let idp = provider().await;
     let g = gateway(&idp, &[]).await;
-    let (_two, second) = g
+    let (two, second) = g
         .second(&["--oidc-issuers", &idp.url, "--oidc-client-id", "kronborg-console", "--oidc-client-secret", "s3cret-of-the-client"])
         .await;
     let mut b = Browser::default();
@@ -703,6 +707,7 @@ async fn two_replicas_renew_a_session_once() {
     }
     assert_eq!(got, vec![200; 8], "every request waited for the one renewal");
     assert_eq!(idp.refreshes(), 1);
+    flush(&two).await;
     assert!(records(&g, "session.end").await.is_empty());
 }
 
