@@ -25,6 +25,8 @@ export KRONBORG_URL=http://localhost:8080 KRONBORG_TOKEN=kbo_...
 api() { curl -sS --fail-with-body -X "$1" -H "Authorization: Bearer $KRONBORG_TOKEN" -H 'Content-Type: application/json' "$KRONBORG_URL/api$2" ${3:+-d "$3"}; }
 ```
 
+`KRONBORG_URL` is the address you open the console at. On your own machine `http://localhost:8080` and the `http://127.0.0.1:8080` that the binary prints at its start are the same gateway, and this guide uses the first.
+
 ## 1. Let the gateway reach the API
 
 An internal API lives at a private address, and the gateway refuses to call private addresses until you name the network. That rule is what keeps an agent from using the gateway to reach everything else inside your network, so allow the API's address or its subnet, not `10.0.0.0/8`.
@@ -50,6 +52,12 @@ PROBLEM  Service http://stock.internal:8080/openapi.json: stock.internal stands 
 ```
 
 After the change the same command says `ok` for the service, with the HTTP status it answered. A status such as 401 is fine here: the doctor sends no credential. [Deployment](deployment.md#check-the-settings-kronborg-doctor) lists what else it checks.
+
+With the binary, run `kronborg doctor` on the same machine and with the same settings as `kronborg serve`. The doctor reads its own environment: started without `KRONBORG_EGRESS_ALLOW` it reports the address as a problem although the gateway may call it.
+
+```bash
+KRONBORG_EGRESS_ALLOW=10.20.4.17/32 kronborg doctor --service http://stock.internal:8080/openapi.json
+```
 
 Two things that cost people time at this step:
 
@@ -168,7 +176,7 @@ mcp '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | jq -r '.result.tools[].na
 mcp '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stock_getItem","arguments":{"sku":"B-200"}}}'
 ```
 
-The first prints the tool names. The second answers with what your API returned, under `result.content`. Use one of your own read tools and its arguments. A tool that sends a JSON body takes it under `body`, as the tool's `inputSchema` in the list shows.
+The first prints the tool names. A tool above the risk that the agent's rule allows is not in the list: with `max_risk: "write"` the destructive tools are missing, and that is the rule at work. The second answers with what your API returned, under `result.content`. Use one of your own read tools and its arguments. A tool that sends a JSON body takes it under `body`, as the tool's `inputSchema` in the list shows.
 
 Then open **Audit log** in the console. The call is there, with the agent, the tool, the outcome and the names of the arguments. Argument values are never recorded. Listing the tools is not recorded: the log has calls and refusals, not every request.
 
@@ -260,7 +268,16 @@ With **Ask a person before** set to **Destructive calls**, a call to a destructi
 
 An approver is an operator with the `approver` role. Create one under **Operators**, or with `api POST /operators '{"name":"dana","roles":["approver"]}'`, and give that person the token the answer shows once. An administrator may approve too. If you issued the agent's key yourself, the console marks your approval as given by the person who issued the key, and with two-person review on it is refused, so a second person is the better habit from the start.
 
-**Try it.** Pick a tool of yours that changes data and can be repeated without harm. So that it needs a yes, set **Ask a person before** to **Any call that changes data** and **Who is asked** to **An approver** on the server's page, and save. Then call the tool as the agent, with the helper from step 6:
+**Try it.** Pick a tool of yours that changes data and can be repeated without harm. So that it needs a yes, set **Ask a person before** to **Any call that changes data** and **Who is asked** to **An approver** on the server's page, and save.
+
+From a terminal, read the server, change the two settings and store it again. `PUT` replaces the whole server, which is why the command sends back everything it read:
+
+```bash
+server=$(api GET /servers | jq '.[] | select(.slug == "stock")')
+api PUT "/servers/$(jq -r .id <<<"$server")" "$(jq '.confirm_at = "write" | .confirm_by = "inbox"' <<<"$server")" | jq '{confirm_at, confirm_by}'
+```
+
+Then call the tool as the agent, with the helper from step 6:
 
 ```bash
 mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stock_setCount","arguments":{"sku":"B-200","body":{"count":12}}}}' | jq .result.structuredContent
@@ -294,7 +311,7 @@ What to know before you rely on it:
 - **Hold the call open, seconds** on the server's page sets how long the first call waits for a decision. With 0 the agent is answered at once. An agent that gives up on a slow request should have its timeout above this number.
 - An agent must be written to send the call again. One that treats the waiting answer as the result has not done what it was asked.
 
-When you have tried it, set **Ask a person before** back to what you want for this server. [Approvals inbox](governance.md#approvals-inbox) has the rest: who may decide, the limits, and notices to a webhook or Slack when a call starts to wait.
+When you have tried it, set **Ask a person before** back to what you want for this server (from a terminal, the same command with `"destructive"` and `"client_or_inbox"`, which a new server starts with). [Approvals inbox](governance.md#approvals-inbox) has the rest: who may decide, the limits, and notices to a webhook or Slack when a call starts to wait.
 
 ## 9. See what happened, and stop it if you must
 
