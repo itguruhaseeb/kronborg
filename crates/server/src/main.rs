@@ -49,6 +49,9 @@ enum Command {
         #[arg(long)]
         print_definition: bool,
     },
+    /// Look at the settings a gateway would start with, and say what to change. Takes the settings of `serve`.
+    /// Changes nothing and prints no secret. Exits 1 when it finds a problem.
+    Doctor(Box<kronborg::doctor::Options>),
     /// Check that a local gateway answers. Used as the container health check.
     Healthcheck {
         #[arg(long, env = "KRONBORG_LISTEN", default_value = "127.0.0.1:8080")]
@@ -80,6 +83,18 @@ async fn main() -> anyhow::Result<()> {
         Command::Lint { file, json } => lint(&file, json),
         Command::Digest { file, lock, write_lock } => digest(&file, lock.as_ref(), write_lock.as_ref()),
         Command::Push(p) => push(p).await,
+        Command::Doctor(o) => {
+            let report = kronborg::doctor::run(&o).await;
+            if o.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.text());
+            }
+            if !report.healthy() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Command::DemoApi { print_definition: true, .. } => {
             println!("{}", serde_json::to_string_pretty(&demo::spec(1))?);
             Ok(())
