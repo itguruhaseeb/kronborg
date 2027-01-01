@@ -67,6 +67,8 @@ pub enum PerCaller {
     /// OAuth 2.0 Token Exchange, RFC 8693. The caller's own token is exchanged at the identity
     /// provider for one that the API takes. The stored secret is the client secret.
     TokenExchange {
+        /// Where the caller's token is exchanged. Empty takes the address that the issuer publishes.
+        #[serde(default)]
         token_url: String,
         client_id: String,
         /// The issuer whose tokens are exchanged. A token of any other issuer is not sent anywhere.

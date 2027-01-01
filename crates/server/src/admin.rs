@@ -477,11 +477,13 @@ fn check_auth(app: &App, a: &UpstreamAuth) -> Result<(), ApiError> {
 }
 
 /// Checks whose identity the API is to see, and fills in the issuer where only one can be meant.
-fn check_identity(
+/// `apis` are the addresses of the service's API, as its revisions name them.
+async fn check_identity(
     app: &App,
     s: &Service,
     auth: &UpstreamAuth,
     identity: Option<UpstreamIdentity>,
+    apis: &[&str],
 ) -> Result<Option<UpstreamIdentity>, ApiError> {
     let Some(identity) = identity else { return Ok(None) };
     let UpstreamIdentity::Known(PerCaller::TokenExchange { token_url, client_id, issuer, audience, scope }) = identity else {
@@ -500,10 +502,10 @@ fn check_identity(
             "With token exchange the API gets the caller's exchanged token and nothing else. Set auth to none. The secret to store is the client secret.",
         ));
     }
-    app.egress.check(&token_url).map_err(|e| bad(format!("Token URL: {e}.")))?;
     if client_id.trim().is_empty() {
         return Err(bad("The client ID is missing."));
     }
+    let token_url = token_url.trim().to_string();
     let issuer = match issuer.trim() {
         "" => {
             let mut trusted = app.config.issuers();
@@ -518,6 +520,17 @@ fn check_identity(
         named if app.config.issuers().any(|i| i == named) => named.to_string(),
         named => return Err(bad(format!("The issuer {named} is not among the trusted ones (KRONBORG_OIDC_ISSUERS)."))),
     };
+    // Every caller's sign-in token is sent to this address. It is the one that was written, or the
+    // one that the issuer publishes, and either has to pass the same rules now and again at each call.
+    let address = match crate::upstream::token_address(app, &token_url, &issuer).await {
+        Ok(a) => a,
+        Err(crate::upstream::UpstreamError::Config(m)) => return Err(bad(format!("Token URL: {m}"))),
+        Err(_) => {
+            return Err(bad("No token URL is set, and the issuer's published metadata could not be read just now to take it from. \
+                 Try again, or write the token URL."));
+        }
+    };
+    crate::upstream::token_address_allowed(app, &address, apis).await.map_err(|e| bad(format!("Token URL: {e}.")))?;
     let (audience, scope) = (audience.trim().to_string(), scope.trim().to_string());
     Ok(Some(UpstreamIdentity::Known(PerCaller::TokenExchange { token_url, client_id, issuer, audience, scope })))
 }
@@ -680,6 +693,16 @@ fn credential_view(seen: &CredentialSeen, r: &Revision, reader: &str) -> Value {
     v
 }
 
+/// Where every caller's sign-in token is sent, for a service that exchanges it: the address, whether
+/// the issuer publishes it or an operator wrote it, and whether the way there is encrypted. A
+/// reviewer approves this address with everything else, so it is shown in words beside it.
+async fn tokens_sent_to(app: &App, seen: &CredentialSeen) -> Option<Value> {
+    let Some(UpstreamIdentity::Known(PerCaller::TokenExchange { token_url, issuer, .. })) = &seen.identity else { return None };
+    let address = crate::upstream::token_address(app, token_url, issuer).await.ok();
+    let encrypted = address.as_deref().map(|a| a.starts_with("https://"));
+    Some(json!({ "address": address, "published": token_url.is_empty(), "encrypted": encrypted }))
+}
+
 /// Whether `operator` made the last change of the credential as it is now.
 fn credential_set_by(seen: &CredentialSeen, operator: &str) -> bool {
     seen.changed().is_some_and(|c| crate::auth::same_person(&c.by, operator))
@@ -800,8 +823,9 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     need(&op, Role::Publisher)?;
     let mut s = find_service(&app, &id).await?;
     check_auth(&app, &b.auth)?;
-    let identity = check_identity(&app, &s, &b.auth, b.identity)?;
     let revisions = app.db.revisions(&s.id).await?;
+    let apis: Vec<&str> = revisions.iter().map(|r| r.base_url.as_str()).collect();
+    let identity = check_identity(&app, &s, &b.auth, b.identity, &apis).await?;
     let target = match &b.revision {
         Some(r) => revisions.iter().find(|x| x.id == *r).ok_or_else(|| missing("revision"))?,
         None => revisions.iter().find(|r| r.status == Status::Live).or(revisions.first()).ok_or_else(|| missing("revision"))?,
@@ -1029,7 +1053,11 @@ async fn get_revision(State(app): State<App>, op: Operator, Path(id): Path<Strin
     let r = find_revision(&app, &id).await?;
     let s = find_service(&app, &r.service_id).await?;
     let watch = app.db.watch(&s.id).await?;
-    let mut v = revision_view(&r, &s.slug, &credential_seen(&app, &s).await?, &op.label);
+    let seen = credential_seen(&app, &s).await?;
+    let mut v = revision_view(&r, &s.slug, &seen, &op.label);
+    if let Some(to) = tokens_sent_to(&app, &seen).await {
+        v["credential"]["tokens_sent_to"] = to;
+    }
     v["service"] = json!({ "id": s.id, "slug": s.slug, "name": s.name, "kind": s.kind, "source_set_by": watch.chosen(&s) });
     if let Some(live) = s.live_revision.as_ref().filter(|l| **l != r.id) {
         // The reviewer sees the old text next to the new.
@@ -1094,7 +1122,12 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
     }
     let s = find_service(&app, &r.service_id).await?;
     log(&app, &op, "revision.edit", &s.slug, json!({ "revision": r.number, "overrides": r.overrides })).await?;
-    Ok(Json(revision_view(&r, &s.slug, &credential_seen(&app, &s).await?, &op.label)))
+    let seen = credential_seen(&app, &s).await?;
+    let mut v = revision_view(&r, &s.slug, &seen, &op.label);
+    if let Some(to) = tokens_sent_to(&app, &seen).await {
+        v["credential"]["tokens_sent_to"] = to;
+    }
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
