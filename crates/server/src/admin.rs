@@ -814,8 +814,7 @@ async fn keep_live(State(app): State<App>, op: Operator, Path(id): Path<String>,
     let keep = |w: &mut Watch| {
         ended = w.drift.take_if(|d| d.catalog == b.catalog && w.live.as_deref() == Some(live.id.as_str()));
         if ended.is_some() {
-            let (catalog, live) = (b.catalog.clone(), live.id.clone());
-            w.kept_over = Some(Kept { catalog, live, by: op.label.clone(), at: now(), note: b.note.clone() });
+            w.kept_over = Some(Kept::against(live, &s, b.catalog.clone(), op.label.clone(), now(), b.note.clone(), ""));
         }
         ended.is_some()
     };
@@ -1096,15 +1095,14 @@ async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, J
     }
     // The reload brings the service's watch in line with what is live now, before anything is served from it.
     app.refresh().await?;
-    log(
-        &app,
-        &op,
-        "revision.approve",
-        &s.slug,
-        json!({ "revision": r.number, "catalog": r.catalog_hash, "content": r.content_hash(), "note": r.note,
-                "credential": { "version": seen.version, "type": json!(seen.auth)["type"], "origin": seen.stored.as_ref().map(|(o, _)| o) } }),
-    )
-    .await?;
+    let mut detail = json!({ "revision": r.number, "catalog": r.catalog_hash, "content": r.content_hash(), "note": r.note,
+                "credential": { "version": seen.version, "type": json!(seen.auth)["type"], "origin": seen.stored.as_ref().map(|(o, _)| o) } });
+    // An earlier decision against a change at the source that holds for this revision too, because it is
+    // the same as the one before. It stays that person's decision, and the record says that it was taken over.
+    if let Some(k) = app.db.watch(&s.id).await?.kept_over.filter(|k| k.carried_to.as_deref() == Some(r.id.as_str())) {
+        detail["decision_taken_over"] = json!({ "catalog": k.catalog, "by": k.by, "at": k.at, "how": if k.how.is_empty() { "kept" } else { &k.how }, "made_against": k.live });
+    }
+    log(&app, &op, "revision.approve", &s.slug, detail).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1116,14 +1114,29 @@ async fn reject(State(app): State<App>, op: Operator, Path(id): Path<String>, Js
     if !app.db.update_pending(&r).await? {
         return Err(conflict("This revision was already decided."));
     }
-    // A reviewer decided against what the source says, so the approved tools stay in service.
+    // A reviewer decided against what the source says, so the approved tools stay in service. Where a
+    // check found that content, the decision is kept with the revision it was made against, in the
+    // same write, so that it can go over to a revision that is the same.
+    let live = if r.origin == "drift" { app.db.revisions(&s.id).await?.into_iter().find(|x| x.status == Status::Live) } else { None };
     app.db
         .modify_watch(&s.id, |w| {
             let decided = w.drift.as_ref().is_some_and(|d| d.catalog == r.catalog_hash);
             if decided {
                 w.drift = None;
             }
-            decided
+            let against = live.as_ref().filter(|l| w.live.as_deref() == Some(l.id.as_str()));
+            if let Some(l) = against {
+                w.kept_over = Some(Kept::against(
+                    l,
+                    &s,
+                    r.catalog_hash.clone(),
+                    op.label.clone(),
+                    r.decided_at.clone().unwrap_or_default(),
+                    r.note.clone(),
+                    "rejected",
+                ));
+            }
+            decided || against.is_some()
         })
         .await?;
     app.commit().await?;
