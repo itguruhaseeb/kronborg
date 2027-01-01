@@ -52,6 +52,8 @@ flowchart LR
 
 **Snapshots instead of reads.** Requests are served from an immutable in-memory snapshot, replaced when the configuration's version number changes. A call needs no database read unless a shared limit applies. The cost is that a change takes up to about a second to reach every replica.
 
+**Stops travel apart from the snapshot.** A pause or a stop has to hold at once, and loading a snapshot can take a while. So each replica asks the database twice a second for the version number and the stops together, in one small query, and applies the stops before anything else. A call asks the stops in memory when it arrives and once more just before it leaves for the upstream. A replica that gets no answer for `KRONBORG_MAX_CONFIG_AGE` seconds takes itself out of service, since a stop may not have reached it. Stops are rows of their own and not fields of an agent, so that a replica of an earlier version, which writes an agent back whole, cannot drop one.
+
 **No sessions.** What a client must carry between requests, such as a pending confirmation, travels in a sealed token. Any replica can continue it. Only the fact that a confirmation was used goes to the database, so it cannot be used twice.
 
 **SQLite and PostgreSQL, no Redis.** The shared state is small: configuration, counters, used confirmations and audit. One database keeps deployment simple. Shared rate limits are the part that would outgrow it first.

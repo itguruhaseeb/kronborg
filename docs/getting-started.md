@@ -66,7 +66,7 @@ Under **What a caller sees**, pick a caller to check exactly which tools they ge
 
 ## 5. Connect an agent
 
-Choose **Consumers**, create one, and create a key for it. The key is shown once. Give the client the server's URL and the key:
+Choose **Agents**, add one with its owner, and create a key for it. The key is shown once. Give the client the server's URL and the key:
 
 ```json
 {
@@ -80,7 +80,7 @@ Choose **Consumers**, create one, and create a key for it. The key is shown once
 }
 ```
 
-Every call now appears in **Audit log**.
+Every call now appears in **Audit log**. Should the agent ever have to stop, **Pause…** beside its name refuses its calls at once and leaves its key as it is. [Governance](governance.md#pause-and-stop) has the details.
 
 ## Keep it in step from CI
 

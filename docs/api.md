@@ -29,13 +29,23 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `POST /api/revisions/{id}/reject` | reviewer | Rejects it |
 | `GET /api/servers`, `GET /api/servers/{id}` | any | MCP servers |
 | `POST /api/servers`, `PUT /api/servers/{id}`, `DELETE /api/servers/{id}` | admin | Creates, replaces, removes |
-| `GET /api/consumers` | any | Consumers and their keys, without the secrets |
-| `POST /api/consumers`, `PUT /api/consumers/{id}`, `DELETE /api/consumers/{id}` | admin | Creates, replaces, removes |
-| `POST /api/consumers/{id}/keys` | admin | Creates a key. The response shows it once |
-| `GET /api/operators`, `POST /api/operators` | admin | Operators. The response to creating one shows its token once |
+| `GET /api/agents`, `GET /api/agents/{id}` | any | [Agents](#shapes) and their keys, without the secrets |
+| `POST /api/agents`, `PUT /api/agents/{id}`, `DELETE /api/agents/{id}` | admin | Creates, replaces, removes. Removing an agent revokes its keys and ends its pause |
+| `POST /api/agents/{id}/keys` | admin | Creates a key. The response shows it once |
+| `POST /api/agents/{id}/pause` | approver | [Pauses](governance.md#pause-and-stop) the agent. Needs `reason` |
+| `POST /api/agents/{id}/resume` | admin | Resumes it. Needs `reason` |
+| `GET /api/pauses` | any | Every stop in force: on agents, on people and on all agent traffic |
+| `POST /api/pauses` | approver | Pauses a person who signs in. Needs `subject`, such as `user:alice`, and `reason` |
+| `POST /api/pauses/resume` | admin | Resumes a person. Needs `subject` and `reason` |
+| `GET /api/stop` | any | Whether all agent traffic is stopped, how many agents and people are paused, and how many calls are at upstream APIs now |
+| `POST /api/stop` | approver | Stops all agent traffic. Needs `reason` and `"confirm": "stop everything"` |
+| `POST /api/stop/resume` | admin | Resumes it. Needs `reason` |
+| `GET /api/operators`, `POST /api/operators` | admin | Operators, each with its `roles`. The response to creating one shows its token once |
 | `DELETE /api/credentials/{id}` | admin | Revokes a key or operator token |
 | `GET /api/audit` | auditor | Audit records, newest first. Filters: `kind`, `outcome`, `q`, `before`, `limit`. For the next page, pass the `at` of the last record as `before`. A page never ends between records of the same time, so it can be a little longer than `limit` |
 | `GET /api/audit/verify` | auditor | Checks every signature |
+
+A role in the table means that role or `admin`. `/api/consumers` is the earlier name of `/api/agents`. Every path under it still answers, in the same way.
 
 ## From definition to endpoint
 
@@ -58,9 +68,9 @@ jq -r '.catalog.tools[] | [.risk, .name, .description] | @tsv' review.json
 api POST "/revisions/$revision/approve" "$(jq '{content_hash, note: "Checked"}' review.json)"
 
 # Give an agent a key and publish a server for it.
-consumer=$(api POST /consumers '{"slug": "copilot", "name": "Copilot", "daily_quota": 5000}' | jq -r .id)
-api POST "/consumers/$consumer/keys" '{"name": "laptop", "expires_days": 90}' | jq -r .token
-api POST /servers "$(jq -n --arg s "$(jq -r .id <<<"$service")" --arg c "consumer:$consumer" '{
+agent=$(api POST /agents '{"slug": "copilot", "name": "Copilot", "owner": "Support team", "daily_quota": 5000}' | jq -r .id)
+api POST "/agents/$agent/keys" '{"name": "laptop", "expires_days": 90}' | jq -r .token
+api POST /servers "$(jq -n --arg s "$(jq -r .id <<<"$service")" --arg c "agent:$agent" '{
   slug: "shop", name: "Shop",
   members: [{service_id: $s, exclude: ["deleteOrder"]}],
   access: [{subject: $c, max_risk: "write"}],
@@ -97,6 +107,24 @@ For `basic`, the secret is `user:password`.
 
 **A change nobody has reviewed.** While the source of a service differs from its live revision and no reviewer has decided about that, the service has `drift`: `catalog`, the hash of what the source holds, `tools`, the names that differ, and `since`. With [quarantine](governance.md#when-a-source-changes) on, those tools are withheld, and a `PATCH` that switches quarantine off or changes `source_url` is answered with 409 until a reviewer has decided. Where no pending revision holds the change, a reviewer decides with `POST /api/services/{id}/keep-live` and `{"catalog": "<drift.catalog>", "note": "..."}`: the live revision stays, `drift` ends, and the service shows the decision as `kept_over` with `catalog`, `live` (the revision that stayed), `by`, `at` and `note`. The decision ends when another revision goes live. It answers 409 while a pending revision holds the change, and when `catalog` is not the recorded one.
 
+**Agent:**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `slug`, `name` | | The audit log names the agent's calls `consumer:<slug>` |
+| `owner` | empty | The team or person to ask about it |
+| `purpose` | empty | What it is for, in a sentence |
+| `daily_quota` | `0` | Calls per UTC day across all servers. `0` is unlimited |
+| `disabled` | `false` | Refuses its keys as unknown. Kept from 0.1. A pause is the better tool, because it says who and why |
+
+When the API shows an agent, it adds `id`, `created_at`, `keys`, `status`, which is `active` or `paused`, and for a paused agent `paused_by`, `paused_at` and `pause_reason`. `last_seen` is the time of its newest call in the audit log, found by the agent's `slug`, so it starts again when the `slug` changes. `at_upstream` is the number of its calls that are at an upstream API now, on all replicas, as each replica reported it within the last seconds. An agent can be sent back as it was read: `PUT` leaves these fields out. Pausing and resuming are the only way to change `status`.
+
+**Pausing and stopping.** Each of the six requests takes `reason`, 1 to 500 characters, which the caller is never told. A pause or a stop answers with `already`, the `pause` in force with `subject`, `by`, `at` and `reason`, and `at_upstream`, the number of calls that were at upstream APIs and could not be recalled. `already` is true when it was in force before, and then nothing changed and the first reason stands. A resume answers with `already`, which is true when nothing was stopped, and with `was`, the stop it lifted. A person is named as in an [access rule](governance.md#access-rules): `user:alice` with one issuer, `user:https://login.example.com#alice` with several. Only a `user:` subject can be paused this way, and only while at least one issuer is trusted. `GET /api/pauses` lists each stop with its `kind`, which is `agent`, `user` or `everything`, and for an agent its `id`, `slug` and `name`.
+
+**What a stopped caller gets** at an MCP endpoint: for a tool call, a result with `isError` and the text "An operator paused this agent." or "An operator stopped all agent traffic on this gateway.". For any other request, a JSON-RPC error with the code `-32030` and the same text, with the status 403 for a client on the 2026-07-28 protocol. A replica that has not been able to read its configuration for `KRONBORG_MAX_CONFIG_AGE` seconds answers every MCP request with the status 503 and the code `-32031`.
+
+**Operator roles** are `admin`, `approver`, `publisher`, `reviewer` and `auditor`. An operator's `roles` is one list wherever the API shows it.
+
 **MCP server:**
 
 | Field | Default | Meaning |
@@ -104,7 +132,7 @@ For `basic`, the secret is `user:password`.
 | `slug`, `name` | | The endpoint is `/mcp/<slug>` |
 | `instructions` | empty | Sent to clients when they connect |
 | `members` | none | `service_id`, with `include` and `exclude` name patterns |
-| `access` | none | [Access rules](governance.md#access-rules) |
+| `access` | none | [Access rules](governance.md#access-rules). An agent is named `agent:<id>` |
 | `mode` | `direct` | `search` shows two tools instead of all |
 | `prefix_names` | `true` | Start tool names with the service. Can be off when there is one member |
 | `confirm_at` | `destructive` | Lowest risk that asks a person. `null` never asks |

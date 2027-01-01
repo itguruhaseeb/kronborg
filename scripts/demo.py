@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fills a gateway with sample data: two services, a published server, two consumers and some traffic.
+"""Fills a gateway with sample data: two services, a published server, two agents and some traffic.
 
     kronborg demo-api &
     KRONBORG_EGRESS_ALLOW=127.0.0.0/8 kronborg serve &
@@ -69,15 +69,17 @@ status = api("POST", "/services", {"slug": "status", "name": "Status Page", "own
 approve(status["revision"])
 
 keys = {}
-for slug, name, quota in (("support-copilot", "Support copilot", 5000), ("nightly-reports", "Nightly reports", 0)):
-    c = api("POST", "/consumers", {"slug": slug, "name": name, "owner": "Customer operations", "daily_quota": quota})
-    keys[slug] = (c["id"], api("POST", f"/consumers/{c['id']}/keys", {"name": "production", "expires_days": 90})["token"])
+AGENTS = (("support-copilot", "Support copilot", "Customer operations", "Answers customers about their orders and starts refunds.", 5000),
+          ("nightly-reports", "Nightly reports", "Finance systems", "Reads the day's orders for the sales report.", 0))
+for slug, name, owner, purpose, quota in AGENTS:
+    c = api("POST", "/agents", {"slug": slug, "name": name, "owner": owner, "purpose": purpose, "daily_quota": quota})
+    keys[slug] = (c["id"], api("POST", f"/agents/{c['id']}/keys", {"name": "production", "expires_days": 90})["token"])
 
 api("POST", "/servers", {
     "slug": "support", "name": "Support desk", "instructions": "Look up the order before changing it.",
     "members": [{"service_id": shop["id"]}, {"service_id": status["id"]}],
-    "access": [{"subject": f"consumer:{keys['support-copilot'][0]}", "max_risk": "destructive"},
-               {"subject": f"consumer:{keys['nightly-reports'][0]}", "max_risk": "read", "tools": ["orders_*"]},
+    "access": [{"subject": f"agent:{keys['support-copilot'][0]}", "max_risk": "destructive"},
+               {"subject": f"agent:{keys['nightly-reports'][0]}", "max_risk": "read", "tools": ["orders_*"]},
                {"subject": "group:support", "max_risk": "write"}],
     "redact": ["credential", "financial", "personal"], "rate_per_minute": 600})
 api("POST", "/servers", {"slug": "everything", "name": "Everything", "mode": "search", "members": [{"service_id": shop["id"]}, {"service_id": status["id"]}],

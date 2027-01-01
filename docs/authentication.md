@@ -4,7 +4,7 @@ There are two separate audiences: **callers** use MCP servers, and **operators**
 
 ## Callers
 
-**API keys** (`kbk_...`) belong to a consumer, such as one agent or application. They are shown once, stored as a hash, can expire and can be revoked. Revoking takes effect within about a second on every replica.
+**API keys** (`kbk_...`) belong to an [agent](governance.md#agents): one assistant, pipeline or application. They are shown once, stored as a hash, can expire and can be revoked. Revoking takes effect within about a second on every replica. An agent can also be [paused](governance.md#pause-and-stop), which leaves its keys as they are.
 
 **Access tokens** come from your identity provider. Set its issuer:
 
@@ -32,7 +32,7 @@ user:https://login.example.com/realms/work#alice
 group:https://login.partner.example#support
 ```
 
-This is the form for [access rules](governance.md#access-rules), and the form in which the audit log, the limits and the reviews name a person. A rule without an issuer, such as `user:alice`, then matches nobody. The management API refuses a new rule like that. A server that still has one from the time with one issuer is marked in the console and shows it under `unmatched`, with the reason.
+This is the form for [access rules](governance.md#access-rules) and for [pausing a person](governance.md#pause-and-stop), and the form in which the audit log, the limits and the reviews name a person. A rule without an issuer, such as `user:alice`, then matches nobody. The management API refuses a new rule like that. A server that still has one from the time with one issuer is marked in the console and shows it under `unmatched`, with the reason.
 
 With one issuer, names stay as short as they were (`user:alice`, `group:support`), and the long form works as well. So rewrite the rules in the long form before you add a second issuer, and nothing stops matching when you do. [Two-person review](governance.md#reviews) takes `user:alice` and `user:<issuer>#alice` for one person, so nobody can approve their own revision because their name changed in between.
 
@@ -47,13 +47,14 @@ The gateway never forwards a caller's token upstream. It calls the API with the 
 | `publisher` | Register services, submit revisions and edit pending ones |
 | `reviewer` | Approve, reject and edit pending revisions |
 | `auditor` | Read the audit log |
-| `admin` | Everything, including servers, consumers and operators |
+| `approver` | [Pause](governance.md#pause-and-stop) agents and people, and stop all agent traffic. Resuming takes an administrator |
+| `admin` | Everything, including servers, agents and operators |
 
 Every operator can read the configuration, without secrets.
 
 Operators sign in with a token (`kbo_...`) that an administrator creates under **Operators**. The first administrator uses the bootstrap token. After creating your own, revoke that one.
 
-The management API also accepts access tokens from the configured issuer with the audience `<public URL>/api`. Groups named `kronborg-admin`, `kronborg-publisher`, `kronborg-reviewer` and `kronborg-auditor` give the roles. Change the prefix with `KRONBORG_ROLE_GROUP_PREFIX`.
+The management API also accepts access tokens from the configured issuer with the audience `<public URL>/api`. Groups named `kronborg-admin`, `kronborg-publisher`, `kronborg-reviewer`, `kronborg-auditor` and `kronborg-approver` give the roles. Change the prefix with `KRONBORG_ROLE_GROUP_PREFIX`.
 
 A role is a group name, and a group name means what one issuer says it means. So with more than one issuer, name the one that signs operators in with `KRONBORG_OIDC_OPERATOR_ISSUER`. Tokens of the other issuers never give a role. Without that setting, operators sign in with operator tokens only, and the log says so at startup.
 

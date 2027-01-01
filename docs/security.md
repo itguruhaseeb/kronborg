@@ -12,6 +12,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 | A publisher swaps the credential under approved tools for one that may do more | With two-person review, only an administrator changes the credential of a service that is live. Every change and every refused attempt is in the audit log |
 | A manipulated model tries something destructive | Risk limits per caller, and confirmation by a person for each call |
 | A caller probes for tools they may not use | Forbidden and missing tools give the same answer |
+| An agent misbehaves, or its key has leaked | An operator [pauses it or stops all agent traffic](governance.md#pause-and-stop). It holds within two seconds on every replica that reaches the database, and a replica that does not reach it stops serving agents after a minute |
 | The gateway is used to reach internal systems (SSRF) | Private addresses are refused unless allowed, checked after name resolution. Link-local and cloud metadata addresses are always refused. Redirects are not followed |
 | A token for another service is replayed | The audience must match. The caller's token is never sent upstream |
 | Secrets leak through responses to the model | Masking by field name and format |
@@ -27,6 +28,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 - **A malicious client.** It can confirm its own calls. Use access rules for callers you do not trust.
 - **Data in ordinary responses.** A tool result can itself contain instructions for the model. The gateway masks sensitive values in results but does not judge their text.
 - **Mistakes in review.** Risk classification and findings are aids.
+- **A call that has already left.** A pause or a stop refuses what comes after it. A call that is at an upstream API at that moment cannot be recalled, and the upstream may complete it.
 
 ## Hardening checklist
 
@@ -38,6 +40,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 - [ ] Upstream credentials with the least access that the approved tools need
 - [ ] Process logs shipped off the machine
 - [ ] Alerts from [Deployment](deployment.md#monitoring)
+- [ ] More than one person with the `approver` or `admin` role, so that someone can pause an agent at any hour, and each agent with an owner on record
 
 ## Known limits
 
@@ -49,6 +52,7 @@ Version 0.1 does not have:
 - GraphQL, gRPC and multipart uploads.
 - OpenTelemetry export. It has Prometheus metrics, logs and trace propagation.
 - Master key rotation, and retention for the audit log.
+- Automatic pausing. An agent is paused by a person. Nothing pauses one because of what it does.
 - An independent security audit.
 
 Rate limits use fixed windows, so a caller can briefly reach twice the limit across a boundary. All callers of a public server without a credential share one limit.

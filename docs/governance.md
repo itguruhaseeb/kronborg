@@ -13,7 +13,7 @@ flowchart LR
   A2[Source changes] -->|detected| B
 ```
 
-A **service** is one upstream API. Each version of its definition is an immutable **revision**. At most one is live. An **MCP server** publishes tools from one or more services to the callers its rules allow.
+A **service** is one upstream API. Each version of its definition is an immutable **revision**. At most one is live. An **MCP server** publishes tools from one or more services to the callers its rules allow. An **agent** is a caller with keys of its own: one assistant, pipeline or scheduled job, with an owner on record.
 
 ## Reviews
 
@@ -114,13 +114,23 @@ For an MCP server, a recorded difference is about the tools at one address. It e
 
 The service page shows since when the source has differed and how many tools are withheld.
 
+## Agents
+
+An agent is one program that calls tools with a key of its own. The console lists them under **Agents**. Each has a name, an **owner**, which is the team or person to ask about it, a **purpose** in a sentence, an optional daily limit, and its keys. The console asks for the owner when an agent is added. The list shows whether each agent is active or [paused](#pause-and-stop), and when it last called a tool.
+
+Give each agent a record and a key of its own, and not one key to several. Then its calls can be told apart in the audit log, its limit is its own, and it can be paused alone.
+
+People who sign in through your identity provider are not in this list. They have no key here, and a rule names them as a user or through a group.
+
+Agents were called consumers before 0.2. The management API still answers at `/api/consumers`, and a rule written as `consumer:<id>` still matches. The audit log names an agent's calls `consumer:<identifier>` as before, so that records from before and after the change read alike.
+
 ## Access rules
 
 An MCP server has a list of rules. A caller gets a tool if any one rule allows it. No rule means no access.
 
 | Field | Meaning |
 |---|---|
-| `subject` | `consumer:<id>`, `group:<name>`, `user:<subject>`, `authenticated` or `public` |
+| `subject` | `agent:<id>`, `group:<name>`, `user:<subject>`, `authenticated` or `public`. `consumer:<id>` is the earlier spelling of `agent:<id>` and means the same |
 | `max_risk` | The highest risk this caller may use |
 | `tools` | Name patterns such as `orders_get*`. Empty means all |
 | `skip_confirmation` | For unattended jobs that have nobody to ask |
@@ -153,9 +163,41 @@ The client shows the question, so a malicious client could answer it by itself. 
 ## Limits
 
 - **Per server:** calls per minute for each caller, in fixed one-minute windows.
-- **Per consumer:** calls per UTC day, across all servers.
+- **Per agent:** calls per UTC day, across all servers.
 
 With PostgreSQL, replicas share both counts. If the database is unreachable, each replica counts calls per minute by itself, and calls that depend on a daily quota are refused.
+
+## Pause and stop
+
+Three controls stop calls at once, without touching keys, rules or revisions. Each needs a reason. The reason goes into the audit log and is never shown to the caller.
+
+| Control | What it stops | Who may | Who may lift it |
+|---|---|---|---|
+| Pause an agent | Every request made with that agent's keys, on every MCP server | `approver` or `admin` | `admin` |
+| Pause a person | Every request made with that person's tokens, on every MCP server | `approver` or `admin` | `admin` |
+| Stop all agent traffic | Every request to every MCP server, whether it comes with a key, with a token or with neither | `approver` or `admin`, after typing `stop everything` | `admin` |
+
+In the console, **Pause…** stands beside each agent on the Overview and under **Agents**. **Pause a person…** is under **Agents** once an issuer is set up. **Stop all agents…** is at the top of both pages. While everything is stopped, a red banner on every page says who stopped it, when and why. Operators, the console and the management API keep working throughout.
+
+![The Agents page with one agent paused and all agent traffic stopped](images/agents.png)
+
+**What a stopped caller gets.** A tool call is answered with a tool error: "An operator paused this agent.", or "An operator stopped all agent traffic on this gateway." Every other request, such as asking for the list of tools, gets the same words as an error with the code `-32030`. So a paused agent sees an error and never an empty list. The caller learns nothing else: not the reason, and not whether the tool it asked for exists. Each refused call is recorded with the outcome `paused`.
+
+**How fast.** The replica that takes the stop holds it before it answers the operator. The other replicas ask the database twice a second. A call that starts more than two seconds after a stop was acknowledged is refused on every replica that reaches the database. A replica that does not reach the database cannot learn of a stop. It goes on with the configuration it has for `KRONBORG_MAX_CONFIG_AGE` seconds, 60 unless you change it, then refuses all agent traffic and reports not ready until it has read the database again. On such a replica a stop therefore holds after that time at the latest, and not after two seconds. [Deployment](deployment.md#when-things-fail) says what this means for an outage of the database.
+
+**Work that is already running.**
+
+- A call that is at an upstream API when the stop arrives cannot be recalled. The upstream may have acted on it, or may yet. The gateway stops waiting for it, does not pass its answer on, and records the call as `paused` with `sent: true`. The dialogs that pause and stop say how many such calls there are at that moment, and the audit record of the stop keeps the number.
+- A [confirmation](#confirmation) that a person gave before the stop cannot be used while it holds.
+- A stream that a client holds open to hear about changes is closed.
+
+**How long.** A stop holds until an administrator lifts it. It is stored in the database, it is read before a starting gateway serves its first request, and a replica that loses the database afterwards keeps it. Pausing what is already paused changes nothing: the first operator, time and reason stay on record. Removing an agent ends its pause, because its keys are gone with it.
+
+**A pause is not a revocation.** The keys stay valid, and the agent works again the moment it is resumed. To end a key for good, revoke it. An agent also has an older switch, `disabled`, which refuses its keys as if they were unknown and keeps no record of who set it or why. The console shows that switch only on an agent that has it set, so that it can be cleared. Use a pause in its place.
+
+**The record.** `agent.pause`, `agent.resume`, `user.pause`, `user.resume`, `gateway.stop` and `gateway.resume` are audit records with the operator, the time and the reason. A resume also records who had stopped it, when and why.
+
+Nothing pauses an agent by itself yet. These are controls for a person.
 
 ## Masking
 

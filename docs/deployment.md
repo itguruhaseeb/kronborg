@@ -57,23 +57,31 @@ These were tested on the Compose deployment by calling a tool several times a se
 | Event | Effect |
 |---|---|
 | A replica is stopped or killed | Its calls move to the others. Some take up to about a second longer |
-| PostgreSQL is unreachable | Replicas keep serving the last configuration. Calls that depend on a daily quota are refused. Changes and sign-in stop |
+| PostgreSQL is unreachable for up to a minute | Replicas keep serving the last configuration. Calls that depend on a daily quota are refused. Changes and sign-in stop |
+| PostgreSQL is unreachable for longer | After `KRONBORG_MAX_CONFIG_AGE` seconds, 60 by default, a replica answers every MCP request with the status 503 and reports not ready. It serves again as soon as it has read the database |
 | An upstream fails repeatedly | Calls to it are refused at once for 10 seconds, then tried again. Other services are unaffected |
 | Audit records cannot be stored | They queue in memory, and calls pause when the queue is full. Records queued when a process dies survive only in its log |
+
+**Why a replica stops serving agents after a minute without the database.** An operator can [pause an agent or stop all agent traffic](governance.md#pause-and-stop), and replicas learn of that from the database, twice a second. A replica that cannot read the database cannot learn of it. It is given `KRONBORG_MAX_CONFIG_AGE` seconds, and then it takes itself out of service, so that a stop holds everywhere after that time at the latest. This is the one exception to the two seconds in which a stop otherwise takes hold. Pauses and stops that a replica already knows stay in force on it throughout.
+
+Before 0.2 a replica served its last configuration for as long as an outage lasted. `KRONBORG_MAX_CONFIG_AGE=0` keeps that: agents are served through an outage of any length, and a stop that is set during the outage reaches a cut-off replica only when the database is back. Choose by which is worse for you, agents that stand still while the database is away, or an agent that cannot be stopped while it is.
+
+Once every replica reports not ready, a load balancer or a Kubernetes Service has nowhere to send a request, and clients get its error in place of the gateway's own.
 
 ## Monitoring
 
 | Path | For |
 |---|---|
 | `/healthz` | Liveness |
-| `/readyz` | Readiness |
+| `/readyz` | Readiness. Not ready while shutting down, and once the configuration is older than `KRONBORG_MAX_CONFIG_AGE`. The answer has `config_current` and `database` |
 | `/metrics` | Prometheus. Needs an operator token unless `KRONBORG_PUBLIC_METRICS=true` |
 
 Useful alerts:
 
 - `kronborg_config_age_seconds > 30`: a replica cannot read its configuration.
 - `kronborg_pending_revisions > 0` for a day: a change waits for review.
-- A rise in `kronborg_auth_failures_total`, or in `kronborg_tool_calls_total` with `outcome="denied"`.
+- `kronborg_pauses > 0` for longer than you expect: an agent or a person is still paused, or all agent traffic is still stopped.
+- A rise in `kronborg_auth_failures_total`, or in `kronborg_tool_calls_total` with `outcome="denied"` or `outcome="paused"`.
 
 The gateway passes on `traceparent`, or starts a trace, and records the trace id with each call. It does not export spans itself.
 
@@ -82,6 +90,7 @@ The gateway passes on `traceparent`, or starts a trace, and records the trace id
 - **Back up the database and the master key, separately.** Without the key, stored credentials cannot be read and the audit log cannot be verified. There is no key rotation command yet.
 - Schema migrations run at startup. Back up first. With several replicas, update them one after another.
 - While replicas of two versions run side by side, each behaves as its own version does. So a fix in the newer version is complete only once the last older replica has stopped: until then, what the older version allowed is still possible through it. The newer replicas keep their own records out of an older replica's reach, and count what it did within a second or two of hearing of it. Keep that time short for a release that fixes a security problem.
+- Pausing and stopping came with 0.2, and a replica that runs 0.1 knows nothing of them: it goes on serving an agent that is paused, and it serves while everything is stopped. A rule written as `agent:<id>` matches nobody there, and an operator who holds only the `approver` role has no role there. So finish the upgrade before you rely on a pause, write rules as `agent:<id>` only after it, and do not pause in place of upgrading.
 - Going back to an earlier version needs that version to start on the database as the later one left it. The changelog of each release says whether it does.
 
 ## Size

@@ -2,6 +2,25 @@
 
 This project follows [semantic versioning](https://semver.org). Before 1.0, a minor version can contain breaking changes, which are listed here.
 
+## Unreleased, to be 0.2.0
+
+Agents with an owner, and the controls that stop them.
+
+- **Agents.** What was called a consumer is now an agent, in the console, in the documents and in the API. `/api/agents` is `/api/consumers` under the new name, and the old paths still answer in the same way. An agent has a `purpose`, and the console asks for the owner when an agent is added. The API shows for each agent whether it is `active` or `paused`, who paused it, when and why, when it last called a tool (`last_seen`), and how many of its calls are at upstream APIs now (`at_upstream`). Access rules take `agent:<id>`, and `consumer:<id>` still matches.
+- **Pause and resume.** An operator pauses one agent, or one person who signs in, and gives a reason: `POST /api/agents/{id}/pause`, `POST /api/pauses`. Every call of a paused caller is answered with "An operator paused this agent." and recorded as `paused`. Asking for the list of tools gets the same words as an error with the code `-32030`, not an empty list. The caller is never told the reason. Its keys stay valid, and a confirmation that a person gave before the pause cannot be used while it holds.
+- **Stop all agent traffic.** One control refuses every request to every MCP server: `POST /api/stop` with `"confirm": "stop everything"`. The console has it on the Overview and under Agents, asks for those words, and shows a banner on every page while the stop is on. Operators, the console and the management API keep working.
+- **How fast, and what it cannot do.** A stop holds on every replica within two seconds of being acknowledged, because replicas now ask the database twice a second. It is stored in the database, read before a starting gateway serves its first request, and kept by a replica that loses the database afterwards. A call that is at an upstream API when a stop arrives cannot be recalled. The gateway stops waiting for it, does not pass its answer on, and records it as `paused` with `sent: true`. The dialogs say how many such calls there are, and the audit record of the stop keeps the number. A stream that a client holds open is closed.
+- **A new role, `approver`,** may pause and stop. Resuming takes `admin`. With OAuth the group is `kronborg-approver`.
+- **A change in what happens without the database.** A replica that has not been able to read the database for 60 seconds now answers every MCP request with the status 503 and the code `-32031`, and reports not ready, until it has read the database again. Without that, a stop could not reach a replica that is cut off. Before, a replica served its last configuration for as long as the outage lasted. The new setting `KRONBORG_MAX_CONFIG_AGE` (Helm: `maxConfigAge`) changes the time, and `0` keeps the earlier behaviour. [Deployment](docs/deployment.md#when-things-fail) says what to weigh.
+- Audit log: `agent.pause`, `agent.resume`, `user.pause`, `user.resume`, `gateway.stop` and `gateway.resume`, each with the operator, the time and the reason. Metrics: `kronborg_pauses`, and `outcome="paused"` on `kronborg_tool_calls_total`. `/readyz` says whether the configuration is current (`config_current`).
+- Console: the page **Agents** replaces Consumers, and a link to the old address still leads there. The Overview lists the agents with **Pause…** beside each, so pausing one takes two clicks and a reason. A dialog opens with the focus in its first field. Calls that a pause refused count as stopped by the gateway in the chart. On a phone with larger text, a change that waits for review no longer runs into its date.
+- An operator's roles are one list wherever the API and the audit log show them, also for a role that 0.1 does not know.
+- The end-to-end test has 71 checks. Eleven are new: nine pause an agent and stop all agent traffic, and two read the log of that. `--no-stop` leaves out the three that stop everything, for a gateway that other agents are using.
+- Upgrading from 0.1: nothing to run. Every agent is active, and rules, keys and operators are unchanged.
+  - Read the point above about the database. If agents must be served through a long outage of the database, set `KRONBORG_MAX_CONFIG_AGE=0`.
+  - While a replica that runs 0.1 is still up, it knows nothing of pauses and stops and serves a paused agent. A rule written as `agent:<id>` matches nobody there, and an operator with only the `approver` role has no role there. Finish the upgrade before you rely on a pause.
+  - Going back to 0.1 works. Pauses, stops and `approver` roles stay in the database. They are not in force while 0.1 runs and are back with 0.2. The `purpose` of an agent is lost if 0.1 rewrites that agent.
+
 ## 0.1.2, 2027-01-01
 
 The rest of what the review behind 0.1.1 found, and a console that can be used on a phone. Everyone should upgrade. Nothing has to be run, and the notes on upgrading are at the end of the list.

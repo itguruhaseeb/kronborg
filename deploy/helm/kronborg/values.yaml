@@ -20,6 +20,9 @@ oidc:
   operatorIssuer: ""  # with several issuers: the one whose groups give operator roles
 egressAllow: []  # private networks the gateway may call, such as 10.20.0.0/16
 twoPersonReview: true
+# Seconds for which a replica serves agents without having read the database. After that it reports not
+# ready, because a pause or a stop may not have reached it. 0 serves through an outage of any length.
+maxConfigAge: 60
 extraEnv: []
 
 service:

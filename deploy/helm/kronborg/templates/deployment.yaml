@@ -39,6 +39,8 @@ spec:
               value: {{ join "," .Values.egressAllow | quote }}
             - name: KRONBORG_TWO_PERSON_REVIEW
               value: {{ .Values.twoPersonReview | quote }}
+            - name: KRONBORG_MAX_CONFIG_AGE
+              value: {{ .Values.maxConfigAge | quote }}
             - name: KRONBORG_LOG_JSON
               value: "true"
             {{- range $env, $key := dict "KRONBORG_DATABASE_URL" "database-url" "KRONBORG_MASTER_KEY" "master-key" "KRONBORG_BOOTSTRAP_TOKEN" "bootstrap-token" }}

@@ -61,8 +61,34 @@ for (const scheme of ["light", "dark"]) {
   await page.selectOption("select[aria-label='View as']", { label: "Nightly reports" });
   await page.waitForSelector("text=hidden");
   await shot("server", true);
-  await open("consumers");
-  await shot("consumers");
+  // One agent paused and all agent traffic stopped, then both resumed, so that the sample data is left as it was.
+  const answer = async (...values) => {
+    for (const [i, v] of values.entries()) await page.locator("dialog[open] input").nth(i).fill(v);
+    await page.click("dialog[open] button[type=submit]");
+    await page.waitForSelector("dialog[open]", { state: "detached" });
+  };
+  await open("agents");
+  await page.click("main .panel:has(h2:has-text('Nightly reports')) button:has-text('Pause')");
+  await page.waitForSelector("dialog[open]");
+  await answer("It read the orders of the wrong region last night");
+  await page.waitForSelector("main .notice");
+  await page.click("main button:has-text('Stop all agents')");
+  await page.waitForSelector("dialog[open]");
+  await page.locator("dialog[open] input").nth(0).fill("A key may have leaked. Stopped while we check");
+  await page.locator("dialog[open] input").nth(1).fill("stop everything");
+  await page.waitForTimeout(150);
+  await shot("stop");
+  await answer("A key may have leaked. Stopped while we check", "stop everything");
+  await page.waitForSelector(".banner");
+  await shot("agents");
+  await page.click(".banner button");
+  await page.waitForSelector("dialog[open]");
+  await answer("The key was rotated");
+  await page.waitForSelector(".banner", { state: "detached" });
+  await page.click("main button:has-text('Resume')");
+  await page.waitForSelector("dialog[open]");
+  await answer("Fixed in its configuration");
+  await page.waitForSelector("main .notice", { state: "detached" });
   await open("operators");
   await shot("operators");
   await open("audit");

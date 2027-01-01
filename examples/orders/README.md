@@ -30,8 +30,12 @@ examples/orders/e2e.py --url http://localhost:8080 --token "$KRONBORG_BOOTSTRAP_
 ```
 
 `--api` is the sample API as the gateway reaches it; `--api-direct` is the same API as the test
-reaches it. The test creates a service, servers and consumers with a random suffix, removes them
+reaches it. The test creates a service, servers and agents with a random suffix, removes them
 at the end, and resets the sample data. It exits 1 if any check fails.
+
+The test also stops all agent traffic on the gateway once, for about two seconds, to see that the
+stop holds on every replica. Run it against a gateway that is yours to test with, or pass
+`--no-stop` to leave those three checks out.
 
 ## The API
 
@@ -64,7 +68,7 @@ until a reviewer accepts it:
   recalled. Its declaration raises the risk, and a raise applies at once.
 - `refundOrder` moves money and declares a preview (`dry_run`). That is a claim as well: once a reviewer
   accepts it, a call with `dry_run` runs without asking a person. Until then it is confirmed like the refund.
-- `createOrder` can be compensated by `cancelOrder`, as long as the consumer can reach that tool.
+- `createOrder` can be compensated by `cancelOrder`, as long as the caller can reach that tool.
 
 The API also has three switches that the test uses, none of them published as tools:
 
@@ -87,9 +91,10 @@ After each step the test looks at the sample API directly, so a pass means the t
 | What the tools say | 16 to 21 | Every tool publishes a [digest](../../standards/tool-definition-digest.md) that a second implementation recomputes, the effect and undo tool are published as declared, and a preview that nobody accepted is not. |
 | Calls that should work | 22 to 26 | Reads, a search, a write, and a cancel that the declared undo restores, each confirmed upstream. |
 | Calls that should be stopped | 27 to 38 | Schema violations, masking, destructive calls without a person, a declined confirmation, an approval reused or moved to another order, a preview that nobody accepted, and an accepted one that changes nothing. |
-| Who may do what | 39 to 46 | Read-only consumers, guessed tool names, keys on the wrong server, a server without the undo tool, rate limits, and search mode under the same rules. |
-| The API changes | 47 to 54 | Drift opens a revision, agents keep the approved text, the hidden instructions are switched off, the weaker claim is called out, and quarantine withholds the changed tools. |
-| The record | 55 to 60 | Each call is logged with the digest and effect class in force, argument names without values, a verified chain, and metrics. |
+| Who may do what | 39 to 46 | Read-only agents, guessed tool names, keys on the wrong server, a server without the undo tool, rate limits, and search mode under the same rules. |
+| Stopping an agent | 47 to 55 | A paused agent gets an error and no tool list, none of its calls reaches the API two seconds later, it is not told the reason, other agents go on, and it works again when resumed. Stopping all agent traffic needs the words that confirm it, holds for every agent, and leaves operators working. |
+| The API changes | 56 to 63 | Drift opens a revision, agents keep the approved text, the hidden instructions are switched off, the weaker claim is called out, and quarantine withholds the changed tools. |
+| The record | 64 to 71 | Each call is logged with the digest and effect class in force, argument names without values, calls refused by a pause or a stop, who paused and resumed and why, a verified chain, and metrics. |
 
 The Rust integration tests in [`crates/server/tests`](../../crates/server/tests) cover the same
 ground case by case, on SQLite and on PostgreSQL. This test is the one to run against a real

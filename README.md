@@ -25,6 +25,7 @@ Most MCP gateways route to servers that already exist and trust what those serve
 - **Risk is explicit.** Each tool is read, write or destructive. An API's author can [declare what an operation does](standards/operation-effects.md), and the gateway treats that as a claim: it can raise a risk at once, and lower one only after a reviewer accepts it.
 - **Definitions are pinned.** Every published tool carries a [digest](standards/tool-definition-digest.md) of exactly what the agent reads. Approvals, confirmations and audit records refer to it, and clients can check it themselves.
 - **People stay in the loop.** Destructive calls ask the person through MCP elicitation. One approval covers one call with those exact arguments.
+- **Every agent has an owner and a stop button.** An operator pauses one agent, or stops all agent traffic, with a reason on record. It holds on every replica within two seconds.
 - **Credentials stay put.** Upstream secrets are encrypted and bound to the host they were stored for. Agents never see them.
 - **Large APIs fit.** Search mode replaces GitHub's 1,307 tools, about 565,000 tokens of definitions, with two tools of about 275 tokens.
 - **Current protocol.** It serves the stateless MCP 2026-07-28 and older clients (2025-03-26 to 2025-11-25) at the same URL.
@@ -77,7 +78,7 @@ Without Docker, with Rust and Python 3 installed, `make demo` starts a gateway a
 The repository carries a [sample application](examples/orders/README.md) and an end-to-end test that uses it the way a team would: register the API, review it, connect clients, make calls that should work and calls that should be stopped, change the API behind the gateway's back, and read the audit log. After each step the test looks at the sample API directly.
 
 ```bash
-make e2e                # a local gateway and the sample API: 60 checks, a few seconds once built
+make e2e                # a local gateway and the sample API: 71 checks, about ten seconds once built
 examples/orders/e2e.py --url http://localhost:8080 --token kbo_... \
     --api http://172.31.250.10:9100 --api-direct http://127.0.0.1:9100     # the Compose stack above
 ```
@@ -115,6 +116,7 @@ Both are version 0.1, published as public drafts for comment. The entry for `x-e
 |---|---|
 | ![Overview](docs/images/overview.png) Overview | ![An MCP server and its rules](docs/images/server.png) Who may use a server, and what they see |
 | ![Audit log](docs/images/audit.png) Audit log | ![Review in dark mode](docs/images/review-dark.png) Review, dark mode |
+| ![Agents, one paused, with all agent traffic stopped](docs/images/agents.png) Agents, one paused, and all agent traffic stopped | ![The dialog that stops all agent traffic](docs/images/stop.png) Stopping everything takes a reason and the words |
 
 ## Measured
 
@@ -148,7 +150,7 @@ Kronborg is young. Version 0.1 has automated tests and no production users yet. 
 | | |
 |---|---|
 | [Publish your first API](docs/getting-started.md) | From a definition to a working agent |
-| [Governance](docs/governance.md) | Reviews, risk, declared effects, digests, drift, access rules, confirmation, audit |
+| [Governance](docs/governance.md) | Reviews, risk, declared effects, digests, drift, agents, access rules, confirmation, pause and stop, audit |
 | [Standards](standards/README.md) | Operation Effects and Tool Definition Digest: specifications, vectors, reference code |
 | [Check a definition in a browser](https://itguruhaseeb.github.io/kronborg/) | A page that runs the compiler as WebAssembly and shows which operations change something without saying whether that can be undone. Nothing is uploaded. [How it is built](site/README.md) |
 | [Research](research/can-it-be-undone/README.md) | "Can It Be Undone?": what 13,255 delete operations in public API definitions say about recovery, with data and scripts |

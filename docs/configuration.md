@@ -21,6 +21,7 @@ Every setting is an environment variable and a flag of `kronborg serve`. For exa
 | `KRONBORG_EGRESS_ALLOW` | none | Private networks the gateway may call, as CIDRs |
 | `KRONBORG_EGRESS_PROXY` | none | Forward proxy for outbound requests. The proxy must then block private addresses itself |
 | `KRONBORG_DRIFT_INTERVAL` | `900` | Seconds between checks of registered sources. `0` turns them off |
+| `KRONBORG_MAX_CONFIG_AGE` | `60` | Seconds for which a replica serves agents without having read the database. After that it refuses agent traffic and reports not ready, because a [pause or a stop](governance.md#pause-and-stop) may not have reached it. `0` turns this off. [What to choose](deployment.md#when-things-fail) |
 | `KRONBORG_AUDIT_SYNC` | `false` | Return a result only once its audit record is committed |
 | `KRONBORG_MAX_REQUEST_BYTES` | `1048576` | Largest MCP request body |
 | `KRONBORG_PUBLIC_METRICS` | `false` | Serve `/metrics` without a token |

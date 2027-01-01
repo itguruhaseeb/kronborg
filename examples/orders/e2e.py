@@ -34,6 +34,7 @@ p.add_argument("--token", required=True, help="an operator token with the admin 
 p.add_argument("--api", default="http://127.0.0.1:9100", help="the sample API as the gateway reaches it")
 p.add_argument("--api-direct", help="the sample API as this script reaches it (default: the same)")
 p.add_argument("--keep", action="store_true", help="leave what the test created, to look at it in the console")
+p.add_argument("--no-stop", action="store_true", help="leave out the checks that stop all agent traffic on the gateway for a few seconds")
 args = p.parse_args()
 API = (args.api_direct or args.api).rstrip("/")
 URL = args.url.rstrip("/")
@@ -46,7 +47,7 @@ _spec.loader.exec_module(reference)
 
 MODERN, LEGACY = "2026-07-28", "2025-11-25"
 EFFECT, DIGEST = "io.github.itguruhaseeb/effect", "io.github.itguruhaseeb/digest"
-NEEDS_PERSON = -32021
+NEEDS_PERSON, PAUSED = -32021, -32030
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # these are local addresses
 results = []
 
@@ -178,9 +179,15 @@ def server(name, **body):
 
 
 def consumer(name, **body):
-    c = api("POST", "/consumers", {"slug": f"{name}-{run}", "name": f"E2E {name}", **body})
+    """An agent and a key for it. The API called an agent a consumer at first, and the test uses both names."""
+    c = api("POST", "/agents", {"slug": f"{name}-{run}", "name": f"E2E {name}", "owner": "E2E", "purpose": "Made by the end-to-end test.", **body})
     made["consumers"].append(c["id"])
     return c["id"], api("POST", f"/consumers/{c['id']}/keys", {"name": "e2e"})["token"]
+
+
+def turned_away(answers, words):
+    """Whether every one of these calls was answered with a tool error that has these words."""
+    return all(r and r.get("isError") and words in text(r) for r, _ in answers)
 
 
 def main():
@@ -315,7 +322,7 @@ def main():
     section("Who may do what")
     reader_id, reader = consumer("reader")
     narrow = server("narrow", members=[{"service_id": svc["id"], "exclude": ["reopenOrder"]}],
-                    access=[{"subject": f"consumer:{reader_id}", "max_risk": "read"}, {"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
+                    access=[{"subject": f"agent:{reader_id}", "max_risk": "read"}, {"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
     limited = server("limited", members=[{"service_id": svc["id"]}], rate_per_minute=3, access=[{"subject": f"consumer:{reader_id}", "max_risk": "read"}])
     search = server("search", mode="search", members=[{"service_id": svc["id"]}], access=[{"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
     settle()
@@ -344,6 +351,41 @@ def main():
     check("a tool found by search can be called", not error and result["structuredContent"]["id"] == 1002, str(error or result)[:300])
     _, _, v = finder.modern("tools/call", {"name": "call_tool", "arguments": {"name": T("deleteOrder"), "arguments": {"id": 1002}}})
     check("the same rules apply through search: deleting still needs a person", v.get("error", {}).get("code") == NEEDS_PERSON and order(1002) is not None, str(v)[:300])
+
+    section("Stopping an agent")
+    why = "Its owner asked for it while a fault is looked into"
+    api("POST", f"/agents/{reader_id}/pause", {"reason": why})
+    status, _, v = Client(narrow, reader).modern("tools/list")
+    check("a paused agent that asks for its tools is told that an operator paused it, and gets no list",
+          status == 403 and v.get("error", {}).get("code") == PAUSED and "paused this agent" in v["error"]["message"] and "result" not in v, f"{status} {v}"[:300])
+    time.sleep(2)
+    before = demo()["requests"]
+    answers = [Client(narrow, reader).call(T("getOrder"), {"id": 1001}) for _ in range(8)]
+    check("two seconds after the pause, none of its calls reaches the API, whichever replica takes it",
+          turned_away(answers, "paused this agent") and demo()["requests"] == before, f"{answers} {demo()['requests'] - before}"[:300])
+    check("the agent is not told the reason", why not in json.dumps([answers, v]))
+    result, error = Client(narrow, bot).call(T("getOrder"), {"id": 1001})
+    check("another agent on the same server goes on working", not error and result["isError"] is False, str(error or result)[:300])
+    shown = next(a for a in api("GET", "/agents") if a["id"] == reader_id)
+    check("the gateway shows who paused the agent, when and why",
+          shown["status"] == "paused" and shown.get("pause_reason") == why and shown.get("paused_by") and shown.get("paused_at"), str(shown)[:300])
+    api("POST", f"/agents/{reader_id}/resume", {"reason": "The fault is fixed"})
+    time.sleep(2)
+    answers = [Client(narrow, reader).call(T("getOrder"), {"id": 1001}) for _ in range(8)]
+    check("after an administrator resumes it, the agent works again", all(r and r["isError"] is False for r, _ in answers), str(answers)[:300])
+    if not args.no_stop:
+        status, v = api("POST", "/stop", {"reason": why}, expect=None)
+        check("stopping all agent traffic is refused without the words that confirm it", status == 400 and api("GET", "/stop")["stop"] is None, f"{status} {v}")
+        api("POST", "/stop", {"reason": why, "confirm": "stop everything"})
+        time.sleep(2)
+        before = demo()["requests"]
+        answers = [Client(ops, bot).call(T("getOrder"), {"id": 1001}) for _ in range(4)] + [Client(narrow, reader).call(T("getOrder"), {"id": 1001}) for _ in range(4)]
+        check("with everything stopped no agent gets through, and operators still do",
+              turned_away(answers, "stopped all agent traffic") and demo()["requests"] == before and api("GET", "/stop")["stop"]["reason"] == why, f"{answers}"[:300])
+        api("POST", "/stop/resume", {"reason": "The test is over"})
+        time.sleep(2)
+        answers = [Client(ops, bot).call(T("getOrder"), {"id": 1001}) for _ in range(4)] + [Client(narrow, reader).call(T("getOrder"), {"id": 1001}) for _ in range(4)]
+        check("after the resume the agents work again", all(r and r["isError"] is False for r, _ in answers), str(answers)[:300])
 
     section("The API changes behind the gateway's back")
     approved_text = listed[T("getOrder")]["description"]
@@ -381,11 +423,18 @@ def main():
     read = next((r for r in calls if r["action"] == T("getOrder") and r["target"].startswith(ops) and r["outcome"] == "ok"), {"detail": {}})
     check("a call is recorded with the digest and effect class of the definition that was in force",
           read["detail"].get("digest") == listed[T("getOrder")]["_meta"][DIGEST] and read["detail"].get("effect") == "read"
-          and all(r["detail"].get("digest", "").startswith("sha256:") for r in calls if r["outcome"] != "denied"), str(read)[:400])
+          and all(r["detail"].get("digest", "").startswith("sha256:") for r in calls if r["outcome"] not in ("denied", "paused")), str(read)[:400])
     outcomes = {r["outcome"] for r in calls}
     check("the log tells allowed, declined, denied, unconfirmed and rate-limited calls apart",
           {"ok", "declined", "denied", "confirmation_unavailable", "rate_limited"} <= outcomes, str(sorted(outcomes)))
     check("the log keeps argument names and not their values", "DROP TABLE" not in json.dumps(calls) and "Damaged" not in json.dumps(calls))
+    stopped = [r for r in calls if r["outcome"] == "paused"]
+    check("calls that a pause or a stop refused are recorded as paused, with which of the two it was",
+          {r["detail"].get("stopped") for r in stopped} == ({"caller"} if args.no_stop else {"caller", "everything"}), str(stopped)[:300])
+    changes = {r["action"]: r for r in api("GET", "/audit?kind=admin&limit=200") if r["action"].split(".")[-1] in ("pause", "resume", "stop")}
+    wanted = {"agent.pause", "agent.resume"} | (set() if args.no_stop else {"gateway.stop", "gateway.resume"})
+    check("pausing, stopping and resuming are in the log with the operator and the reason",
+          wanted <= set(changes) and all(changes[a]["actor"].startswith("operator:") and changes[a]["detail"].get("reason") for a in wanted), str(changes)[:400])
     previews = [r for r in calls if r["detail"].get("preview")]
     check("the preview call is recorded as a preview", len(previews) == 1, str(len(previews)))
     verify = api("GET", "/audit/verify")
@@ -397,6 +446,9 @@ def main():
 try:
     main()
 finally:
+    # Whatever happened above, the gateway is not left stopped. Removing an agent ends its pause.
+    if not args.no_stop:
+        api("POST", "/stop/resume", {"reason": "The end-to-end test is over"}, expect=None)
     if not args.keep:
         for s in made["servers"]:
             api("DELETE", f"/servers/{s}", expect=None)
