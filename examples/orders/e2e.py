@@ -545,6 +545,47 @@ def main():
           broken not in values(page) and str(broken) not in values(page)
           and not any(text in said for text in ("arrived broken", "one sentence for the customer", "Anything else")), said[:600])
 
+    section("Taking a call back")
+    # The agent cancels an order on a server that keeps arguments for undo. An approver takes the call back
+    # from the list of the agent's calls, once. A call that cannot be undone offers nothing.
+    keeper = server("keeper", keep_for_undo=True, confirm_at=None, members=[{"service_id": svc["id"]}], access=[{"subject": f"agent:{story_id}", "max_risk": "destructive"}])
+    settle()
+    hand = Client(keeper, story)
+    result, _ = hand.call(T("createOrder"), {"body": {"customer_id": 1, "items": [{"sku": "LAMP-02", "quantity": 1}]}})
+    wrong, gone = result["structuredContent"]["id"], None
+    result, _ = hand.call(T("createOrder"), {"body": {"customer_id": 1, "items": [{"sku": "LAMP-02", "quantity": 1}]}})
+    gone = result["structuredContent"]["id"]
+    hand.call(T("cancelOrder"), {"id": wrong})
+    hand.call(T("deleteOrder"), {"id": gone})
+    _, calls = as_approver("GET", f"/runs/outside?caller={caller}")
+    on_keeper = [s for s in calls.get("steps", []) if s.get("server") == keeper]
+    cancel = next((s for s in on_keeper if s["tool"] == T("cancelOrder")), {})
+    delete = next((s for s in on_keeper if s["tool"] == T("deleteOrder")), {})
+    kept = cancel.get("undo", {})
+    check("the cancelled order's call can be undone by an approver, and the deleted order's call cannot",
+          order(wrong)["status"] == "cancelled" and kept.get("state") == "open" and kept.get("may") is True and delete.get("outcome") == "ok" and "undo" not in delete,
+          f"{cancel} {delete}"[:400])
+    status, seen = as_approver("GET", f"/undo/{kept.get('id')}?whole=true")
+    sends = [(line["name"], line["value"]) for line in seen.get("sends", {}).get("lines", [])]
+    check("the approver sees what undoing does and exactly what is sent",
+          status == 200 and seen.get("offered") is True and seen["undo"]["tool"] == T("reopenOrder") and seen["undo"]["text"].startswith("Restores") and sends == [("id", str(wrong))],
+          f"{status} {seen}"[:400])
+    refused = [http("GET", f"{URL}/api/undo/{kept.get('id')}", None, token=t)[0] for t in (story, approver["token"] + "x")]
+    reached = demo()["requests"]
+    status, done = as_approver("POST", f"/undo/{kept.get('id')}/run", {"digest": seen.get("digest", "")})
+    check("the undo restores the order at the API, with one request",
+          status == 200 and done.get("outcome") == "ok" and order(wrong)["status"] == "pending" and demo()["requests"] == reached + 1 and refused == [401, 401],
+          f"{status} {done} {refused}"[:400])
+    again = [as_approver("POST", f"/undo/{kept.get('id')}/run", {"digest": seen.get("digest", ""), "again": True})[0] for _ in range(3)]
+    check("a call is undone once: pressing again sends nothing", again == [409, 409, 409] and demo()["requests"] == reached + 1 and order(wrong)["status"] == "pending", str(again))
+    undone = [r for r in api("GET", "/audit?kind=admin&limit=50") if r["action"] in ("undo.start", "undo.end") and r["detail"].get("undo", {}).get("id") == kept.get("id")]
+    _, calls = as_approver("GET", f"/runs/outside?caller={caller}")
+    after = next((s.get("undo", {}) for s in calls.get("steps", []) if s.get("server") == keeper and s["tool"] == T("cancelOrder")), {})
+    check("the log has the start and the end under the approver's name, with no value, and the agent's calls say who undid it",
+          sorted(r["action"] for r in undone) == ["undo.end", "undo.start"] and all(r["actor"] == f"operator:e2e-approver-{run}" for r in undone)
+          and not any(wrong in values(r) or str(wrong) in values(r) for r in undone)
+          and after.get("state") == "done" and after.get("last", {}).get("by") == f"operator:e2e-approver-{run}", f"{undone} {after}"[:500])
+
     section("Stopping an agent")
     why = "Its owner asked for it while a fault is looked into"
     api("POST", f"/agents/{reader_id}/pause", {"reason": why})
