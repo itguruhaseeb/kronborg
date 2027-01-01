@@ -11,7 +11,7 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | Method and path | Role | Does |
 |---|---|---|
 | `GET /api/me` | any | Who the token belongs to, and which issuers are trusted (`issuers`, `operator_issuer`) |
-| `GET /api/overview` | any | Totals and calls of the last 24 hours |
+| `GET /api/overview` | any | The figures of the console's first page. Under `waiting`, what waits for a person: `approvals` and `reviews`. Under `active`, who called a tool or a model in the last 24 hours: `callers`, `agents`, and `busiest`, the five who called most. Under `stopped`, what the gateway itself stopped in that time, [by reason](#shapes), the most frequent first. Under `today`, what the UTC day cost so far: `tokens`, `cost_micro`, `requests` and `resets_in_seconds`. Under `hours`, the tool calls of the last 24 hours by hour and `outcome`, each with `stopped`, which is true where the gateway stopped the call. Beside them the totals of what is in service |
 | `POST /api/compile` | publisher | Compiles a definition without storing it |
 | `GET /api/services` | any | Lists services |
 | `POST /api/services` | publisher | Registers a service |
@@ -44,9 +44,11 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `GET /api/approvals/{id}` | any | One [request](#shapes). For an approver with every value whole |
 | `POST /api/approvals/{id}/approve` | approver | Approves that one call. 403 for the caller itself and, with two-person review, for whoever issued the key that the call came with or a key of the calling agent that is active now. 409 when somebody decided first, when the request expired, when the tool changed since the call, when the agent was removed or turned off, or when the arguments can no longer be read. 503 when the decision cannot be written together with its audit record, and then nothing is stored |
 | `POST /api/approvals/{id}/refuse` | approver | Refuses it. Takes `note`, up to 500 characters, which the agent is told. 409 when somebody decided first or the request expired |
+| `GET /api/notifications` | any | Where notices about waiting calls go. `approvals.configured` says whether an address is set, and if so `format` (`generic` or `slack`), `host`, `signed`, and `refused` with the reason where the network rules do not let the gateway call that address. The address itself is never shown, because it can be a secret |
+| `POST /api/notifications/test` | admin | Sends one test notice there and answers `delivered`, and `problem` where it failed. Nothing is retried. 400 when no address is set |
 | `GET /api/operators`, `POST /api/operators` | admin | Operators, each with its `roles`. The response to creating one shows its token once |
 | `DELETE /api/credentials/{id}` | admin | Revokes a key or operator token |
-| `GET /api/audit` | auditor | Audit records, newest first. Filters: `kind`, `outcome`, `q`, `before`, `limit`. For the next page, pass the `at` of the last record as `before`. A page never ends between records of the same time, so it can be a little longer than `limit` |
+| `GET /api/audit` | auditor | Audit records, newest first. Filters: `kind`, `outcome`, `q`, `before`, `limit`. `outcome` takes one outcome, or several with commas between them. For the next page, pass the `at` of the last record as `before`. A page never ends between records of the same time, so it can be a little longer than `limit` |
 | `GET /api/audit/verify` | auditor | Checks every signature |
 | `GET /api/agents/{id}/uses` | any | What the agent may use, by the rules that serve its requests: under `servers` the tools on each MCP server that admits it, each with `risk`, `effect` and whether the gateway asks for confirmation first (`asks_first`); under `routes` the models on each model route; under `turned_off` the servers and routes that have a rule for it and are turned off. For auditors and approvers also `runs`, its newest five [runs](governance.md#runs) |
 | `GET /api/runs` | auditor or approver | The [runs](governance.md#runs) among the newest 3,000 calls, newest first, each with `caller`, `by` (`run` or `trace`), `id`, `first`, `last` and `totals`; and under `outside`, for each caller, how many of those calls belong to no run. `before` takes `more_before` of the last answer for older ones. It names a record, so no call is skipped or given twice |
@@ -117,6 +119,21 @@ For `basic`, the secret is `user:password`.
 `accept_effect` accepts what the definition [declares](governance.md#declared-effects) for that tool, and the risk follows the declaration. It is refused for a tool without a declaration. A `risk` given in the same override wins. `accept_preview` accepts the declared preview as well, and is refused unless the tool declares one and `accept_effect` is set with it. In a revision, each entry of `effective` has `declared` with the declared `class`, the `risk` it asks for, a `summary` in words, `in_force`, `accepted`, the declared `preview` if there is one, and `preview_accepted`. A preview counts only when `preview_accepted` is true.
 
 **Who brought a revision in.** Besides `created_by` and `edited_by`, a revision lists `contributors`: whoever chose the address its content was read from, and whoever asked for the check that found it. With [two-person review](governance.md#reviews), none of these may approve it, and neither may whoever last stored, replaced or removed the service's credential (see `credential.set_by_you` below). A service names who chose its source URL in `source_set_by`, a list: one name, or two where a database from 0.1.0 does not say which of two people it was, or none where nobody is on record. A revision repeats it as `service.source_set_by`.
+
+**Why the gateway stopped a call.** `stopped` in `GET /api/overview` groups the outcomes of calls and model requests that the gateway itself ended, so they never reached the API or the provider. Each group has a `reason`, its number of `calls`, and the `outcomes` in it with their `kind`:
+
+| `reason` | Outcomes |
+|---|---|
+| `paused` | `paused` |
+| `rule` | `denied`, `unknown_tool`, `unknown_model`, `blocked`, `approval_by_key_issuer`, `key_revoked` |
+| `person` | `declined`, `approval_refused` |
+| `asked` | `confirmation_requested`, `confirmation_unavailable`, `approval_requested`, `waiting_for_approval` |
+| `limit` | `rate_limited`, `quota_exceeded`, `too_many`, `approval_inbox_full` |
+| `budget` | `budget_exceeded` |
+| `check` | `invalid_arguments`, `bad_arguments`, `misconfigured`, `confirmation_rejected`, `approval_outdated`, `approval_too_large` |
+| `unavailable` | `quota_unavailable`, `budget_unavailable`, `approval_unavailable`, `not_current` |
+
+Every other outcome but `ok` is of a call that got past the gateway and failed there, or that the client ended. To read the records behind a group, pass its outcomes to `GET /api/audit` as `outcome`, with commas between them.
 
 **The credential of a service** is never shown. A service shows the host it is sent to as `credential_origin`, and the last change as `credential_changed`: `by`, `at`, and `stored`, which is false where the credential was removed. `by` is null for a credential that 0.1.0 stored, which kept the time only. The audit log has those changes as `service.credential`.
 
