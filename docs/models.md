@@ -75,6 +75,7 @@ Every refusal comes in the format of the API that was called, so an SDK raises i
 | 404 | `not_found` | No such route, a route that is turned off, or a caller that no rule of the route names |
 | 404 | `model_not_found` | The model is not offered, or this caller may not use it. Both read the same, and the provider is not called |
 | 400 | `invalid_json`, `missing_model` | The body is not a JSON object with a `model` |
+| 400 | `ambiguous_field` | A field at the top of the body is named twice, also in another case or spelling, or its name is not plain ASCII. The gateway decides by the model and the limits it reads and sends the body on as it came, so two readers must not be able to read it differently |
 | 413 | `request_too_large` | The body is larger than `KRONBORG_MODEL_MAX_REQUEST_BYTES` (20 MB) |
 | 403 | `agent_paused` | The agent is [paused, or all agent traffic is stopped](governance.md#pause-and-stop) |
 | 429 | `insufficient_quota` | The daily budget does not cover the request. `retry-after` holds the seconds until the budget starts again |
@@ -101,14 +102,19 @@ An answer that is not streamed is read whole, up to 64 MB, and then passed on.
 
 ## Usage, budgets and money
 
-The gateway reads the tokens from the provider's answer: input, output, and input read from the provider's cache. When the answer has no usage, or ends early because the client left or a stop came, it estimates from what passed (four characters a token) and marks the record `estimated`.
+The gateway reads the tokens from the provider's answer: input, output, and input read from the provider's cache. When the answer has no usage, or ends early because the client left or a stop came, it estimates from what passed, the text and the tool calls of the answer at four characters a token, and marks the record `estimated`.
 
 An agent can have a budget for each day in UTC, over all routes together: in tokens (input and output), in US dollars, or both. `PUT /api/agents/{id}/budget` with `{"daily_tokens": 200000, "daily_cost": 2.5}`, or **Set budget…** in the console.
 
-- Before a request goes out, the gateway reserves what it may cost: a token for every four characters of the request, 1,600 for every picture or file in it (`KRONBORG_MODEL_MEDIA_TOKENS`), and the output limit the request sets, or the route's `default_max_output` (4,096) when it sets none.
-- The request is let through only if what was used today, what is reserved by requests that are running, and this reservation fit in the budget. All replicas share one count in the database.
-- When the answer ends, the reservation is replaced by what the provider reported. This happens before the client gets the end of the answer, so an agent that asks again at once is not held back by its own last request.
-- A request can use more than it reserved, for example when the provider counts more input tokens than the estimate. So a budget can be passed by at most what the requests running at that moment were short. It cannot be passed by a request that starts afterwards.
+What a budget does: **no new request starts once the budget is used or reserved, and requests that are already running finish.** It is not a ceiling that usage can never pass.
+
+- Before a request goes out, the gateway reserves what it may cost: `R` = the characters of the request / 4, plus 1,600 for every picture or file in it (`KRONBORG_MODEL_MEDIA_TOKENS`), plus the output limit the request sets, or the route's `default_max_output` (4,096) when it sets none.
+- The request starts only if `used today + reserved by running requests + R` is within the budget. All replicas share one count in the database.
+- When the answer ends, `R` is replaced by what the provider reported. This happens before the client gets the end of the answer, so an agent that asks again at once is not held back by its own last request.
+- A request can use more than `R`, mostly because a provider counts more input tokens than four characters each, or more for a file than 1,600. So the budget can be passed by at most the sum, over the requests running at that moment, of `max(0, actual tokens - R)`. No request that starts afterwards adds to it.
+- An example. The budget is 10,000 tokens and 9,000 are used. A request with 2,000 characters and `max_tokens` 400 reserves 500 + 400 = 900, and 9,000 + 900 fits, so it starts. A second one at the same moment would make 10,800 and is refused. The provider then reports 1,300 tokens for the first: the day stands at 10,300, which is 300 over, and the 300 is the 400 by which that one request was short of its reservation, less the 100 that were free. Every later request is refused until the day ends.
+- An agent with a budget has at most 8 requests running at once (`KRONBORG_MODEL_MAX_CONCURRENT`), counted across all replicas, so at most 8 requests can be short at the same time. Set it to 1 and the budget can be passed by one request's shortfall at most. An agent without a budget has nothing to pass, and its 8 are counted on each replica by itself.
+- Usage above the budget is shown as it is, for example "24,000 of 10,000". The record of a request that used more than twice what was reserved for it carries `over_reservation: true`. If you see that for requests with files, raise `KRONBORG_MODEL_MEDIA_TOKENS`.
 - If a replica dies, its reservations lapse after the longest time a request may take, plus 30 seconds.
 - If the database cannot be asked, the request is refused.
 
@@ -145,6 +151,7 @@ A request is sent once more only if no connection to the provider could be made,
 - No fallback to another provider, no caching of answers, and no inspection of what is asked or answered.
 - A person who signs in has no budget. Budgets are for agents with a key. Their usage is shown, and they can be paused.
 - An agent without a budget is limited to its requests at once on each replica by itself, not across replicas. With a budget the limit holds across replicas.
+- A budget stops new requests. It does not cut a running request short, so usage can end above it by what the running requests were short of their reservations. [How much](#usage-budgets-and-money).
 - A new budget or route reaches the other replicas within about half a second, as every change does.
 - Tokens written to a provider's cache are counted and priced as input.
 - The daily quota of an agent counts tool calls, not model calls.

@@ -358,8 +358,18 @@ async fn serve(app: App, slug: String, format: Format, req: Request) -> Response
         let m = format!("The request is larger than this gateway accepts for a model, which is {limit} bytes.");
         return refuse(Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", m).final_answer());
     };
-    let Ok(mut parsed) = serde_json::from_slice::<Value>(&raw) else {
-        return refuse(Refusal::new(StatusCode::BAD_REQUEST, "invalid_json", "The body is not valid JSON.").final_answer());
+    let mut parsed = match usage::request(&raw) {
+        Ok(v) => v,
+        Err(usage::BadBody::NotJson) => {
+            return refuse(Refusal::new(StatusCode::BAD_REQUEST, "invalid_json", "The body is not a JSON object.").final_answer());
+        }
+        // Not recorded by name: the name is the client's text.
+        Err(usage::BadBody::Ambiguous(name)) => {
+            let m = format!(
+                "The field \"{name}\" is there twice, in this or another spelling, or is not plain ASCII. Each field may be named once."
+            );
+            return refuse(Refusal::new(StatusCode::BAD_REQUEST, "ambiguous_field", m).final_answer());
+        }
     };
     let Some(model) = parsed.get("model").and_then(Value::as_str).map(String::from) else {
         return refuse(Refusal::new(StatusCode::BAD_REQUEST, "missing_model", "The request names no model.").final_answer());
@@ -859,6 +869,11 @@ impl Job {
             let d = &mut self.rec.detail;
             (d["input_tokens"], d["output_tokens"], d["cached_tokens"]) = (tokens.input.into(), tokens.output.into(), tokens.cached.into());
             d["estimated"] = estimated.into();
+            // Far more than was held for it: the budget was passed by the difference while this ran.
+            // Said so that an administrator can see it and, for files, raise what is reserved for each.
+            if tokens.input + tokens.output > 2 * self.reserve.total() {
+                d["over_reservation"] = true.into();
+            }
             if let Some(c) = cost {
                 d["cost_micro"] = c.into();
             }

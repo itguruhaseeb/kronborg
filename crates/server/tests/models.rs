@@ -353,9 +353,15 @@ async fn usage_the_provider_does_not_report_is_estimated_and_marked() {
         assert_eq!((d["estimated"].as_bool(), d["input_tokens"].as_i64() > Some(0)), (Some(true), true), "{d}");
         if stream {
             assert_eq!(d["output_tokens"].as_i64(), Some(5), "{d}");
+        } else {
+            // Of an answer that is not streamed it is what the answer says, with the few words around it.
+            assert!((5..=10).contains(&d["output_tokens"].as_i64().unwrap()), "{d}");
         }
     }
-    assert_eq!(m.used().await["estimated_requests"], 2);
+    assert_eq!(m.anthropic(&message("abcdefgh")).await.status, 200);
+    let d = m.last().await["detail"].clone();
+    assert!(d["estimated"] == true && (5..=10).contains(&d["output_tokens"].as_i64().unwrap()), "{d}");
+    assert_eq!(m.used().await["estimated_requests"], 3);
     // A server that does not know `stream_options` is not asked for it.
     let mut p = m.g.api("GET", "/model-providers/oa", Value::Null).await.ok();
     for k in ["id", "credential", "routes", "breaker", "created_at"] {
@@ -488,7 +494,7 @@ async fn requests_that_are_no_requests_are_refused_in_the_providers_words() {
     // The same two in the OpenAI format, where the code says which it was.
     let post_chat =
         |body: &'static str| m.g.http.post(format!("{}/models/llm/v1/chat/completions", m.g.url)).bearer_auth(&m.key).body(body).send();
-    for (body, code) in [("{", "invalid_json"), ("[1]", "missing_model"), ("{}", "missing_model"), (r#"{"model": 7}"#, "missing_model")] {
+    for (body, code) in [("{", "invalid_json"), ("[1]", "invalid_json"), ("{}", "missing_model"), (r#"{"model": 7}"#, "missing_model")] {
         let r = post_chat(body).await.unwrap();
         assert_eq!(
             (r.status().as_u16(), r.json::<Value>().await.unwrap()["error"]["code"].as_str().map(String::from)),
@@ -586,6 +592,11 @@ async fn requests_at_once_overshoot_a_budget_by_no_more_than_they_were_short() {
     assert_eq!(used, admitted * 250);
     assert!(used <= budget + admitted * (250 - reserve), "overshoot is at most what the admitted requests were short: {used}");
     assert_eq!(m.seen() as i64, admitted);
+    // The API shows what was used in full, above the budget, and each record says that it used far more than was held for it.
+    let shown = m.g.api("GET", &format!("/agents/{}/budget", m.agent), Value::Null).await.ok();
+    assert!(shown["used"]["tokens"].as_i64().unwrap() > shown["budget"]["daily_tokens"].as_i64().unwrap(), "{shown}");
+    let marked = m.records().await.iter().filter(|r| r["outcome"] == "ok" && r["detail"]["over_reservation"] == true).count() as i64;
+    assert_eq!(marked, admitted);
 
     // The provider reports less than was reserved: no overshoot at all.
     m.budget_on(&second, (used + 300) as u64).await;
@@ -604,6 +615,11 @@ async fn requests_at_once_overshoot_a_budget_by_no_more_than_they_were_short() {
     }
     assert_eq!((after["tokens"].as_i64(), after["reserved_tokens"].as_i64()), (Some(used + admitted * 30), Some(0)), "{after}");
     assert!(after["tokens"].as_i64().unwrap() <= used + 300);
+    assert_eq!(
+        m.records().await.iter().filter(|r| r["detail"]["over_reservation"] == true).count() as i64,
+        marked,
+        "a request within its reservation carries no mark"
+    );
 }
 
 #[tokio::test]
@@ -1356,4 +1372,47 @@ async fn a_replica_that_has_lost_the_database_refuses_model_calls() {
     assert_eq!(m.seen(), before);
     // The replica that still reads the database serves on.
     assert_eq!(m.openai(&chat("hello")).await.status, 200);
+}
+
+#[tokio::test]
+async fn a_body_that_names_a_field_twice_is_refused_and_never_sent() {
+    // The agent may use mock-small and not mock-large. A body that says both, in a way the gateway
+    // and a provider could read differently, must not reach the provider at all.
+    let m = start_models(&[]).await;
+    let rest = r#""messages": [{"role": "user", "content": "hello"}]"#;
+    let bodies = [
+        format!(r#"{{"model": "mock-large", "model": "mock-small", {rest}}}"#),
+        format!(r#"{{"model": "mock-small", "model": "mock-large", {rest}}}"#),
+        format!(r#"{{"model": "mock-small", "Model": "mock-large", {rest}}}"#),
+        format!(r#"{{"model": "mock-small", "MODEL": "mock-large", {rest}}}"#),
+        format!(r#"{{"model": "mock-small", "mod\u0065l": "mock-large", {rest}}}"#),
+        // The same for what the reservation is made from, and for whether the answer is streamed.
+        format!(r#"{{"model": "mock-small", "max_completion_tokens": 1, "max_completion_tokens": 100000, {rest}}}"#),
+        format!(r#"{{"model": "mock-small", "max_tokens": 1, "Max_Tokens": 100000, {rest}}}"#),
+        format!(r#"{{"model": "mock-small", "max_to\u212Aens": 100000, {rest}}}"#),
+        format!(r#"{{"model": "mock-small", "stream": false, "Stream": true, {rest}}}"#),
+    ];
+    for body in &bodies {
+        for (path, kind) in [("/v1/chat/completions", "invalid_request_error"), ("/v1/messages", "invalid_request_error")] {
+            let r =
+                m.g.http
+                    .post(format!("{}/models/llm{path}", m.g.url))
+                    .bearer_auth(&m.key)
+                    .header("content-type", "application/json")
+                    .body(body.clone());
+            let r = r.send().await.unwrap();
+            let (status, e) = (r.status().as_u16(), r.json::<Value>().await.unwrap());
+            assert_eq!((status, e["error"]["type"].as_str()), (400, Some(kind)), "{body} {e}");
+            if path.ends_with("completions") {
+                assert_eq!(e["error"]["code"], "ambiguous_field", "{body}");
+            }
+        }
+    }
+    assert_eq!(m.seen(), 0, "none of them reached the provider");
+    // A name that comes twice further inside decides nothing here and is passed on as it came.
+    let inside = format!(r#"{{"model": "mock-small", "messages": [{{"role": "user", "role": "user", "content": "hello"}}]}}"#);
+    let r =
+        m.g.http.post(format!("{}/models/llm/v1/chat/completions", m.g.url)).bearer_auth(&m.key).body(inside.clone()).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(m.seen(), 1);
 }

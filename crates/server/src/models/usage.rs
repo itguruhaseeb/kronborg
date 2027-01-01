@@ -174,10 +174,15 @@ impl Meter {
 
     /// The usage of a whole answer that was not streamed.
     pub fn body(&mut self, format: Format, body: &[u8]) {
-        if let Ok(v) = serde_json::from_slice::<Value>(body)
-            && let Some(t) = tokens(format, &v["usage"])
-        {
+        let Ok(v) = serde_json::from_slice::<Value>(body) else { return };
+        if let Some(t) = tokens(format, &v["usage"]) {
             (self.reported, self.output_known) = (Some(t), true);
+        } else {
+            // No usage: what the answer says is counted, its text and the calls it asks for.
+            self.written += said(match format {
+                Format::Openai => &v["choices"],
+                Format::Anthropic => &v["content"],
+            });
         }
     }
 
@@ -273,6 +278,57 @@ pub fn scrub(bytes: Vec<u8>, secret: Option<&str>) -> Vec<u8> {
     out
 }
 
+/// The characters of every text in a part of an answer.
+fn said(v: &Value) -> u64 {
+    match v {
+        Value::String(s) => s.chars().count() as u64,
+        Value::Array(a) => a.iter().map(said).sum(),
+        Value::Object(o) => o.values().map(said).sum(),
+        _ => 0,
+    }
+}
+
+/// Why a request body is not passed on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BadBody {
+    NotJson,
+    /// A name at the top level that comes twice, also when the two differ only in case, or one that is not plain ASCII.
+    Ambiguous(String),
+}
+
+/// Reads a request body, and refuses one that two readers could understand differently.
+///
+/// The gateway decides by the `model`, `stream` and `max_tokens` it reads, and sends the client's
+/// bytes on. A body that names a field twice is read by the last name here and may be read by the
+/// first elsewhere. Some servers also take `Model` for `model`. So every name at the top level must
+/// be there once, whatever its case, and be plain ASCII, which rules out letters that only look alike.
+pub fn request(raw: &[u8]) -> Result<Value, BadBody> {
+    struct Top;
+    impl<'de> serde::de::Visitor<'de> for Top {
+        type Value = Result<Value, BadBody>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            let mut out = serde_json::Map::new();
+            let mut bad = None;
+            while let Some(name) = map.next_key::<String>()? {
+                let value: Value = map.next_value()?;
+                if !name.is_ascii() || !seen.insert(name.to_ascii_lowercase()) {
+                    bad.get_or_insert_with(|| name.chars().take(60).collect::<String>());
+                }
+                out.insert(name, value);
+            }
+            Ok(bad.map_or(Ok(Value::Object(out)), |n| Err(BadBody::Ambiguous(n))))
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    let read = serde::Deserializer::deserialize_map(&mut de, Top).map_err(|_| BadBody::NotJson)?;
+    de.end().map_err(|_| BadBody::NotJson)?;
+    read
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +413,41 @@ mod tests {
         assert_eq!(scrub(b"key sk-secret-1 and sk-secret-1.".to_vec(), Some("sk-secret-1")), b"key [removed] and [removed].");
         assert_eq!(scrub(b"nothing here".to_vec(), Some("sk-secret-1")), b"nothing here");
         assert_eq!(scrub(b"abc".to_vec(), None), b"abc");
+    }
+
+    #[test]
+    fn a_body_that_two_readers_could_understand_differently_is_refused() {
+        assert!(
+            request(br#"{"model": "a", "messages": [{"role": "user", "role": "x"}]}"#).is_ok(),
+            "only the top level decides anything here"
+        );
+        for (body, name) in [
+            (r#"{"model": "m-large", "model": "m-small"}"#, "model"),
+            (r#"{"model": "m-small", "Model": "m-large"}"#, "Model"),
+            (r#"{"model": "m-small", "mod\u0065l": "m-large"}"#, "model"),
+            (r#"{"max_tokens": 1, "MAX_TOKENS": 100000, "model": "a"}"#, "MAX_TOKENS"),
+            (r#"{"model": "a", "max_to\u212Aens": 100000}"#, "max_to\u{212A}ens"),
+            (r#"{"model": "a", "\u017Ftream": true}"#, "\u{17F}tream"),
+        ] {
+            assert_eq!(request(body.as_bytes()), Err(BadBody::Ambiguous(name.into())), "{body}");
+        }
+        for body in ["{", "[1]", "7", r#"{"model": "a"} x"#, ""] {
+            assert_eq!(request(body.as_bytes()), Err(BadBody::NotJson), "{body}");
+        }
+    }
+
+    #[test]
+    fn an_answer_without_usage_is_counted_by_what_it_says() {
+        let mut m = Meter::default();
+        m.body(Format::Openai, br#"{"choices": [{"message": {"content": "12345678", "tool_calls": [{"function": {"name": "find", "arguments": "{\"a\":1}"}}]}}]}"#);
+        let (t, estimated) = m.settle(11);
+        assert!(estimated && t.input == 11 && t.output >= 5, "{t:?}");
+        let mut m = Meter::default();
+        m.body(
+            Format::Anthropic,
+            br#"{"content": [{"type": "text", "text": "12345678"}, {"type": "tool_use", "name": "find", "input": {"q": "abcdefgh"}}]}"#,
+        );
+        let (t, estimated) = m.settle(3);
+        assert!(estimated && t.output >= 5, "{t:?}");
     }
 }

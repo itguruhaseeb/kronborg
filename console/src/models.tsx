@@ -438,6 +438,7 @@ function usedOf(u: Used, b?: Budget) {
     <>
       {num(u.tokens)}
       {limit}
+      {b?.daily_tokens && u.tokens > b.daily_tokens ? <small>over the budget: requests that were running when it was reached have finished</small> : null}
       {u.reserved_tokens > 0 && <small>{num(u.reserved_tokens)} held for requests that are running</small>}
       {u.estimated_requests > 0 && <small>estimated for {num(u.estimated_requests)} of the requests</small>}
     </>
