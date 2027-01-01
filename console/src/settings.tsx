@@ -203,7 +203,13 @@ export function SignInSettings({ me }: { me: Me }) {
                   return (
                     <tr key={p}>
                       <td>
-                        <b>{p}</b>
+                        {of[0].name ? (
+                          <>
+                            <b><bdi>{of[0].name}</bdi></b> <small className="mono">{p}</small>
+                          </>
+                        ) : (
+                          <b>{p}</b>
+                        )}
                         {of.length > 1 && <small> in {of.length} browsers</small>}
                       </td>
                       <td>{of[0].roles.join(", ")}</td>

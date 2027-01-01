@@ -241,7 +241,8 @@ function App() {
             );
           })}
           <footer>
-            <b>{me.label.replace(/^operator:/, "")}</b>
+            <b><bdi>{me.name || me.label.replace(/^operator:/, "")}</bdi></b>
+            {me.name && <small className="mono">{me.label}</small>}
             <small>{me.roles.join(", ")}</small>
             <button
               type="button"
