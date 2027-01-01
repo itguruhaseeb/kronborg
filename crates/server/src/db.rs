@@ -311,7 +311,10 @@ impl Db {
     /// beside this one takes no lock, and needs none: on a database that it can start on, these
     /// tables are either its own and there, or not its own.
     pub async fn prepare(&self, statements: &[&'static str]) -> anyhow::Result<()> {
-        let mut tx = self.pool.begin().await?;
+        // SQLite: a transaction that begins by reading cannot turn into a writing one once another
+        // replica has written in between, and gives up at once instead of waiting. One that says
+        // from the start that it will write waits its turn.
+        let mut tx = if self.sqlite { self.pool.begin_with("BEGIN IMMEDIATE").await? } else { self.pool.begin().await? };
         if !self.sqlite {
             sqlx::query("SELECT pg_advisory_xact_lock(4120340027001)::text").execute(&mut *tx).await?;
         }

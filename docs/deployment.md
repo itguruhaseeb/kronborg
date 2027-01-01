@@ -15,7 +15,7 @@ Replicas keep no state of their own. MCP 2026-07-28 has no sessions and the gate
 
 ```bash
 docker run -d --name kronborg -p 8080:8080 -v kronborg:/data \
-  -e KRONBORG_PUBLIC_URL=http://localhost:8080 ghcr.io/itguruhaseeb/kronborg:0.2.0
+  -e KRONBORG_PUBLIC_URL=http://localhost:8080 ghcr.io/itguruhaseeb/kronborg:0.2.1
 docker logs kronborg    # shows the first administrator token, once
 ```
 
@@ -25,7 +25,7 @@ To build it yourself, run `docker build -t kronborg .` in a clone of the reposit
 
 ## Docker Compose
 
-`compose.yaml` runs two replicas behind nginx with PostgreSQL. Copy `.env.example` to `.env`, fill in the three secrets and run `docker compose up -d`. This pulls the latest released image. Add `--build` to build from the source instead, or set `KRONBORG_IMAGE`, for example to `ghcr.io/itguruhaseeb/kronborg:0.2.0`, to stay on one version. Scale with `--scale gateway=4`.
+`compose.yaml` runs two replicas behind nginx with PostgreSQL. Copy `.env.example` to `.env`, fill in the three secrets and run `docker compose up -d`. This pulls the latest released image. Add `--build` to build from the source instead, or set `KRONBORG_IMAGE`, for example to `ghcr.io/itguruhaseeb/kronborg:0.2.1`, to stay on one version. Scale with `--scale gateway=4`.
 
 Put TLS in front of it before real use, and set `KRONBORG_PUBLIC_URL` to the `https://` address.
 
