@@ -901,7 +901,14 @@ async fn nobody_is_signed_in_when_the_sign_in_cannot_be_recorded() {
     let idp = provider().await;
     let g = gateway(&idp, &[]).await;
     flush(&g.app).await;
-    sqlx::query("ALTER TABLE audit RENAME TO audit_away").execute(&g.app.db.pool).await.unwrap();
+    // The log cannot be written. At its start the gateway may still be building an index on the table, which PostgreSQL
+    // does not let a rename cross: the rename is tried until that is over.
+    let mut tries = 0;
+    while let Err(e) = sqlx::query("ALTER TABLE audit RENAME TO audit_away").execute(&g.app.db.pool).await {
+        tries += 1;
+        assert!(tries < 50, "the audit table cannot be taken away: {e}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let mut b = Browser::default();
     let a = b.sign_in(&g).await;
     sqlx::query("ALTER TABLE audit_away RENAME TO audit").execute(&g.app.db.pool).await.unwrap();
