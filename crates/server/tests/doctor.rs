@@ -174,6 +174,27 @@ async fn a_service_that_does_not_answer_is_found() {
     assert!(found[0].fix.contains("Check the address and the port"), "{}", found[0].fix);
     assert!(found[1].message.contains("not an absolute http or https URL"), "{}", found[1].message);
 
+    // An address that is refused as written is not quoted back with what it carries, in any place.
+    for with_secret in [
+        "http://user:URLSECRET@127.0.0.1:9/books?api_key=QUERYSECRET",
+        "ftp://files.example.com/x?token=QUERYSECRET&u=URLSECRET",
+        "user:URLSECRET@host/books?api_key=QUERY%53ECRET",
+        &format!("{nothing}/books?api_key=QUERYSECRET#URLSECRET-not-sent"),
+    ] {
+        let r = doctor(&[
+            "--egress-allow",
+            "127.0.0.0/8",
+            "--service",
+            with_secret,
+            "--oidc-issuers",
+            "https://login:URLSECRET@127.0.0.1:9/realm",
+        ])
+        .await;
+        let all = format!("{}{}", r.text(), serde_json::to_string(&r).unwrap());
+        assert_eq!(problems(&r, "Service").len(), 1, "{all}");
+        assert!(!all.contains("URLSECRET") && !all.contains("QUERYSECRET") && !all.contains("QUERY%53ECRET"), "{with_secret}: {all}");
+    }
+
     // One that answers with a refusal of its own is reached, which is what was asked.
     let app = axum::Router::new()
         .route("/", get(|| async { axum::http::StatusCode::UNAUTHORIZED }))

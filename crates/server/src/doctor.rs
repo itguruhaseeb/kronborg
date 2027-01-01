@@ -152,6 +152,27 @@ fn secrets(cfg: &Config) -> Vec<String> {
     out
 }
 
+/// What in an address may be secret: the user, the password, and each value of the query, as
+/// written and as they read once decoded. Taken from the text itself, so that an address the
+/// gateway would refuse is covered as well.
+fn carried(address: &str) -> Vec<String> {
+    let mut out = vec![];
+    let (front, query) = address.split_once('?').map_or((address, ""), |(f, q)| (f, q.split('#').next().unwrap_or_default()));
+    let authority = front.split_once("://").map_or(front, |(_, rest)| rest).split('/').next().unwrap_or_default();
+    if let Some((user_info, _)) = authority.rsplit_once('@') {
+        out.push(user_info.to_string());
+        out.extend(user_info.split(':').map(String::from));
+    }
+    if !query.is_empty() {
+        out.push(query.to_string());
+        out.extend(query.split('&').filter_map(|pair| pair.split_once('=')).map(|(_, v)| v.to_string()));
+    }
+    let also: Vec<String> = out.iter().map(|s| decoded(s)).collect();
+    out.extend(also);
+    out.retain(|s| s.len() >= 4);
+    out
+}
+
 /// A password as it reads once its percent signs are resolved.
 fn decoded(s: &str) -> String {
     let b = s.as_bytes();
@@ -167,6 +188,11 @@ fn decoded(s: &str) -> String {
 pub async fn run(o: &Options) -> Report {
     let cfg = &o.config;
     let mut n = Notes { findings: vec![], secrets: secrets(cfg) };
+    // An address given to look at may carry a key of its own, in the user part or in the query.
+    for given in o.services.iter().map(String::as_str).chain(cfg.issuers()).chain([cfg.public_url()]) {
+        n.secrets.extend(carried(given));
+    }
+    n.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
 
     settings(cfg, &mut n);
     public_url(cfg, &mut n);
@@ -475,8 +501,12 @@ async fn reach(url: &str, egress: &Egress, allow: &[IpNet], proxied: bool) -> Re
             let ips: Vec<IpAddr> = ip.parse().into_iter().collect();
             return Err(refused(None, &ips, allow));
         }
-        Err(e @ EgressError::BadUrl(_)) => {
-            return Err((e.to_string(), "Give the whole address with http:// or https://, and no user name or password in it.".into()));
+        // Said in words of its own: the error would quote the address, with whatever it carries.
+        Err(EgressError::BadUrl(_)) => {
+            return Err((
+                "this is not an absolute http or https URL that the gateway would call".into(),
+                "Give the whole address with http:// or https://, and no user name or password in it.".into(),
+            ));
         }
     };
     match egress.client.get(u.clone()).timeout(Duration::from_secs(10)).send().await {

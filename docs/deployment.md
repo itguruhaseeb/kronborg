@@ -79,7 +79,7 @@ PROBLEM  Service http://orders.internal:8080/openapi.json: orders.internal stand
 
 A line that starts with `note` is worth knowing and keeps nothing from working. The command exits with 1 when it found a problem and with 0 otherwise, and `--json` prints the findings for a script. A setting that cannot be read at all, such as a network that is no network, is refused by name before any check runs, with the exit status 2.
 
-The doctor changes nothing: it creates no database, no key and no token, and it opens an SQLite database for reading only. It prints no secret. Passwords in addresses, the master key and tokens are left out of every line, and so is the query of any address.
+The doctor changes nothing: it creates no database, no key and no token, and it opens an SQLite database for reading only. Reading an SQLite database that a gateway has open gives its `kronborg.db-shm` file a new time stamp, and nothing in the database, its log or the key file changes. It prints no secret. Passwords in addresses, the master key and tokens are left out of every line, and so are the user part and the query of any address, also of one given with `--service`.
 
 What it cannot tell you: whether clients reach the public URL from where they are, and whether a credential you stored for a service is right. It looks from the place where it runs, so a name that only the cluster or the Compose network knows has to be checked from inside.
 

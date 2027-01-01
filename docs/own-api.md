@@ -18,11 +18,11 @@ The example is an API called "Warehouse stock" at `http://10.20.4.17:8080`, with
 - An API that the machine running the gateway can reach, and a credential for it that you are allowed to give to agents. Start with one that has limited rights.
 - Its OpenAPI 3.x or Swagger 2.0 definition, as an address or a file. If there is none, [record the application in a browser](getting-started.md#an-application-without-a-definition) and use the HAR file.
 
-The terminal commands use `curl` and `jq`, and these two lines:
+The terminal commands use `curl` 7.76 or later and `jq`, and these two lines. When the gateway refuses a request, the helper prints the gateway's answer, which says why:
 
 ```bash
 export KRONBORG_URL=http://localhost:8080 KRONBORG_TOKEN=kbo_...
-api() { curl -fsS -X "$1" -H "Authorization: Bearer $KRONBORG_TOKEN" -H 'Content-Type: application/json' "$KRONBORG_URL/api$2" ${3:+-d "$3"}; }
+api() { curl -sS --fail-with-body -X "$1" -H "Authorization: Bearer $KRONBORG_TOKEN" -H 'Content-Type: application/json' "$KRONBORG_URL/api$2" ${3:+-d "$3"}; }
 ```
 
 ## 1. Let the gateway reach the API
@@ -170,7 +170,7 @@ mcp '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stock_getIt
 
 The first prints the tool names. The second answers with what your API returned, under `result.content`. Use one of your own read tools and its arguments. A tool that sends a JSON body takes it under `body`, as the tool's `inputSchema` in the list shows.
 
-Then open **Audit log** in the console. Both requests are there, with the agent, the tool, the outcome and the names of the arguments. Argument values are never recorded.
+Then open **Audit log** in the console. The call is there, with the agent, the tool, the outcome and the names of the arguments. Argument values are never recorded. Listing the tools is not recorded: the log has calls and refusals, not every request.
 
 ## 7. Connect a client
 
@@ -227,7 +227,7 @@ Note the different form of the variable, `${env:KRONBORG_KEY}`. Source: Cursor's
 
 ### VS Code with GitHub Copilot
 
-VS Code's documentation now describes two places, both with the same `mcpServers` form: `~/.copilot/mcp-config.json` for yourself, and `.mcp.json` at the workspace's root to share with a team. In the editor, run **MCP: Add Server**, choose **HTTP**, enter the endpoint and choose **Copilot Global**. Then add the header in the file:
+VS Code's documentation now describes two places, both with the same `mcpServers` form: `~/.copilot/mcp-config.json` for yourself, and `.mcp.json` at the workspace's root to share with a team. The guided setup offers the workspace file only while the experimental setting `chat.mcp.workspaceRootConfig.enabled` is on. A file that is already there is read either way. In the editor, run **MCP: Add Server**, choose **HTTP**, enter the endpoint and choose **Copilot Global**. Then add the header in the file:
 
 ```json
 {
