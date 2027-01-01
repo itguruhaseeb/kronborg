@@ -157,6 +157,9 @@ shown = revision.get("credential", {}).get("identity", {})
 check("the review page names the mode, the token endpoint, the client, the audience, the scope and the issuer",
       (shown.get("mode"), shown.get("token_url"), shown.get("client_id"), shown.get("audience"), shown.get("scope"), shown.get("issuer"))
       == ("token_exchange", TOKEN_URL, GATEWAY_CLIENT[0], API_CLIENT[0], "orders", ISSUER), shown)
+goes = revision.get("credential", {}).get("tokens_sent_to", {})
+check("the review page says where every caller's token is sent, that an operator wrote that address, and that the way there is not encrypted",
+      (goes.get("address"), goes.get("published"), goes.get("encrypted")) == (TOKEN_URL, False, False), goes)
 api("POST", f"/revisions/{service['revision']}/approve", {"content_hash": revision["content_hash"], "note": "exchange check"})
 agent = api("POST", "/agents", {"slug": "nightly", "name": "Nightly job", "owner": "Finance systems", "purpose": "Has a key and no person."})
 key = api("POST", f"/agents/{agent['id']}/keys", {"name": "check", "expires_days": 1})["token"]
@@ -218,6 +221,25 @@ for what, change, says in (
 exchange()
 status, error, text = call(sign_in("erin"))
 check("with the settings right again, erin is erin at the API again", not error and '"you": "erin"' in text.replace('":"', '": "'), text[:300])
+
+# 6. With no token address set, the one that Keycloak publishes is taken, and the review page says so.
+exchange(token_url="")
+goes = api("GET", f"/revisions/{service['revision']}").get("credential", {}).get("tokens_sent_to", {})
+check("with no token address set, the review page shows the one Keycloak publishes and says that it is published",
+      (goes.get("address"), goes.get("published")) == (TOKEN_URL, True), goes)
+status, error, text = call(sign_in("dana"))
+check("and dana is dana at the API", not error and '"you": "dana"' in text.replace('":"', '": "'), text[:300])
+
+# 7. A caller's token is never sent to the API's own address.
+before = len(seen)
+for what, address in (("the API's own address", f"{BASE}/token"), ("the same address spelled another way", f"{BASE.replace('127.0.0.1', '127.0.0.1.')}/token")):
+    status, answer = send(f"{GATEWAY}/api/services/{service['id']}/credential",
+                          {"identity": {"mode": "token_exchange", "token_url": address, "client_id": GATEWAY_CLIENT[0], "audience": API_CLIENT[0], "scope": "orders"},
+                           "secret": GATEWAY_CLIENT[1]}, {"Authorization": f"Bearer {OPERATOR}"}, "PUT")
+    check(f"{what} is refused as the token address", status == 400 and "own API" in json.dumps(answer), f"{status} {answer}")
+status, error, text = call(sign_in("erin"))
+check("the setting from before still holds, and erin is erin at the API", not error and '"you": "erin"' in text.replace('":"', '": "'), text[:300])
+check("the API was sent that one call and nothing else", len(seen) == before + 1, seen[before:])
 
 print(f"\n{count - len(failed)} of {count} checks passed")
 sys.exit(1 if failed else 0)
