@@ -347,7 +347,7 @@ dialog footer .note { margin-right: auto; font-size: 0.88rem; }
   tr.open { background: var(--page); }
 
   /* What a change waits for and its date stand side by side while there is room, and one under the other when there is not. */
-  table.waiting > tbody > tr { display: flex; flex-wrap: wrap; justify-content: space-between; }
+  table.waiting > tbody > tr { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 0.8rem; }
   table.waiting > tbody > tr > td:first-child { flex: 0 0 100%; }
 
   /* The switch of a tool stands beside its name, not above it. */
