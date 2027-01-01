@@ -19,7 +19,13 @@ A **service** is one upstream API. Each version of its definition is an immutabl
 
 An approval names the hash of what the reviewer saw: the tools, the upstream address and the reviewer's changes. If any of these changed in the meantime, the approval fails.
 
-Set `KRONBORG_TWO_PERSON_REVIEW=true` to stop people approving their own work. Anyone who submitted or edited a revision then counts as an author.
+Set `KRONBORG_TWO_PERSON_REVIEW=true` to stop people approving their own work. Everyone who had a hand in a revision then counts as an author of it:
+
+- whoever submitted or edited it,
+- whoever chose the address its content was read from: the source URL of a definition, or the address of an MCP server,
+- whoever asked for the check that found a change at that address.
+
+A revision that the scheduled check raised has nobody who asked, and still has the person who chose the source. The review names all of them, and an approval by any of them is refused.
 
 A reviewer's changes carry over to the next revision only for tools whose definition stayed the same.
 
@@ -29,7 +35,7 @@ The compiler reports problems for the reviewer. Tools with a **high** finding st
 
 | Severity | Examples |
 |---|---|
-| High | The description hides something from the user, contains a pseudo-system tag, instructs the model about other tools, or has invisible characters |
+| High | The description hides something from the user, contains a pseudo-system tag, instructs the model about other tools, or has invisible characters: zero-width and direction marks, tag characters, fillers, and variation selectors where ordinary text has none |
 | Warning | A `GET` that looks like it changes something |
 | Info | Missing descriptions, a `POST` that looks read-only |
 
@@ -63,7 +69,7 @@ The gateway reads the declaration as a claim by the API's author, not as a fact.
 | The declaration asks for | What happens |
 |---|---|
 | More caution than the gateway would apply | The risk goes up at once. |
-| The same | The declaration is in force. Agents are told the effect, the undo tool and the preview. |
+| The same | The declaration is in force. Agents are told the effect and the undo tool. A declared preview waits for a reviewer all the same, see below. |
 | Less caution | Nothing changes. The review shows the claim, and a reviewer can **accept the declaration**. |
 
 ![A declaration that asks for less caution, waiting for the reviewer](images/effect.png)
@@ -73,7 +79,7 @@ An acceptance is tied to the content of the declaration. If a later revision dec
 Two parts of a declaration depend on the server that publishes the tool:
 
 - **Undo.** A tool counts as undoable only where the caller can reach the undo tool: it must be on the same server, and every rule that gives the tool must give the undo tool as well. Otherwise the tool counts as irreversible there, and its risk rises to match.
-- **Preview.** If an operation declares a preview argument, such as `dry_run`, a call with that argument counts as a read. It needs no confirmation and is logged as a preview.
+- **Preview.** An operation can declare a preview argument, such as `dry_run`: a call with it is said to change nothing. Nothing checks that, and if it is wrong, a real change runs without anyone being asked. So the review shows the declaration as a finding, the comparison calls out a preview that is new or changed, and a reviewer has to **accept the declaration** before it counts. Until then a call with that argument is treated like any other call to the tool, with the same risk and the same confirmation, and agents are not told about it. Once it is accepted and the declaration is in force, such a call counts as a read, needs no confirmation and is logged as a preview.
 
 `kronborg lint` prints the declared class next to the risk, with an asterisk on claims that are waiting.
 
@@ -90,9 +96,11 @@ kronborg digest tools-list.json --lock mcp.lock.json         # exit 1 if anythin
 
 ## When a source changes
 
-The gateway checks registered URLs every `KRONBORG_DRIFT_INTERVAL` seconds. A difference becomes a pending revision with a comparison: added and removed tools, changed text, new required inputs. Meanwhile agents keep the approved version.
+The gateway checks registered URLs every `KRONBORG_DRIFT_INTERVAL` seconds. It compares the source with what agents use now, the live revision at its address, also while another revision waits for review. A difference becomes a pending revision with a comparison: added and removed tools, changed text, new required inputs. Meanwhile agents keep the approved version.
 
 Turn on **quarantine** for a service to also withhold the changed tools until review. Use it where calling a tool with an outdated definition could do harm.
+
+A quarantine ends in two ways only: the source goes back to what is live, or a reviewer decides about the change. Approving the changed definition publishes it. Rejecting it brings the approved tools back, and the same change is not raised again. Uploading another definition, or approving or rejecting one, is not a decision about the change: the tools that still differ from the source stay withheld, and the next check puts the change up for review again. While tools are withheld, the quarantine cannot be switched off and the source address cannot be changed. The service page shows since when the source has differed and how many tools are withheld.
 
 ## Access rules
 
@@ -111,9 +119,17 @@ An MCP server has a list of rules. A caller gets a tool if any one rule allows i
 
 By default a destructive call needs a person's yes. The gateway answers the first request with an MCP elicitation, the client shows it, and the client repeats the call with the answer. The approval is sealed, expires after 5 minutes, works once, and covers one caller, one tool definition and those exact arguments.
 
+The question lists the arguments one per line, each under the name of the field it sits in, such as `body.subject`. Line breaks inside a value, invisible characters and characters that reorder text on a screen are written as escapes, so a value cannot pass for a second line or hide part of itself. A call too large to show whole, which is more than 4,000 characters or a value of more than 400, is still asked about, with three safeguards:
+
+- The first line says that not all of the call is shown, and how many values are shortened or left out.
+- The shortest values come first, so a long value cannot push a short one out of sight.
+- A shortened value keeps its beginning and its end and says how many characters are missing between them.
+
+The audit record of the question notes how much was shown. Decline such a call if you need to see all of it.
+
 Clients on a protocol older than 2026-07-28 cannot be asked this way. The gateway refuses the call and explains why, unless the caller's rule skips confirmation.
 
-A call that uses an operation's [declared preview](#declared-effects) changes nothing, so it is not confirmed.
+A call that uses an operation's [declared preview](#declared-effects) is not confirmed once a reviewer has accepted that declaration. Until then it is confirmed like any other call.
 
 The client shows the question, so a malicious client could answer it by itself. Confirmation protects people from a mistaken or manipulated model, not from their own client. For that, use access rules.
 

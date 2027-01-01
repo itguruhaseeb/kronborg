@@ -42,20 +42,20 @@ kronborg lint examples/orders/openapi.json
 
 ```text
 Northwind Orders 1.0.0: 10 tools, about 955 tokens
-RISK        EFFECT       QUALITY TOKENS  NAME
-read        read             100    103  listOrders
-write       compensable      100    144  createOrder
-read        read             100     60  getOrder
-destructive irreversible      95     63  deleteOrder
-write       read*            100    133  searchOrders
-destructive reversible*      100     75  cancelOrder
-write       reversible       100     64  reopenOrder
-destructive irreversible      95    129  refundOrder
-read        read             100     64  getCustomer
-destructive irreversible     100    120  notifyCustomer
+RISK        EFFECT        QUALITY TOKENS  NAME
+read        read              100    103  listOrders
+write       compensable       100    144  createOrder
+read        read              100     60  getOrder
+destructive irreversible       95     63  deleteOrder
+write       read*             100    133  searchOrders
+destructive reversible*       100     75  cancelOrder
+write       reversible        100     64  reopenOrder
+destructive irreversible*      95    129  refundOrder
+read        read              100     64  getCustomer
+destructive irreversible      100    120  notifyCustomer
 ```
 
-RISK is what the gateway applies and EFFECT is the class the definition declares. An asterisk marks a declaration that asks for less caution than the gateway applies. It waits for a reviewer.
+RISK is what the gateway applies and EFFECT is the class the definition declares. An asterisk marks a declaration that asks for less caution than the gateway applies: a lower risk, or a preview, which is a form of the call that would run unconfirmed. It waits for a reviewer.
 
 Compute digests for any MCP server's tools, and fail a build when one changes:
 

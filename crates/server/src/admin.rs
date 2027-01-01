@@ -367,6 +367,8 @@ async fn create_service(State(app): State<App>, op: Operator, Json(b): Json<NewS
         settings: b.settings,
         live_revision: None,
         last_check: None,
+        source_set_by: Some(op.label.clone()),
+        drift: None,
         created_at: now(),
     };
     // Compile first, so a bad definition leaves nothing behind.
@@ -420,7 +422,7 @@ async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog,
     if svc.auth != UpstreamAuth::None {
         store_secret(app, &svc.id, &base, &secret).await?;
     }
-    let r = registry::submit(app, &svc, catalog, base, "upload", &op.label, "").await?;
+    let r = registry::submit(app, &svc, catalog, base, "upload", &op.label, "", vec![]).await?;
     log(app, op, "service.create", &svc.slug, json!({ "tools": r.catalog.tools.len(), "base_url": r.base_url, "catalog": r.catalog_hash }))
         .await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": svc.id, "slug": svc.slug, "revision": r.id }))).into_response())
@@ -443,26 +445,57 @@ struct PatchService {
 
 async fn patch_service(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<PatchService>) -> Api {
     need(&op, Role::Publisher)?;
-    let mut s = find_service(&app, &id).await?;
-    if let Some(n) = b.name.filter(|n| !n.trim().is_empty()) {
-        s.name = n;
+    let id = find_service(&app, &id).await?.id;
+    if let Some(u) = b.source_url.as_ref().filter(|u| !u.is_empty()) {
+        app.egress.check(u).map_err(|e| bad(format!("Source URL: {e}.")))?;
     }
-    if let Some(o) = b.owner {
-        s.owner = o;
+    if let Some(x) = &b.settings {
+        check_settings(x)?;
     }
-    if let Some(u) = b.source_url {
-        if !u.is_empty() {
-            app.egress.check(&u).map_err(|e| bad(format!("Source URL: {e}.")))?;
+    let mut held = false;
+    let change = |s: &mut Service| {
+        // While changed tools are withheld, only a reviewer's decision about the change brings them
+        // back. So the two things that would do it by another way stay as they are: the setting, and
+        // the address that the live revision is compared with.
+        let lifts =
+            b.settings.as_ref().is_some_and(|x| !x.quarantine_on_drift) || b.source_url.as_ref().is_some_and(|u| *u != s.source_url);
+        held = s.drift.is_some() && s.settings.quarantine_on_drift && lifts;
+        if held {
+            return false;
         }
-        s.source_url = u;
+        if let Some(n) = b.name.as_ref().filter(|n| !n.trim().is_empty()) {
+            s.name = n.clone();
+        }
+        if let Some(o) = &b.owner {
+            s.owner = o.clone();
+        }
+        if let Some(u) = &b.source_url {
+            if *u != s.source_url {
+                s.source_set_by = Some(op.label.clone());
+            }
+            s.source_url = u.clone();
+        }
+        if let Some(x) = &b.settings {
+            s.settings = x.clone();
+        }
+        true
+    };
+    let s = app.db.modify(Table::Services, &id, change).await?.ok_or_else(|| missing("service"))?;
+    if held {
+        return Err(conflict(
+            "The source of this service differs from its live revision, and the changed tools are withheld until a reviewer \
+             approves or rejects that change. Until then the source address and the quarantine setting stay as they are.",
+        ));
     }
-    if let Some(x) = b.settings {
-        check_settings(&x)?;
-        s.settings = x;
-    }
-    app.db.put(Table::Services, &s.id, &s.slug, &s).await?;
     app.commit().await?;
-    log(&app, &op, "service.update", &s.slug, json!({ "source_url": s.source_url, "settings": s.settings })).await?;
+    log(
+        &app,
+        &op,
+        "service.update",
+        &s.slug,
+        json!({ "source_url": s.source_url, "source_set_by": s.source_set_by, "settings": s.settings }),
+    )
+    .await?;
     Ok(Json(json!(s)))
 }
 
@@ -493,7 +526,12 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         store_secret(&app, &s.id, &target.base_url, &b.secret).await?;
     }
     s.auth = b.auth;
-    app.db.put(Table::Services, &s.id, &s.slug, &s).await?;
+    app.db
+        .modify(Table::Services, &s.id, |x: &mut Service| {
+            x.auth = s.auth.clone();
+            true
+        })
+        .await?;
     app.commit().await?;
     // The secret itself is never logged.
     log(&app, &op, "service.credential", &s.slug, json!({ "auth": s.auth, "origin": origin(&target.base_url) })).await?;
@@ -535,7 +573,10 @@ async fn create_revision(State(app): State<App>, op: Operator, Path(id): Path<St
         ("", None) => return Err(bad("Enter a base URL.")),
         (u, _) => check_base(&app, u)?,
     };
+    // Content read from the source has the source's chooser as an author, whoever asked for the reading.
+    let mut choosers = vec![];
     let catalog = if b.spec.trim().is_empty() {
+        choosers = registry::source_choosers(&s, &revisions, &base);
         registry::fetch(&app, &s, &base).await.map_err(|e| bad(format!("Could not read the definition: {e}.")))?.0
     } else if s.kind == ServiceKind::Mcp {
         return Err(bad("An MCP server's tools are read from the server, not uploaded."));
@@ -546,7 +587,7 @@ async fn create_revision(State(app): State<App>, op: Operator, Path(id): Path<St
     if current.is_some_and(|c| c.catalog_hash == hash && c.base_url == base && matches!(c.status, Status::Live | Status::Pending)) {
         return Ok(Json(json!({ "unchanged": true, "revision": current.map(|c| &c.id) })).into_response());
     }
-    let r = registry::submit(&app, &s, catalog, base, "upload", &op.label, &b.note).await?;
+    let r = registry::submit(&app, &s, catalog, base, "upload", &op.label, &b.note, choosers).await?;
     log(&app, &op, "revision.create", &s.slug, json!({ "revision": r.number, "catalog": r.catalog_hash, "base_url": r.base_url })).await?;
     Ok((StatusCode::CREATED, Json(json!({ "unchanged": false, "revision": r.id, "diff": r.diff }))).into_response())
 }
@@ -562,7 +603,7 @@ async fn edit_live(State(app): State<App>, op: Operator, Path(id): Path<String>)
         return Ok(Json(json!({ "revision": p.id })).into_response());
     }
     let live = revisions.iter().find(|r| r.status == Status::Live).ok_or_else(|| conflict("Nothing is live yet."))?;
-    let r = registry::submit(&app, &s, live.catalog.clone(), live.base_url.clone(), "edit", &op.label, "").await?;
+    let r = registry::submit(&app, &s, live.catalog.clone(), live.base_url.clone(), "edit", &op.label, "", vec![]).await?;
     log(&app, &op, "revision.create", &s.slug, json!({ "revision": r.number, "origin": "edit" })).await?;
     Ok((StatusCode::CREATED, Json(json!({ "revision": r.id }))).into_response())
 }
@@ -570,7 +611,7 @@ async fn edit_live(State(app): State<App>, op: Operator, Path(id): Path<String>)
 async fn check_now(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api {
     need(&op, Role::Publisher)?;
     let s = find_service(&app, &id).await?;
-    Ok(Json(json!(registry::check_drift(&app, &s).await.map_err(|e| bad(e.to_string()))?)))
+    Ok(Json(json!(registry::check_drift(&app, &s, Some(&op.label)).await.map_err(|e| bad(e.to_string()))?)))
 }
 
 // ---------- Revisions ----------
@@ -605,9 +646,12 @@ fn revision_view(r: &Revision, slug: &str) -> Value {
         .iter()
         .map(|t| {
             let e = r.effective(t);
-            let declared = e.effect.as_ref().map(
-                |x| json!({ "class": x.class(), "risk": x.risk(), "summary": x.summary(), "in_force": e.effect_in_force().is_some() }),
-            );
+            // The declaration as the definition makes it. The effective tool has a preview only once it is accepted.
+            let accepted = r.overrides.get(&t.name).is_some_and(|o| o.accept_effect);
+            let declared = t.effect.as_ref().map(|x| {
+                json!({ "class": x.class(), "risk": x.risk(), "summary": x.summary(), "in_force": e.effect_in_force().is_some(),
+                        "accepted": accepted, "preview": x.preview })
+            });
             json!({ "name": t.name, "exposed_name": exposed_name(slug, &t.name), "enabled": r.enabled(t), "risk": e.risk,
                     "description": e.description, "est_tokens": e.est_tokens, "declared": declared })
         })
@@ -660,7 +704,7 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
             return Err(bad(format!("The API definition declares no effect for {name}, so there is nothing to accept.")));
         }
         if let Some(d) = &o.description
-            && (d.chars().count() > 4_000 || d.chars().any(kronborg_compiler::analyze::is_invisible))
+            && (d.chars().count() > 4_000 || kronborg_compiler::analyze::has_hidden(d))
         {
             return Err(bad("A description can have up to 4000 visible characters."));
         }
@@ -694,25 +738,36 @@ struct Decision {
 async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<Decision>) -> Api {
     need(&op, Role::Reviewer)?;
     let mut r = find_revision(&app, &id).await?;
-    let mut s = find_service(&app, &r.service_id).await?;
+    let s = find_service(&app, &r.service_id).await?;
     if r.status != Status::Pending {
         return Err(conflict(format!("This revision is already {}.", r.status.as_str())));
     }
     if b.content_hash != r.content_hash() {
         return Err(conflict("The revision changed after you opened it. Reload it and review it again."));
     }
-    if app.config.two_person_review && (r.created_by == op.label || r.edited_by.contains(&op.label)) {
+    // A revision that the gateway of 0.1.0 raised names nobody. Whoever chose its source still may not approve it.
+    let unnamed = r.created_by == registry::GATEWAY && r.contributors.is_empty();
+    let chose_source = app.config.two_person_review
+        && unnamed
+        && registry::source_choosers(&s, &app.db.revisions(&s.id).await?, &r.base_url).contains(&op.label);
+    if app.config.two_person_review && (r.is_author(&op.label) || chose_source) {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
-            "Two-person review is on, so someone who did not work on this revision has to approve it.".into(),
+            "Two-person review is on, so someone who did not work on this revision has to approve it. Working on it \
+             includes choosing the address its content was read from and asking for the check that found it."
+                .into(),
         ));
     }
     (r.status, r.decided_by, r.decided_at) = (Status::Live, Some(op.label.clone()), Some(now()));
     if !b.note.is_empty() {
         r.note = b.note;
     }
-    s.live_revision = Some(r.id.clone());
-    if !app.db.approve(&s, &r).await? {
+    let history = if s.drift.is_some() { app.db.revisions(&s.id).await? } else { vec![] };
+    let live = |s: &mut Service| {
+        s.live_revision = Some(r.id.clone());
+        registry::settle_drift(s, &r, &history);
+    };
+    if app.db.approve(&r, live).await?.is_none() {
         return Err(conflict("Someone decided on this revision a moment ago."));
     }
     app.refresh().await?;
@@ -735,6 +790,16 @@ async fn reject(State(app): State<App>, op: Operator, Path(id): Path<String>, Js
     if !app.db.update_pending(&r).await? {
         return Err(conflict("This revision was already decided."));
     }
+    // A reviewer decided against what the source says, so the approved tools stay in service.
+    app.db
+        .modify(Table::Services, &s.id, |x: &mut Service| {
+            let decided = x.drift.as_ref().is_some_and(|d| d.catalog == r.catalog_hash);
+            if decided {
+                x.drift = None;
+            }
+            decided
+        })
+        .await?;
     app.commit().await?;
     log(&app, &op, "revision.reject", &s.slug, json!({ "revision": r.number, "note": r.note })).await?;
     Ok(Json(json!({ "ok": true })))

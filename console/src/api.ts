@@ -65,6 +65,10 @@ export interface Service {
   auth: Auth;
   settings: Settings;
   last_check: { at: string; result: string; message: string } | null;
+  /** Who chose the source URL. They count as an author of what is read from it. */
+  source_set_by?: string;
+  /** Present while the source differs from the live revision and no reviewer has decided about it. */
+  drift?: { catalog: string; tools: string[]; since: string };
   live: null | {
     id: string;
     number: number;
@@ -102,6 +106,10 @@ export interface Declared {
   risk: Risk;
   summary: string;
   in_force: boolean;
+  /** A reviewer accepted the declaration as it stands. */
+  accepted: boolean;
+  /** The form of the call that the definition says changes nothing. It counts only once accepted. */
+  preview: { parameter: string; value: unknown } | null;
 }
 export interface Revision extends Omit<RevisionRow, "tools"> {
   base_url: string;
@@ -109,6 +117,8 @@ export interface Revision extends Omit<RevisionRow, "tools"> {
   overrides: Record<string, Override>;
   diff: Diff | null;
   edited_by: string[];
+  /** Operators who chose the address the content was read from, or asked for the check that found it. */
+  contributors?: string[];
   content_hash: string;
   effective: { name: string; exposed_name: string; enabled: boolean; risk: Risk; description: string; est_tokens: number; declared?: Declared | null }[];
   previous?: Record<string, Tool>;

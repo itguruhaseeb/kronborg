@@ -279,7 +279,7 @@ A declaration can contradict the HTTP method. The method is what caches, crawler
 | `effect_undo_missing` | `undo.operationId` does not resolve (4.3). | warning |
 | `effect_preview_missing` | `preview.parameter` does not resolve (4.3). | warning |
 
-Two further codes report the outcome of rule 6.2 and are specific to a consumer with an estimate of its own: `effect_raises_risk` and `effect_claims_lower`.
+Three further codes report the outcome of rules 6.2 and 6.4 and are specific to a consumer with an estimate of its own: `effect_raises_risk`, `effect_claims_lower` and `effect_preview_claim`.
 
 ## 8. Projections
 

@@ -356,6 +356,15 @@ export function ServicePage({ id }: { id: string }) {
     >
       <Problem text={act.error} />
       {note && <p className="notice">{note}</p>}
+      {s.drift && (
+        <p className="notice">
+          The source has differed from the live revision since {when(s.drift.since)}, and no reviewer has decided about it.{" "}
+          {s.settings.quarantine_on_drift
+            ? `${num(s.drift.tools.length)} ${s.drift.tools.length === 1 ? "tool is" : "tools are"} withheld from agents until a reviewer approves or rejects the change. Until then the source address and the quarantine setting stay as they are.`
+            : "Agents keep the approved version. Quarantine is off for this service."}
+          {!s.pending && " The next check puts the change up for review."}
+        </p>
+      )}
       {t && (
         <div className="tiles">
           <div>

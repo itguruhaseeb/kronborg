@@ -121,6 +121,35 @@ impl Db {
         Ok(())
     }
 
+    /// Changes a stored document without losing what another request or replica wrote in between.
+    ///
+    /// The write happens only if the document is still the one that was read. Otherwise it is read
+    /// again and `change` runs again. `change` returns `false` to leave the document as it is.
+    pub async fn modify<T: DeserializeOwned + Serialize>(
+        &self,
+        t: Table,
+        id: &str,
+        mut change: impl FnMut(&mut T) -> bool,
+    ) -> anyhow::Result<Option<T>> {
+        let read = format!("SELECT doc FROM {} WHERE id = $1", t.name());
+        let write = format!("UPDATE {} SET doc = $1 WHERE id = $2 AND doc = $3", t.name());
+        loop {
+            let Some(row) = sqlx::query(AssertSqlSafe(read.clone())).bind(id).fetch_optional(&self.pool).await? else { return Ok(None) };
+            let before: String = row.try_get("doc")?;
+            let mut v: T = serde_json::from_str(&before).context("a stored document cannot be read")?;
+            if !change(&mut v) {
+                return Ok(Some(v));
+            }
+            let after = text(&v);
+            let written = after == before
+                || sqlx::query(AssertSqlSafe(write.clone())).bind(&after).bind(id).bind(&before).execute(&self.pool).await?.rows_affected()
+                    == 1;
+            if written {
+                return Ok(Some(v));
+            }
+        }
+    }
+
     pub async fn delete(&self, t: Table, id: &str) -> anyhow::Result<bool> {
         let q = format!("DELETE FROM {} WHERE id = $1", t.name());
         Ok(sqlx::query(AssertSqlSafe(q)).bind(id).execute(&self.pool).await?.rows_affected() > 0)
@@ -181,34 +210,53 @@ impl Db {
     }
 
     /// Makes `r` live and supersedes the previous live revision, or changes nothing.
-    pub async fn approve(&self, svc: &Service, r: &Revision) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
-        let res = sqlx::query("UPDATE revisions SET status = 'live', doc = $1 WHERE id = $2 AND status = 'pending'")
-            .bind(text(r))
-            .bind(&r.id)
-            .execute(&mut *tx)
-            .await?;
-        if res.rows_affected() != 1 {
-            return Ok(false);
-        }
-        let previous = sqlx::query("SELECT doc FROM revisions WHERE service_id = $1 AND status = 'live' AND id <> $2")
-            .bind(&svc.id)
-            .bind(&r.id)
-            .fetch_all(&mut *tx)
-            .await?;
-        for row in &previous {
-            let mut p: Revision = doc(row)?;
-            p.status = Status::Superseded;
-            sqlx::query("UPDATE revisions SET status = 'superseded', doc = $1 WHERE id = $2")
-                .bind(text(&p))
-                .bind(&p.id)
+    ///
+    /// `change` is applied to the service as it is stored at that moment, so nothing that another
+    /// request wrote to it meanwhile is lost.
+    pub async fn approve(&self, r: &Revision, mut change: impl FnMut(&mut Service)) -> anyhow::Result<Option<Service>> {
+        loop {
+            let mut tx = self.pool.begin().await?;
+            let res = sqlx::query("UPDATE revisions SET status = 'live', doc = $1 WHERE id = $2 AND status = 'pending'")
+                .bind(text(r))
+                .bind(&r.id)
                 .execute(&mut *tx)
                 .await?;
+            if res.rows_affected() != 1 {
+                return Ok(None);
+            }
+            let previous = sqlx::query("SELECT doc FROM revisions WHERE service_id = $1 AND status = 'live' AND id <> $2")
+                .bind(&r.service_id)
+                .bind(&r.id)
+                .fetch_all(&mut *tx)
+                .await?;
+            for row in &previous {
+                let mut p: Revision = doc(row)?;
+                p.status = Status::Superseded;
+                sqlx::query("UPDATE revisions SET status = 'superseded', doc = $1 WHERE id = $2")
+                    .bind(text(&p))
+                    .bind(&p.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            let row = sqlx::query("SELECT doc FROM services WHERE id = $1").bind(&r.service_id).fetch_one(&mut *tx).await?;
+            let before: String = row.try_get("doc")?;
+            let mut svc: Service = serde_json::from_str(&before).context("a stored document cannot be read")?;
+            change(&mut svc);
+            let res = sqlx::query("UPDATE services SET doc = $1 WHERE id = $2 AND doc = $3")
+                .bind(text(&svc))
+                .bind(&svc.id)
+                .bind(&before)
+                .execute(&mut *tx)
+                .await?;
+            if res.rows_affected() != 1 {
+                // Someone changed the service between the two statements. Start again.
+                tx.rollback().await?;
+                continue;
+            }
+            sqlx::query("UPDATE meta SET value = value + 1 WHERE name = 'epoch'").execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(Some(svc));
         }
-        sqlx::query("UPDATE services SET doc = $1 WHERE id = $2").bind(text(svc)).bind(&svc.id).execute(&mut *tx).await?;
-        sqlx::query("UPDATE meta SET value = value + 1 WHERE name = 'epoch'").execute(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(true)
     }
 
     pub async fn credentials(&self) -> anyhow::Result<Vec<(String, Credential)>> {

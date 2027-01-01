@@ -96,6 +96,17 @@ fn settle(tool: &mut Tool, by_operation: &HashMap<String, String>) {
         ));
         effect.preview = None;
     }
+    if let Some(p) = &effect.preview {
+        tool.findings.push(Finding::new(
+            Severity::Info,
+            "effect_preview_claim",
+            format!(
+                "The definition declares that a call with \"{}\" set to {} is only a preview and changes nothing. That is a claim: \
+                 such a call is treated like the real one, and confirmed like it, until a reviewer accepts the declaration.",
+                p.parameter, p.value
+            ),
+        ));
+    }
     // A declaration can stop retries. It cannot start them.
     tool.idempotent &= effect.idempotent;
     let (inferred, declared) = (tool.risk, effect.risk());
@@ -340,7 +351,7 @@ fn operation(doc: &Value, path: &str, method: &str, item: &Value, op: &Value, au
 
 pub fn clean_strings(v: &mut Value) {
     match v {
-        Value::String(s) if s.chars().any(analyze::is_invisible) => *s = analyze::clean(s),
+        Value::String(s) if analyze::has_hidden(s) => *s = analyze::clean(s),
         Value::Array(a) => a.iter_mut().for_each(clean_strings),
         Value::Object(m) => m.values_mut().for_each(clean_strings),
         _ => {}

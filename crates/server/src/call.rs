@@ -3,6 +3,7 @@
 use crate::audit::{Event, Slot};
 use crate::limits::Verdict;
 use crate::redact::{Redactor, class_name};
+use crate::show::{self, Shown};
 use crate::state::{App, Caller, Exposed, LiveServer};
 use crate::upstream;
 use kronborg_compiler::{DataClass, analyze, canonical};
@@ -195,7 +196,8 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
         stop!("invalid_arguments", format!("The arguments do not match the tool's schema:\n- {}", problems.join("\n- ")));
     }
 
-    // The declared preview form changes nothing, so it needs no confirmation.
+    // The declared preview form changes nothing, so it needs no confirmation. The tool carries a
+    // preview only if a reviewer accepted the declaration; otherwise this is the full call.
     let preview = tool.tool.effect_in_force().is_some_and(|e| args.as_object().is_some_and(|a| e.is_preview(a)));
     if preview {
         rec.detail["preview"] = true.into();
@@ -206,8 +208,13 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
             Confirmed::Declined => stop!("declined", "The person declined this call. Do not retry it without asking them."),
             Confirmed::Rejected(why) => stop!("confirmation_rejected", why),
             Confirmed::Ask(state) if rq.modern && rq.can_elicit => {
+                let shown = show::arguments(&args);
+                if !shown.complete() {
+                    // The record says when a person decided on less than the whole call.
+                    rec.detail["shown"] = json!({ "values": shown.values, "shortened": shown.shortened, "left_out": shown.left_out });
+                }
                 let _ = rec.finish("confirmation_requested").await;
-                return Outcome::Result(ask(tool, &args, &state));
+                return Outcome::Result(ask(tool, &shown, &state));
             }
             Confirmed::Ask(_) if rq.modern => {
                 let _ = rec.finish("confirmation_unavailable").await;
@@ -359,14 +366,13 @@ async fn confirm(
     }
 }
 
-fn ask(tool: &Exposed, args: &Value, state: &str) -> Value {
-    let shown = serde_json::to_string_pretty(args).unwrap_or_default();
-    let shown: String = shown.chars().take(1_500).collect();
+fn ask(tool: &Exposed, shown: &Shown, state: &str) -> Value {
+    let (title, service) = (show::label(&tool.tool.title), show::label(&tool.service.service.name));
     json!({
         "resultType": "input_required",
         "inputRequests": { CONFIRM_KEY: { "method": "elicitation/create", "params": {
             "mode": "form",
-            "message": format!("Allow \"{}\" ({}, {})?\n\n{shown}", tool.tool.title, tool.service.service.name, tool.tool.risk.as_str()),
+            "message": format!("Allow \"{title}\" ({service}, {})?\n\n{}", tool.tool.risk.as_str(), shown.text),
             "requestedSchema": {
                 "type": "object",
                 "properties": { CONFIRM_KEY: { "type": "boolean", "title": "Run this call", "default": false } },

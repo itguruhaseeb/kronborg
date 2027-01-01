@@ -89,7 +89,11 @@ For `basic`, the secret is `user:password`.
 {"overrides": {"searchOrders": {"accept_effect": true}, "deleteOrder": {"enabled": false}, "getOrder": {"description": "..."}, "listOrders": {"risk": "write"}}}
 ```
 
-`accept_effect` accepts what the definition [declares](governance.md#declared-effects) for that tool, and the risk follows the declaration. It is refused for a tool without a declaration. A `risk` given in the same override wins. In a revision, each entry of `effective` has `declared` with the declared `class`, the `risk` it asks for, a `summary` in words, and `in_force`.
+`accept_effect` accepts what the definition [declares](governance.md#declared-effects) for that tool, and the risk follows the declaration. It is refused for a tool without a declaration. A `risk` given in the same override wins. In a revision, each entry of `effective` has `declared` with the declared `class`, the `risk` it asks for, a `summary` in words, `in_force`, `accepted`, and the declared `preview` if there is one. A preview counts only when `accepted` is true.
+
+**Who brought a revision in.** Besides `created_by` and `edited_by`, a revision lists `contributors`: whoever chose the address its content was read from, and whoever asked for the check that found it. With [two-person review](governance.md#reviews), none of these may approve it. A service names who chose its source URL in `source_set_by`.
+
+**A change nobody has reviewed.** While the source of a service differs from its live revision and no reviewer has decided about that, the service has `drift`: `catalog`, the hash of what the source holds, `tools`, the names that differ, and `since`. With [quarantine](governance.md#when-a-source-changes) on, those tools are withheld, and a `PATCH` that switches quarantine off or changes `source_url` is answered with 409 until a reviewer has decided.
 
 **MCP server:**
 

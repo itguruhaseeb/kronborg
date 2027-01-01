@@ -149,15 +149,16 @@ fn lint(file: &PathBuf, as_json: bool) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&c)?);
     } else {
         println!("{} {}: {} tools, about {} tokens", c.title, c.version, c.tools.len(), c.tools.iter().map(|t| t.est_tokens).sum::<u32>());
-        println!("{:<11} {:<12} {:>7} {:>6}  NAME", "RISK", "EFFECT", "QUALITY", "TOKENS");
+        println!("{:<11} {:<13} {:>7} {:>6}  NAME", "RISK", "EFFECT", "QUALITY", "TOKENS");
         for t in &c.tools {
-            // An asterisk marks a declaration that asks for less caution than the gateway applies.
+            // An asterisk marks a declaration that asks for less caution than the gateway applies:
+            // a lower risk, or a preview, which is one form of the call that would go unconfirmed.
             let effect = match (&t.effect, t.effect_in_force()) {
-                (Some(e), Some(_)) => e.class().as_str().to_string(),
-                (Some(e), None) => format!("{}*", e.class().as_str()),
+                (Some(e), Some(_)) if e.preview.is_none() => e.class().as_str().to_string(),
+                (Some(e), _) => format!("{}*", e.class().as_str()),
                 (None, _) => "-".into(),
             };
-            println!("{:<11} {:<12} {:>7} {:>6}  {}", t.risk.as_str(), effect, t.quality, t.est_tokens, t.name);
+            println!("{:<11} {:<13} {:>7} {:>6}  {}", t.risk.as_str(), effect, t.quality, t.est_tokens, t.name);
             for f in t.findings.iter().filter(|f| f.severity > Severity::Info) {
                 println!("{:>40} {:?}: {}", "", f.severity, f.message);
             }

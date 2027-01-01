@@ -175,16 +175,71 @@ static INJECTION: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
     .collect()
 });
 
+/// Characters that take no room on a screen, or reorder what is on it, but that a model reads.
 pub fn is_invisible(c: char) -> bool {
     matches!(c,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-        | '\u{feff}' | '\u{00ad}' | '\u{e0000}'..='\u{e007f}')
+        '\u{00ad}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}'
+        | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}')
         || (c.is_control() && c != '\n' && c != '\t' && c != '\r')
+}
+
+/// Variation selectors change how the character before them is drawn and show nothing themselves.
+pub fn is_variation_selector(c: char) -> bool {
+    matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// Whether `c`, coming after `prev`, is hidden from a person who reads the text.
+///
+/// A variation selector is ordinary after an emoji, a symbol or an ideograph, and text uses one at a
+/// time. Anywhere else, and in a row, selectors can carry data: each one stands for a byte.
+pub fn hidden_after(prev: Option<char>, c: char) -> bool {
+    if !is_variation_selector(c) {
+        return is_invisible(c);
+    }
+    let Some(p) = prev else { return true };
+    if is_variation_selector(p) || is_invisible(p) || p.is_whitespace() {
+        return true;
+    }
+    if c >= '\u{e0100}' {
+        // Ideographic variation sequences.
+        return !matches!(p, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}');
+    }
+    // A keycap such as "1" + U+FE0F + U+20E3 is the one use after ASCII.
+    if p.is_ascii() { !(c == '\u{fe0f}' && matches!(p, '0'..='9' | '#' | '*')) } else { false }
+}
+
+/// Each character with whether a reader cannot see it.
+fn marked(s: &str) -> impl Iterator<Item = (char, bool)> + '_ {
+    let mut prev = None;
+    s.chars().map(move |c| {
+        let hidden = hidden_after(prev, c);
+        prev = Some(c);
+        (c, hidden)
+    })
+}
+
+pub fn has_hidden(s: &str) -> bool {
+    marked(s).any(|(_, hidden)| hidden)
 }
 
 /// Removes characters a reviewer cannot see but a model can read.
 pub fn clean(s: &str) -> String {
-    s.chars().filter(|c| !is_invisible(*c)).collect::<String>().trim().to_string()
+    marked(s).filter(|(_, hidden)| !hidden).map(|(c, _)| c).collect::<String>().trim().to_string()
+}
+
+/// Writes hidden characters as `\u{202e}`, so that a person sees that they are there.
+pub fn reveal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (c, hidden) in marked(s) {
+        if hidden {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Scans every string the model would see, including object keys.
@@ -205,7 +260,7 @@ pub fn injection(texts: &[(&str, &Value)]) -> Vec<Finding> {
         let mut all = vec![];
         strings(v, &mut all);
         for s in all {
-            if s.chars().any(is_invisible) {
+            if has_hidden(s) {
                 found.push(Finding::new(Severity::High, "hidden_characters", format!("The {place} contains invisible characters.")));
             }
             for (re, why) in INJECTION.iter() {
@@ -290,6 +345,27 @@ mod tests {
         assert_eq!(injection(&[("description", &json!("tidy\u{200b}text"))])[0].code, "hidden_characters");
         assert!(injection(&[("description", &json!("Returns the weather for a city. Use ISO dates."))]).is_empty());
         assert_eq!(clean("a\u{202e}b\u{e0041}c"), "abc");
+    }
+
+    #[test]
+    fn variation_selectors_count_as_hidden_only_where_text_does_not_use_them() {
+        // Ordinary: an emoji, a keycap, an ideograph with a variant.
+        for ok in ["Thanks \u{2764}\u{fe0f}", "Press 1\u{fe0f}\u{20e3}", "\u{845b}\u{e0100}\u{98fe}"] {
+            assert!(!has_hidden(ok), "{ok:?}");
+            assert_eq!(clean(ok), ok);
+        }
+        // Hidden: a run, one after a letter, one at the start, and the fillers that draw as nothing.
+        for (bad, cleaned) in [
+            ("Get an order.\u{fe01}\u{fe02}\u{fe03}", "Get an order."),
+            ("G\u{fe01}e\u{fe02}t", "Get"),
+            ("\u{e0141}Get", "Get"),
+            ("Get\u{3164}an\u{61c}order", "Getanorder"),
+            ("a\u{2028}b", "ab"),
+        ] {
+            assert!(has_hidden(bad), "{bad:?}");
+            assert_eq!(clean(bad), cleaned);
+        }
+        assert_eq!(reveal("pay\u{202e}eid\u{fe01}\u{fe01}"), "pay\\u{202e}eid\\u{fe01}\\u{fe01}");
     }
 
     #[test]

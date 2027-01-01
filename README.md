@@ -77,7 +77,7 @@ Without Docker, with Rust and Python 3 installed, `make demo` starts a gateway a
 The repository carries a [sample application](examples/orders/README.md) and an end-to-end test that uses it the way a team would: register the API, review it, connect clients, make calls that should work and calls that should be stopped, change the API behind the gateway's back, and read the audit log. After each step the test looks at the sample API directly.
 
 ```bash
-make e2e                # a local gateway and the sample API: 58 checks, a few seconds once built
+make e2e                # a local gateway and the sample API: 60 checks, a few seconds once built
 examples/orders/e2e.py --url http://localhost:8080 --token kbo_... \
     --api http://172.31.250.10:9100 --api-direct http://127.0.0.1:9100     # the Compose stack above
 ```
@@ -93,10 +93,10 @@ Building the gateway turned up two questions that every gateway, agent host and 
 
 ```console
 $ kronborg lint examples/orders/openapi.json
-RISK        EFFECT       QUALITY TOKENS  NAME
-write       read*            100    133  searchOrders
-destructive reversible*      100     75  cancelOrder
-destructive irreversible     100    120  notifyCustomer
+RISK        EFFECT        QUALITY TOKENS  NAME
+write       read*             100    133  searchOrders
+destructive reversible*       100     75  cancelOrder
+destructive irreversible      100    120  notifyCustomer
 …
 $ kronborg digest tools-list.json --lock mcp.lock.json
 ```

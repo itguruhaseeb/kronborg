@@ -93,8 +93,9 @@ async fn a_declaration_reaches_clients_only_when_the_risk_agrees_with_it() {
     }
     assert_eq!(t["shop_cancelOrder"]["annotations"]["destructiveHint"], true);
 
-    // A preview form is published with the argument that selects it.
-    assert_eq!(meta("shop_refundOrder")["preview"], json!({ "argument": "dry_run", "value": true }));
+    // A preview is a claim that one form of the call changes nothing. Nobody accepted it, so clients are not told.
+    assert_eq!(meta("shop_refundOrder")["class"], "irreversible");
+    assert!(meta("shop_refundOrder")["preview"].is_null());
 }
 
 #[tokio::test]
@@ -224,13 +225,40 @@ async fn an_undo_that_the_agent_cannot_call_does_not_count() {
 }
 
 #[tokio::test]
-async fn a_declared_preview_changes_nothing_and_needs_no_confirmation() {
+async fn a_declared_preview_counts_once_a_reviewer_accepted_the_declaration() {
     let g = start().await;
-    let (_, key) = g.ready(json!({})).await;
+    let (svc, key) = g.ready(json!({})).await;
     let status = || g.demo.with(|d| d.orders[&1001]["status"].clone());
     let before = status();
+    let dry = json!({ "id": 1001, "dry_run": true, "body": { "reason": "damaged" } });
 
-    let r = g.call(&key, "shop_refundOrder", json!({ "id": 1001, "dry_run": true, "body": { "reason": "damaged" } })).await;
+    // Section 6.4 of Operation Effects: without acceptance, a call in preview form is treated like the full call.
+    let r = g.rpc(&key, "tools/call", json!({ "name": "shop_refundOrder", "arguments": dry })).await;
+    assert_eq!(r.body["error"]["code"], -32021, "asks a person first: {}", r.body);
+    assert!(g.audit("kind=call").await[0]["detail"]["preview"].is_null());
+
+    // The review shows the claim, and a reviewer accepts the declaration.
+    let rev = g.api("POST", &format!("/services/{svc}/edit"), json!({})).await.ok()["revision"].as_str().unwrap().to_string();
+    let view = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+    let refund = |v: &Value| v["effective"].as_array().unwrap().iter().find(|t| t["name"] == "refundOrder").unwrap()["declared"].clone();
+    assert_eq!(refund(&view)["preview"], json!({ "parameter": "dry_run", "value": true }));
+    assert_eq!((refund(&view)["accepted"].as_bool(), refund(&view)["in_force"].as_bool()), (Some(false), Some(true)));
+    let codes: Vec<&str> = view["catalog"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "refundOrder").unwrap()["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"effect_preview_claim"), "{codes:?}");
+    let view =
+        g.api("PATCH", &format!("/revisions/{rev}"), json!({ "overrides": { "refundOrder": { "accept_effect": true } } })).await.ok();
+    assert_eq!(refund(&view)["accepted"], true);
+    g.approve(&rev).await.ok();
+
+    // Now clients are told, and the preview form runs without a question and changes nothing.
+    let t = listed(&g, "ops", &key).await;
+    assert_eq!(t["shop_refundOrder"]["_meta"][effect::META_KEY]["preview"], json!({ "argument": "dry_run", "value": true }));
+    let r = g.call(&key, "shop_refundOrder", dry).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(status(), before);
     let a = g.audit("kind=call").await;

@@ -76,6 +76,14 @@ fn change(x: &Tool, y: &Tool) -> ToolChange {
             (Some(a), None) => c.security.push(format!("The definition no longer declares an effect. It was {}.", a.as_str())),
             _ => {}
         }
+        let preview = |t: &Tool| t.effect.as_ref().and_then(|e| e.preview.clone());
+        if let Some(p) = preview(y).filter(|p| preview(x).as_ref() != Some(p)) {
+            c.security.push(format!(
+                "The definition now declares a preview: a call with \"{}\" set to {} is said to change nothing. \
+                 Once a reviewer accepts that, such a call runs without confirmation.",
+                p.parameter, p.value
+            ));
+        }
     }
     if x.binding != y.binding {
         c.fields.push("binding".into());

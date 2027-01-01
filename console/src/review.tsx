@@ -69,6 +69,10 @@ const tone = { info: "plain", warning: "warn", high: "bad" } as const;
 const rank = { read: 0, write: 1, destructive: 2 } as const;
 /** A declaration that asks for less caution than the gateway applies, and that no reviewer has accepted. */
 const claim = (d: Declared | null | undefined, risk: Risk) => !!d && !d.in_force && rank[d.risk] < rank[risk];
+/** A declared preview that no reviewer has accepted. It would let one form of the call skip the confirmation. */
+const previewClaim = (d: Declared | null | undefined) => !!d && !!d.preview && !d.accepted;
+/** Anything in a declaration that waits for a reviewer. */
+const waiting = (d: Declared | null | undefined, risk: Risk) => claim(d, risk) || previewClaim(d);
 
 function Effect({
   declared,
@@ -94,11 +98,20 @@ function Effect({
       </div>
     );
   return (
-    <div className={`effect ${claim(declared, risk) ? "claim" : ""}`}>
+    <div className={`effect ${waiting(declared, risk) ? "claim" : ""}`}>
       <h4>Declared effect</h4>
       <p>
         <b>{declared.class}</b>: {declared.summary}.
       </p>
+      {declared.preview && (
+        <p>
+          <b>Preview</b>: the definition says that a call with <span className="mono">{declared.preview.parameter}</span> set to{" "}
+          <span className="mono">{JSON.stringify(declared.preview.value)}</span> changes nothing.{" "}
+          {declared.accepted && declared.in_force
+            ? "A reviewer accepted that, so such a call is not confirmed. It is logged as a preview."
+            : "Nobody has accepted that, so such a call is confirmed like the real one, and agents are not told about it."}
+        </p>
+      )}
       <p className="note">
         {declared.in_force
           ? accepted
@@ -108,9 +121,9 @@ function Effect({
             ? `The API's author asks for this to count as ${declared.risk}. It stays ${risk}, and agents are not told, until a reviewer accepts.`
             : "The risk on this page was set by hand and differs from the declaration, so agents are not told."}
       </p>
-      {editable && (claim(declared, risk) || accepted) && (
+      {editable && (waiting(declared, risk) || accepted) && (
         <p className="actions">
-          {claim(declared, risk) && (
+          {waiting(declared, risk) && (
             <button type="button" onClick={() => onAccept(true)}>
               Accept the declaration
             </button>
@@ -220,12 +233,12 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
   const can = (...roles: string[]) => me.roles.some((x) => x === "admin" || roles.includes(x));
   const pending = r.status === "pending";
   const editable = pending && can("publisher", "reviewer");
-  const mine = me.two_person_review && (r.created_by === me.label || r.edited_by.includes(me.label));
+  const mine = me.two_person_review && [r.created_by, ...r.edited_by, ...(r.contributors ?? [])].includes(me.label);
   const changes = new Map(r.diff?.changed.map((c) => [c.name, c]));
   const added = new Set(r.diff?.added);
   const attention = (t: Tool) => {
     const e = effective.get(t.name);
-    return t.findings.some((f) => f.severity !== "info") || !!changes.get(t.name)?.security.length || (!!e && claim(e.declared, e.risk));
+    return t.findings.some((f) => f.severity !== "info") || !!changes.get(t.name)?.security.length || (!!e && waiting(e.declared, e.risk));
   };
   const tools = r.catalog.tools.filter(
     (t) =>
@@ -255,6 +268,7 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
         <>
           {r.origin === "drift" ? "Found by the gateway" : `Submitted by ${r.created_by}`} on {when(r.created_at)}. Calls go to{" "}
           <span className="mono">{r.base_url}</span>.
+          {!!r.contributors?.length && ` Its content was read from an address chosen by, or in a check asked for by: ${r.contributors.join(", ")}.`}
         </>
       }
     >
@@ -372,7 +386,7 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
                       <td>
                         {e.declared ? (
                           <>
-                            {e.declared.class} {claim(e.declared, e.risk) && <Badge tone="warn">claim</Badge>}
+                            {e.declared.class} {waiting(e.declared, e.risk) && <Badge tone="warn">claim</Badge>}
                           </>
                         ) : (
                           "–"
@@ -433,7 +447,12 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
           </button>
         </div>
       )}
-      {pending && mine && <p className="notice">Two-person review is on. You worked on this revision, so someone else has to approve it.</p>}
+      {pending && mine && (
+        <p className="notice">
+          Two-person review is on. You worked on this revision, so someone else has to approve it. Choosing the address its content was read from, and asking
+          for the check that found it, count as working on it.
+        </p>
+      )}
     </Page>
   );
 }

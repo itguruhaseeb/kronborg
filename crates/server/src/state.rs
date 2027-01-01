@@ -117,6 +117,9 @@ impl Snapshot {
             let Some(rev) = live.remove(&s.id) else { continue };
             let mut withheld: HashSet<String> = HashSet::new();
             if s.settings.quarantine_on_drift {
+                // The record on the service holds until a reviewer decides, whatever happens to revisions.
+                withheld.extend(s.drift.iter().flat_map(|d| d.tools.iter().cloned()));
+                // A database from before 0.1.1 has no such record until the next check of the source.
                 for p in pending.iter().filter(|p| p.service_id == s.id && p.origin == "drift") {
                     let d = diff(&rev.catalog, &p.catalog);
                     withheld.extend(d.changed.into_iter().map(|c| c.name));

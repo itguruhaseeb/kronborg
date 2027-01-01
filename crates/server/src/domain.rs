@@ -79,7 +79,26 @@ pub struct Service {
     pub live_revision: Option<String>,
     #[serde(default)]
     pub last_check: Option<DriftCheck>,
+    /// Who chose `source_url`. Whoever chooses where a definition is read from is an author of what is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_set_by: Option<String>,
+    /// Present while the source differs from the live revision and no reviewer has decided about that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<Drift>,
     pub created_at: String,
+}
+
+/// A difference between a service's source and its live revision that nobody has reviewed yet.
+///
+/// It is kept on the service and not read off the pending revision, because a revision can be
+/// replaced by another before anyone looks at it. Only a reviewer's decision ends it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Drift {
+    /// Hash of the catalog found at the source.
+    pub catalog: String,
+    /// Tools of the live revision that are different at the source, or gone from it.
+    pub tools: Vec<String>,
+    pub since: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +167,10 @@ pub struct Revision {
     /// Operators who changed the overrides. They count as authors for two-person review.
     #[serde(default)]
     pub edited_by: Vec<String>,
+    /// Operators who brought this content in without creating the revision: whoever chose the address
+    /// it was read from, and whoever asked for the check that found it. They count as authors too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contributors: Vec<String>,
     pub created_at: String,
     #[serde(default)]
     pub decided_by: Option<String>,
@@ -169,10 +192,26 @@ impl Revision {
         self.overrides.get(&t.name).and_then(|o| o.enabled).unwrap_or_else(|| !t.findings.iter().any(|f| f.severity == Severity::High))
     }
 
+    /// Whether `operator` had a hand in this revision. With two-person review, such a person cannot approve it.
+    pub fn is_author(&self, operator: &str) -> bool {
+        self.created_by == operator || self.edited_by.iter().chain(&self.contributors).any(|x| x == operator)
+    }
+
     /// The tool as agents see it, with overrides applied.
     pub fn effective(&self, t: &Tool) -> Tool {
         let mut t = t.clone();
-        if let Some(o) = self.overrides.get(&t.name) {
+        let o = self.overrides.get(&t.name);
+        let mut changed = o.is_some();
+        // A preview is the claim that one form of the call changes nothing, which lets that form skip
+        // the confirmation. Like every claim that asks for less caution, it counts only once a
+        // reviewer has accepted the declaration. Until then the tool has no preview.
+        if !o.is_some_and(|o| o.accept_effect)
+            && let Some(e) = &mut t.effect
+            && e.preview.take().is_some()
+        {
+            changed = true;
+        }
+        if let Some(o) = o {
             if let (true, Some(e)) = (o.accept_effect, &t.effect) {
                 t.risk = e.risk();
             }
@@ -182,6 +221,8 @@ impl Revision {
             if let Some(d) = &o.description {
                 t.description = d.clone();
             }
+        }
+        if changed {
             t.seal();
         }
         t

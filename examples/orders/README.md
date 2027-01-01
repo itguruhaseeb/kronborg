@@ -7,7 +7,7 @@ you point it at an API of your own, and to check a deployment after you set one 
 | File | What it is |
 |---|---|
 | [`openapi.json`](openapi.json) | The API definition, with an [`x-effect`](../../standards/operation-effects.md) declaration on each of its ten operations. A test keeps it identical to what `kronborg demo-api` serves. |
-| [`e2e.py`](e2e.py) | The end-to-end test: 58 checks, standard library only. |
+| [`e2e.py`](e2e.py) | The end-to-end test: 60 checks, standard library only. |
 
 ## Run it
 
@@ -15,7 +15,7 @@ On your machine, with Rust and Python 3 installed:
 
 ```sh
 make demo     # gateway + sample API + sample data; prints the console address and a token
-make e2e      # gateway + sample API, runs the 58 checks, stops both
+make e2e      # gateway + sample API, runs the 60 checks, stops both
 ```
 
 Both use free ports and a throwaway database, and stop what they started. For the web console in
@@ -41,17 +41,17 @@ alone gives the wrong answer for several of them:
 ```console
 $ kronborg lint examples/orders/openapi.json
 Northwind Orders 1.0.0: 10 tools, about 955 tokens
-RISK        EFFECT       QUALITY TOKENS  NAME
-read        read             100    103  listOrders
-write       compensable      100    144  createOrder
-read        read             100     60  getOrder
-destructive irreversible      95     63  deleteOrder
-write       read*            100    133  searchOrders
-destructive reversible*      100     75  cancelOrder
-write       reversible       100     64  reopenOrder
-destructive irreversible      95    129  refundOrder
-read        read             100     64  getCustomer
-destructive irreversible     100    120  notifyCustomer
+RISK        EFFECT        QUALITY TOKENS  NAME
+read        read              100    103  listOrders
+write       compensable       100    144  createOrder
+read        read              100     60  getOrder
+destructive irreversible       95     63  deleteOrder
+write       read*             100    133  searchOrders
+destructive reversible*       100     75  cancelOrder
+write       reversible        100     64  reopenOrder
+destructive irreversible*      95    129  refundOrder
+read        read              100     64  getCustomer
+destructive irreversible      100    120  notifyCustomer
 ```
 
 RISK is what the gateway enforces. EFFECT is what the API's author declared. An asterisk marks a
@@ -62,7 +62,8 @@ until a reviewer accepts it:
 - `cancelOrder` sounds destructive, and `reopenOrder` undoes it within a week.
 - `notifyCustomer` is a `POST` that creates nothing you could delete, and the message cannot be
   recalled. Its declaration raises the risk, and a raise applies at once.
-- `refundOrder` moves money and offers a preview (`dry_run`), which runs without asking a person.
+- `refundOrder` moves money and declares a preview (`dry_run`). That is a claim as well: once a reviewer
+  accepts it, a call with `dry_run` runs without asking a person. Until then it is confirmed like the refund.
 - `createOrder` can be compensated by `cancelOrder`, as long as the consumer can reach that tool.
 
 The API also has three switches that the test uses, none of them published as tools:
@@ -81,14 +82,14 @@ After each step the test looks at the sample API directly, so a pass means the t
 | Part | Checks | In short |
 |---|---|---|
 | Setup | 1 to 3 | The gateway is ready and the admin API refuses a request without a token. |
-| Register and review | 4 to 10 | Ten tools wait for review, nothing is served before approval, claims wait for the reviewer, a raise applies at once, and an approval of an earlier state is refused. |
-| Connect | 11 to 14 | Clients on the 2026-07-28 and 2025-11-25 protocols see the same tools; missing and wrong keys get 401. |
-| What the tools say | 15 to 20 | Every tool publishes a [digest](../../standards/tool-definition-digest.md) that a second implementation recomputes, and the effect, undo tool and preview are published as declared. |
-| Calls that should work | 21 to 25 | Reads, a search, a write, and a cancel that the declared undo restores, each confirmed upstream. |
-| Calls that should be stopped | 26 to 36 | Schema violations, masking, destructive calls without a person, a declined confirmation, an approval reused or moved to another order, and a preview that changes nothing. |
-| Who may do what | 37 to 44 | Read-only consumers, guessed tool names, keys on the wrong server, a server without the undo tool, rate limits, and search mode under the same rules. |
-| The API changes | 45 to 52 | Drift opens a revision, agents keep the approved text, the hidden instructions are switched off, the weaker claim is called out, and quarantine withholds the changed tools. |
-| The record | 53 to 58 | Each call is logged with the digest and effect class in force, argument names without values, a verified chain, and metrics. |
+| Register and review | 4 to 11 | Ten tools wait for review, nothing is served before approval, claims wait for the reviewer, a declared preview among them, a raise applies at once, and an approval of an earlier state is refused. |
+| Connect | 12 to 15 | Clients on the 2026-07-28 and 2025-11-25 protocols see the same tools; missing and wrong keys get 401. |
+| What the tools say | 16 to 21 | Every tool publishes a [digest](../../standards/tool-definition-digest.md) that a second implementation recomputes, the effect and undo tool are published as declared, and a preview that nobody accepted is not. |
+| Calls that should work | 22 to 26 | Reads, a search, a write, and a cancel that the declared undo restores, each confirmed upstream. |
+| Calls that should be stopped | 27 to 38 | Schema violations, masking, destructive calls without a person, a declined confirmation, an approval reused or moved to another order, a preview that nobody accepted, and an accepted one that changes nothing. |
+| Who may do what | 39 to 46 | Read-only consumers, guessed tool names, keys on the wrong server, a server without the undo tool, rate limits, and search mode under the same rules. |
+| The API changes | 47 to 54 | Drift opens a revision, agents keep the approved text, the hidden instructions are switched off, the weaker claim is called out, and quarantine withholds the changed tools. |
+| The record | 55 to 60 | Each call is logged with the digest and effect class in force, argument names without values, a verified chain, and metrics. |
 
 The Rust integration tests in [`crates/server/tests`](../../crates/server/tests) cover the same
 ground case by case, on SQLite and on PostgreSQL. This test is the one to run against a real

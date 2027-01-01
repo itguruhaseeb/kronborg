@@ -214,6 +214,9 @@ def main():
           declared["cancelOrder"] == ("destructive", "reversible", False), str(declared["cancelOrder"]))
     check("sending a message is declared irreversible, and that raises the risk at once",
           declared["notifyCustomer"] == ("destructive", "irreversible", True), str(declared["notifyCustomer"]))
+    refund = tools["refundOrder"].get("declared") or {}
+    check("a refund declares a preview, and that is a claim that waits for the reviewer too",
+          refund.get("preview") == {"parameter": "dry_run", "value": True} and refund.get("accepted") is False, str(refund))
 
     seen = rev["content_hash"]
     edited = api("PATCH", f"/revisions/{rev['id']}", {"overrides": {"searchOrders": {"accept_effect": True}, "cancelOrder": {"accept_effect": True}}})
@@ -246,8 +249,8 @@ def main():
     check("cancelling names the tool that undoes it and for how long",
           e("cancelOrder") and e("cancelOrder")["class"] == "reversible" and e("cancelOrder")["undo"] == {"by": "restore", "tool": T("reopenOrder"), "within": "P7D"}, str(e("cancelOrder")))
     check("creating can be compensated by cancelling", e("createOrder")["class"] == "compensable" and e("createOrder")["undo"]["tool"] == T("cancelOrder"), str(e("createOrder")))
-    check("a refund is marked as leaving the API and offers a preview",
-          a("refundOrder")["openWorldHint"] is True and e("refundOrder")["external"] == ["payment"] and e("refundOrder")["preview"] == {"argument": "dry_run", "value": True}, str(e("refundOrder")))
+    check("a refund is marked as leaving the API, and agents are not told of its preview while nobody accepted it",
+          a("refundOrder")["openWorldHint"] is True and e("refundOrder")["external"] == ["payment"] and "preview" not in e("refundOrder"), str(e("refundOrder")))
     check("deleting is destructive and has no undo", a("deleteOrder")["destructiveHint"] is True and "undo" not in e("deleteOrder"), str(e("deleteOrder")))
 
     section("Calls that should work")
@@ -293,8 +296,17 @@ def main():
 
     before, status_before = demo()["requests"], order(1001)["status"]
     result, error = agent.call(T("refundOrder"), {"id": 1001, "dry_run": True, "body": {"reason": "Damaged"}})
-    check("the declared preview of a refund runs without a person and changes nothing",
-          not error and result["structuredContent"].get("dry_run") is True and order(1001)["status"] == status_before, str(error or result)[:300])
+    check("a preview that no reviewer accepted is treated like the refund itself: it needs a person",
+          error and error["code"] == NEEDS_PERSON and demo()["requests"] == before, str(error or result)[:300])
+    copy = api("POST", f"/services/{svc['id']}/edit", {})["revision"]
+    accepted = api("PATCH", f"/revisions/{copy}", {"overrides": {**api("GET", f"/revisions/{copy}")["overrides"], "refundOrder": {"accept_effect": True}}})
+    api("POST", f"/revisions/{copy}/approve", {"content_hash": accepted["content_hash"], "note": "e2e: preview accepted"})
+    settle()
+    offered = agent.tools()[T("refundOrder")]["_meta"][EFFECT].get("preview")
+    result, error = agent.call(T("refundOrder"), {"id": 1001, "dry_run": True, "body": {"reason": "Damaged"}})
+    check("once a reviewer accepted it, the preview is published, runs without a person and changes nothing",
+          offered == {"argument": "dry_run", "value": True} and not error and result["structuredContent"].get("dry_run") is True
+          and order(1001)["status"] == status_before, f"{offered} {str(error or result)[:300]}")
     result, error = agent.call(T("refundOrder"), {"id": 1001, "body": {"reason": "Damaged"}})
     check("the refund itself still needs a person", error and error["code"] == NEEDS_PERSON and order(1001)["status"] == status_before, str(error or result)[:300])
     result, error, _ = agent.confirmed(T("notifyCustomer"), {"id": 2, "body": {"subject": "Your order", "body": "It ships today."}})
@@ -351,7 +363,7 @@ def main():
           any("less caution" in s for s in changed["deleteOrder"].get("security", [])), str(changed["deleteOrder"]))
     kept = drift.get("overrides", {})
     check("the reviewer's earlier acceptance carries over to the tools that did not change",
-          kept.get("searchOrders", {}).get("accept_effect") is True and kept.get("cancelOrder", {}).get("accept_effect") is True, str(kept))
+          all(kept.get(n, {}).get("accept_effect") is True for n in ("searchOrders", "cancelOrder", "refundOrder")), str(kept))
     api("PATCH", f"/services/{svc['id']}", {"settings": {"quarantine_on_drift": True}})
     settle()
     held = set(agent.tools())
