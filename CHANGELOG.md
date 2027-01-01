@@ -4,9 +4,27 @@ This project follows [semantic versioning](https://semver.org). Before 1.0, a mi
 
 ## Unreleased
 
+- Under **Settings, Sign-in**, a person with several sessions is listed with the newest name any of them has. Before, a person whose newest session had no name from the provider was listed without one.
+
+## 0.2.1, 2027-01-02
+
+Fixes a fault of 0.2.0 at start on a shared SQLite file, and lets operators sign in to the console with their company account.
+
+**If two or more gateways share one SQLite file, take this version in place of 0.2.0.** A 0.2.0 gateway that starts while another gateway is writing to the same SQLite file can stop at once with "cannot prepare the database: database is locked". In our runs that was about one start in eight while the other gateway was busy. It needs two gateways on one SQLite file, for example a new version that is tried beside the old one on the same file. A gateway that runs alone is not affected, and neither are gateways on PostgreSQL, however many: that is what `compose.yaml` runs and what the Helm chart expects. 0.2.1 waits its turn.
+
+Upgrading from 0.2.0 or from 0.1 needs nothing to be run. One table is new, for console sessions, and it is created at the first start. A replica of an earlier version does not know these sessions: a console request that reaches it is not signed in, and it goes on taking operator tokens after they were switched off. So let people sign in with their company account, and switch operator tokens off, only once every replica runs 0.2.1.
+
+What this release has not shown:
+
+- Sign-in ran against Keycloak 26.4, in CI on every change. Okta and Microsoft Entra ID are written down from their documentation and were not run by us.
+- The console's sign-in pages were walked in Chromium. No other browser was tried.
+- What 0.2.0 had not shown still holds, and is listed under 0.2.0 below.
+
+What is new:
+
 - **Sign-in to the console through your company's provider.** With `KRONBORG_OIDC_CLIENT_ID` (and a client secret where the provider gives one), the console's first page offers **Sign in with your company account**: the gateway runs the OpenID Connect code flow with PKCE itself, so no token reaches the browser. A session is one cookie (`__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`) and a row in the database with a hash of its value, so it works on every replica and sign-out ends it on all of them at once. Roles come from the person's groups with the mapping bearer tokens already had, are read again at each renewal (at least hourly), and a session ends after 12 hours (`KRONBORG_SESSION_HOURS`). A changing request with the cookie must come from the console. Under **Settings, Sign-in** an administrator sees who is signed in, can end a person's sessions, and can switch operator tokens off: then only the emergency token is taken, and each use of it and each refused token is in the audit log. That switch works only from a session that came through the provider, and only while an emergency token works: at first the first administrator's token, later one issued on that page, shown once, which replaces the one before. While tokens are off the emergency token cannot be revoked. If nobody can sign in, a start with `KRONBORG_OPERATOR_TOKENS_ON=true` takes operator tokens again and says so in the audit log. Checked against Keycloak 26.4 in CI. Okta and Microsoft Entra ID are written down and were not run by us. Guide: [docs/sign-in.md](docs/sign-in.md). Helm: `oidc.console`.
 - **Roles by group id.** `KRONBORG_ROLE_GROUPS=admin=<group>,auditor=<group>` names the group that gives each operator role, for providers such as Microsoft Entra ID that send groups as ids. With it, only the named groups give a role, for bearer tokens and for console sessions, and a group that is merely called `kronborg-admin` gives none. A role that does not exist, or a pair without a group, stops the start with a message. Without the setting, roles go by the prefix as before. Helm: `oidc.roleGroups`.
-- A person who signed in through the company's provider is shown in the console with the name the provider gives (`name`, or `preferred_username`), in the menu and in the list of people signed in, beside issuer and subject. Characters that draw nothing or turn the direction of the text are taken out of it. A person with several sessions is listed with the newest name any of them has. The name is for reading only: rules, roles and the audit log go by issuer and subject. `GET /api/me` and `GET /api/sessions` carry `name`.
+- A person who signed in through the company's provider is shown in the console with the name the provider gives (`name`, or `preferred_username`), in the menu and in the list of people signed in, beside issuer and subject. Characters that draw nothing or turn the direction of the text are taken out of it. The name is for reading only: rules, roles and the audit log go by issuer and subject. `GET /api/me` and `GET /api/sessions` carry `name`.
 - Fixed: a gateway that started on a SQLite file while another gateway was writing to it could stop with "cannot prepare the database: database is locked" (since 0.2.0). It now waits its turn. PostgreSQL was not affected.
 
 ## 0.2.0, 2027-01-01

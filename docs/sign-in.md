@@ -28,7 +28,7 @@ Any other provider with a discovery document, the authorization code flow and PK
    KRONBORG_OIDC_CLIENT_SECRET=...        # where the provider gave one
    ```
 
-   With the Helm chart these are `oidc.issuers`, `oidc.console.clientId`, and the key `oidc-client-secret` of your secret with `oidc.console.clientSecretFromSecret: true`. The gateway must be able to reach the provider: if it is on a private network, add it to `KRONBORG_EGRESS_ALLOW`.
+   With Docker Compose they go into `.env`, and `docker compose up -d` starts the gateway with them. `compose.yaml` hands the gateway the sign-in settings that `.env.example` lists, which are the ones on this page: the client, the scopes, the groups claim, the role groups, the session hours and `KRONBORG_OPERATOR_TOKENS_ON`. With the Helm chart these are `oidc.issuers`, `oidc.console.clientId`, and the key `oidc-client-secret` of your secret with `oidc.console.clientSecretFromSecret: true`. The gateway must be able to reach the provider: if it is on a private network, add it to `KRONBORG_EGRESS_ALLOW`.
 4. Open the console. The first page now has **Sign in with your company account**.
 
 With [more than one issuer](authentication.md#more-than-one-issuer), people sign in through the one named by `KRONBORG_OIDC_OPERATOR_ISSUER`. Groups of the other issuers never give a role.
@@ -75,7 +75,7 @@ The emergency token is an administrator's operator token that is taken while all
 
 The provider is down or set up wrongly, and the emergency token is lost. Whoever runs the deployment can still take operator tokens again, without touching the database:
 
-1. Start the gateway with `KRONBORG_OPERATOR_TOKENS_ON=true` (Helm: `extraEnv`). At its start it takes operator tokens again and writes that to the audit log (`settings.operator_tokens`, by `gateway`). One replica started this way is enough: the setting is in the database.
+1. Start the gateway with `KRONBORG_OPERATOR_TOKENS_ON=true` (Docker Compose: in `.env`, then `docker compose up -d`; Helm: `extraEnv`). At its start it takes operator tokens again and writes that to the audit log (`settings.operator_tokens`, by `gateway`). One replica started this way is enough: the setting is in the database.
 2. Sign in with an operator token of an administrator. The gateway never lets the last administrator token be revoked, so there is one.
 3. Repair the provider sign-in, issue a new emergency token, remove `KRONBORG_OPERATOR_TOKENS_ON` and start the gateway again. While that setting is there, operator tokens cannot be switched off.
 
