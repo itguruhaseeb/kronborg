@@ -2,7 +2,7 @@
 
 This project follows [semantic versioning](https://semver.org). Before 1.0, a minor version can contain breaking changes, which are listed here.
 
-## 0.2.1, 2027-01-01
+## 0.2.1, 2027-01-02
 
 Fixes a fault of 0.2.0 at start on a shared SQLite file, and lets operators sign in to the console with their company account.
 
