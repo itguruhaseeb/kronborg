@@ -83,7 +83,38 @@ Useful alerts:
 - `kronborg_pauses > 0` for longer than you expect: an agent or a person is still paused, or all agent traffic is still stopped.
 - A rise in `kronborg_auth_failures_total`, or in `kronborg_tool_calls_total` with `outcome="denied"` or `outcome="paused"`.
 
-The gateway passes on `traceparent`, or starts a trace, and records the trace id with each call. It does not export spans itself.
+### Traces
+
+The gateway passes on `traceparent`, or starts a trace, and records the trace id and its own span id with each call. For a tool call it reads the trace from `_meta.traceparent` of the MCP request first, then from the header.
+
+With `KRONBORG_OTLP_ENDPOINT` set, it also sends one span for every tool call and every request to a model to an OpenTelemetry collector, as OTLP over HTTP in JSON:
+
+```sh
+KRONBORG_OTLP_ENDPOINT=http://otel-collector:4318
+KRONBORG_OTLP_HEADERS=Authorization=Bearer <the collector's key>   # only if the collector wants one
+```
+
+The span of a call has the id that the API or the provider received as its parent, so the gateway sits between the agent's span and the API's span in one trace. A span is made from the call's audit record, after the record is signed and stored. `detail.trace` and `detail.span` of a record are the ids of its span, so you can go from a trace to the record and back.
+
+| Span | Attributes |
+|---|---|
+| `tools/call <tool>`, kind server | `mcp.method.name`, `gen_ai.operation.name` (`execute_tool`), `gen_ai.tool.name`, `network.transport`, `error.type`, and `kronborg.server`, `kronborg.service`, `kronborg.caller`, `kronborg.outcome`, `kronborg.tool.risk`, `kronborg.tool.effect`, `kronborg.tool.digest`, `kronborg.confirmed`, `kronborg.preview`, `kronborg.stopped`, `kronborg.upstream.status_code` |
+| `chat <model>`, kind client | `gen_ai.operation.name` (`chat`), `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `error.type`, and `kronborg.route`, `kronborg.provider`, `kronborg.caller`, `kronborg.outcome`, `kronborg.usage.estimated`, `kronborg.cost_micro_usd`, `kronborg.first_byte_ms`, `kronborg.stream`, `kronborg.run`, `kronborg.stopped`, `kronborg.provider.status_code` |
+
+A call that the gateway refused or that failed has the status "error" and its outcome in `error.type`, such as `denied`, `paused` or `budget_exceeded`.
+
+What a span never holds: argument values or names, what a tool answered, a prompt, a model's answer, a key or a token, the reason an operator gave for a pause, and a tool name or model name that matched nothing (the span is then `tools/call` or `chat unknown`). It does hold the caller as the audit log names it, such as `consumer:billing-bot` or `user:<issuer>#<subject>`, and the run name an agent sent in `X-Kronborg-Run`. Send spans only to a collector that may see those.
+
+What to know before relying on it:
+
+- The names `mcp.*` and `gen_ai.*` follow OpenTelemetry's semantic conventions for MCP and for generative AI as they stood on 1 January 2027. Both are marked "Development" there and may change, and these attributes will then change with them. The `kronborg.*` names are the gateway's own.
+- Spans are sent after the caller has its answer, in batches, and never hold a call up. A replica keeps at most 8,192 spans waiting. While that many wait because the collector is away, further calls are not exported, and the log says how many. A batch that fails is tried once more and then dropped. The audit log is the record. The trace is a view of it that can have gaps.
+- Every call is exported, whatever the sampling flag of the incoming `traceparent` says. Sample in the collector.
+- `tools/list` and `search_tools` are not exported. Neither is anything an operator does.
+- Only OTLP over HTTP in JSON. A collector takes that on port 4318 by default. There is no gRPC export, and no metrics or logs over OTLP. Metrics stay at `/metrics`.
+- The collector's address is not held to `KRONBORG_EGRESS_*`. It is a setting of the operator, like the database's address.
+- At shutdown a replica waits up to five seconds for the last spans to go out.
+- This was tested against a stand-in collector that checks the JSON, not against the OpenTelemetry Collector or a tracing product.
 
 ## Backup and upgrades
 

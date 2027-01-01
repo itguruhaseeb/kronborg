@@ -50,7 +50,7 @@ Version 0.1 does not have:
 - Per-user access to upstream APIs. All callers of a service share its credential, so the API's own log shows the gateway. Token exchange (RFC 8693) is the likely way to add it.
 - MCP resources, prompts, completion, logging and progress. Requests from an upstream MCP server to the client, such as elicitation, are not relayed.
 - GraphQL, gRPC and multipart uploads.
-- OpenTelemetry export. It has Prometheus metrics, logs and trace propagation.
+- OpenTelemetry metrics and logs, and traces over gRPC. Spans go out as OTLP over HTTP, see [deployment](deployment.md#traces). Metrics are Prometheus.
 - Master key rotation, and retention for the audit log.
 - Automatic pausing. An agent is paused by a person. Nothing pauses one because of what it does.
 - An independent security audit.

@@ -28,6 +28,7 @@ Agents with an owner, and the controls that stop them.
 - `kronborg demo-api` also serves a mock model provider in both formats under `/mock/openai` and `/mock/anthropic`, and `scripts/models_sdk_check.py` runs the official OpenAI and Anthropic Python SDKs against it through a route. Model routes were tested against this mock only. No real provider was called.
 - New settings: `KRONBORG_MODEL_MAX_REQUEST_BYTES`, `KRONBORG_MODEL_MAX_CONCURRENT`, `KRONBORG_MODEL_MEDIA_TOKENS`, `KRONBORG_MODEL_TIMEOUT`, `KRONBORG_OIDC_MODEL_SCOPE`.
 - Upgrading: model providers, routes, budgets and usage are in tables of their own, created at the first start. A replica that still runs 0.1 ignores them and serves no model route.
+- **Traces.** With `KRONBORG_OTLP_ENDPOINT` set, every tool call and every request to a model is sent to an OpenTelemetry collector as one span, OTLP over HTTP, with attributes from the conventions for MCP and generative AI (both still marked "Development") and the gateway's own. No argument, prompt, answer or key is in a span. Each audit record of a call now has `detail.span`, and `detail.parent` when the caller sent a trace. Off unless set. What it does and does not do: [docs/deployment.md](docs/deployment.md#traces).
 
 ## 0.1.2, 2027-01-01
 

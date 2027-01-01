@@ -396,6 +396,7 @@ async fn serve(app: App, slug: String, format: Format, req: Request) -> Response
         model: if provider.is_some() { model.clone() } else { "unknown".into() },
         detail: json!({ "trace": trace_id, "format": format.as_str(), "stream": streamed }),
     };
+    crate::otel::mark(&mut rec.detail, headers.get("traceparent").and_then(|v| v.to_str().ok()), &traceparent);
     if let Some(run) = run_id(&headers) {
         rec.detail["run"] = run.into();
     }

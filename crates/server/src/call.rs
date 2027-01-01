@@ -188,6 +188,7 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
         tool: found.map_or("unknown".into(), |t| t.name.clone()),
         detail: json!({ "trace": trace_id, "client": rq.client }),
     };
+    crate::otel::mark(&mut rec.detail, rq.traceparent, &traceparent);
     // A stop comes before everything else: before access, so that a stopped caller learns nothing
     // new, and before a confirmation, so that one given earlier cannot be used now. It is read from
     // the configuration as it is at this moment, not as it was when the request came in.

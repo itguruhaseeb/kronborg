@@ -107,6 +107,18 @@ pub struct Config {
     #[arg(long, env = "KRONBORG_OIDC_MODEL_SCOPE", default_value = "models:use")]
     pub oidc_model_scope: String,
 
+    /// Where spans are sent over OTLP/HTTP as JSON, such as `http://collector:4318`. Nothing is exported without it.
+    #[arg(long, env = "KRONBORG_OTLP_ENDPOINT")]
+    pub otlp_endpoint: Option<String>,
+
+    /// Headers for the collector, as `name=value` pairs separated by commas.
+    #[arg(long, env = "KRONBORG_OTLP_HEADERS", hide_env_values = true)]
+    pub otlp_headers: Option<String>,
+
+    /// The `service.name` that exported spans carry.
+    #[arg(long, env = "KRONBORG_OTLP_SERVICE_NAME", default_value = "kronborg")]
+    pub otlp_service_name: String,
+
     /// Serve `/metrics` without a token. Otherwise it needs an operator token.
     #[arg(long, env = "KRONBORG_PUBLIC_METRICS", default_value_t = false)]
     pub public_metrics: bool,

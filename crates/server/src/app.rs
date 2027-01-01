@@ -100,7 +100,7 @@ pub async fn build(cfg: Config) -> anyhow::Result<(App, tokio::task::JoinHandle<
         }
     }
     registry::reconcile(&db).await.context("cannot bring the database up to this version")?;
-    let (audit, writer) = Audit::start(db.clone(), keys.clone()).await?;
+    let (audit, writer) = Audit::start_exporting(db.clone(), keys.clone(), crate::otel::start(&cfg)?).await?;
     let egress =
         Egress::with_proxy(cfg.egress_allow.iter().flatten().copied().collect(), cfg.egress_proxy.as_deref().filter(|p| !p.is_empty()))?;
     let app = App::new(cfg, db, keys, audit, egress).await?;

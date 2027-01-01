@@ -41,10 +41,19 @@ pub struct AuditUnavailable;
 
 impl Audit {
     pub async fn start(db: Db, keys: Keys) -> anyhow::Result<(Self, tokio::task::JoinHandle<()>)> {
+        Self::start_exporting(db, keys, None).await
+    }
+
+    /// As `start`, and every signed record of a call is also handed to the span exporter.
+    pub async fn start_exporting(
+        db: Db,
+        keys: Keys,
+        export: Option<crate::otel::Export>,
+    ) -> anyhow::Result<(Self, tokio::task::JoinHandle<()>)> {
         let heads = db.audit_heads().await?;
         let (tx, rx) = mpsc::channel(8_192);
         let chain = uuid::Uuid::now_v7().to_string();
-        let task = tokio::spawn(write_loop(db, keys, chain, rx));
+        let task = tokio::spawn(write_loop(db, keys, chain, rx, export));
         let audit = Self { tx };
         let heads: Vec<Value> = heads.iter().map(|(c, s, h)| json!({ "chain": c, "seq": s, "hash": h })).collect();
         audit
@@ -99,7 +108,8 @@ fn body(r: &AuditRow) -> String {
     }))
 }
 
-async fn write_loop(db: Db, keys: Keys, chain: String, mut rx: mpsc::Receiver<Item>) {
+async fn write_loop(db: Db, keys: Keys, chain: String, mut rx: mpsc::Receiver<Item>, export: Option<crate::otel::Export>) {
+    let (spans, sender) = export.unzip();
     let (mut seq, mut prev) = (0i64, String::new());
     let mut batch = Vec::with_capacity(256);
     while rx.recv_many(&mut batch, 256).await > 0 {
@@ -125,6 +135,9 @@ async fn write_loop(db: Db, keys: Keys, chain: String, mut rx: mpsc::Receiver<It
             // record holds no argument values and no secrets, so neither does this line.
             tracing::info!(target: "audit", chain = %row.chain, seq = row.seq, at = %row.at, kind = %row.kind, actor = %row.actor,
                 action = %row.action, on = %row.target, outcome = %row.outcome, detail = %row.detail, hash = %row.hash, "audit");
+            if let Some(spans) = &spans {
+                spans.observe(&row);
+            }
             rows.push(row);
             waiting.extend(done);
         }
@@ -138,6 +151,11 @@ async fn write_loop(db: Db, keys: Keys, chain: String, mut rx: mpsc::Receiver<It
         for w in waiting {
             let _ = w.send(());
         }
+    }
+    // The last spans go out before the gateway ends, within a time that shutting down can afford.
+    drop(spans);
+    if let Some(sender) = sender {
+        let _ = tokio::time::timeout(Duration::from_secs(5), sender).await;
     }
 }
 

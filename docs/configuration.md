@@ -29,6 +29,9 @@ Every setting is an environment variable and a flag of `kronborg serve`. For exa
 | `KRONBORG_MODEL_MEDIA_TOKENS` | `1600` | Tokens reserved against a budget for each picture or file in a request to a model |
 | `KRONBORG_MODEL_TIMEOUT` | `600` | Seconds a request to a model may take, streamed or not |
 | `KRONBORG_OIDC_MODEL_SCOPE` | `models:use` | Scope a signed-in caller's token must carry on a model route. Empty skips the check |
+| `KRONBORG_OTLP_ENDPOINT` | none | Address of an OpenTelemetry collector that takes OTLP over HTTP, such as `http://otel-collector:4318`. `/v1/traces` is added. When set, every tool call and every request to a model is sent as a span. See [deployment](deployment.md#traces) |
+| `KRONBORG_OTLP_HEADERS` | none | Headers for the collector, as `Name=value,Other=value`. For a collector that wants a key, so treat it as a secret |
+| `KRONBORG_OTLP_SERVICE_NAME` | `kronborg` | The `service.name` the spans carry |
 | `KRONBORG_PUBLIC_METRICS` | `false` | Serve `/metrics` without a token |
 | `KRONBORG_LOG_JSON` | `false` | Log as JSON |
 | `RUST_LOG` | `info` | Log filter |
