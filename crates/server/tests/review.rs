@@ -1104,7 +1104,13 @@ async fn what_a_0_1_0_replica_puts_live_is_what_the_records_are_about() {
     let mut r = g.app.db.revisions_with(Status::Pending).await.unwrap().remove(0);
     (r.status, r.decided_by) = (Status::Live, Some("operator:ben".into()));
     let id = r.id.clone();
-    assert!(g.app.db.approve(&r, |s| s.live_revision = Some(id.clone())).await.unwrap().is_some());
+    let stored: Service = g.app.db.get(Table::Services, &svc).await.unwrap().unwrap();
+    let seen = kronborg::domain::CredentialSeen {
+        version: g.app.db.credential_version(&svc).await.unwrap(),
+        auth: stored.auth.clone(),
+        stored: g.app.db.secret_stored(&svc).await.unwrap(),
+    };
+    assert_eq!(g.app.db.approve(&r, &seen, |s| s.live_revision = Some(id.clone())).await.unwrap(), kronborg::db::Approved::Live);
     g.app.refresh().await.unwrap();
     assert!(shown(&g, &svc).await["kept_over"].is_null(), "that decision was about the revision before");
     // The source still says what the reviewer did not take then. Against what is live now, nobody decided.
@@ -1784,8 +1790,330 @@ async fn a_credential_from_0_1_0_is_in_use_too() {
     g.api_as(&ada, "PUT", &path, header_key(demo::API_KEY)).await.ok();
     assert_eq!(shown(&g, &svc).await["credential_changed"]["by"], "operator:ada");
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    let (origin, _) = g.app.db.secret_stored(&svc).await.unwrap().unwrap();
-    g.app.db.set_secret(&svc, &origin, "sealed-by-the-old-replica").await.unwrap();
+    stored_by_0_1(&g, &svc).await;
     let s = shown(&g, &svc).await;
     assert_eq!(s["credential_changed"]["by"], Value::Null, "{s}");
+}
+
+// ---------- The credential is part of what a reviewer approves ----------
+
+/// A replica that runs 0.1 stores a credential in the row and counts nothing.
+async fn stored_by_0_1(g: &Gateway, svc: &str) {
+    let q = "UPDATE secrets SET sealed = 'sealed-by-the-old-replica', updated_at = $1 WHERE service_id = $2";
+    let n = sqlx::query(q).bind(kronborg::domain::now()).bind(svc).execute(&g.app.db.pool).await.unwrap().rows_affected();
+    assert_eq!(n, 1);
+}
+/// The revision as its review page gets it.
+async fn page(g: &Gateway, rev: &str) -> Value {
+    g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok()
+}
+/// An approval that names what `page` showed.
+async fn approve_seen(g: &Gateway, token: &str, rev: &str, page: &Value) -> Reply {
+    g.api_as(token, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": page["content_hash"] })).await
+}
+fn refused_for_the_credential(r: &Reply) -> bool {
+    r.status == 409 && r.body.to_string().contains("credential of this service changed")
+}
+async fn status_of(g: &Gateway, rev: &str) -> String {
+    page(g, rev).await["status"].as_str().unwrap().to_string()
+}
+
+/// The reviewer is shown how the calls will be authorized, and the approval holds for that only.
+/// Whatever a publisher does to the credential after the page was read ends the approval.
+#[tokio::test]
+async fn an_approval_holds_only_for_the_credential_that_the_reviewer_saw() {
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let rae = operator(&g, "rae", &["reviewer"]).await;
+    let new = json!({ "slug": "shop", "name": "Shop", "spec": demo::spec(1).to_string(), "base_url": g.demo_url,
+                      "auth": { "type": "header", "name": "X-Api-Key" }, "secret": "a-first-try" });
+    let v = g.api_as(&pat, "POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    let path = format!("/services/{svc}/credential");
+
+    let first = page(&g, &rev).await;
+    let c = &first["credential"];
+    assert_eq!((&c["version"], &c["stored"], &c["sent"], &c["by"]), (&json!(1), &json!(true), &json!(true), &json!("operator:pat")), "{c}");
+    assert_eq!((&c["auth"], c["origin"].as_str()), (&json!({ "type": "header", "name": "X-Api-Key" }), Some(g.demo_url.as_str())), "{c}");
+    assert!(c["at"].as_str().is_some_and(|t| !t.is_empty()), "{c}");
+
+    // Swapped.
+    g.api_as(&pat, "PUT", &path, header_key(demo::API_KEY)).await.ok();
+    let r = approve_seen(&g, &rae, &rev, &first).await;
+    assert!(refused_for_the_credential(&r), "{} {}", r.status, r.body);
+    let second = page(&g, &rev).await;
+    assert_eq!(second["credential"]["version"], 2);
+    assert_ne!(second["content_hash"], first["content_hash"]);
+    // The revision itself is as it was, and the hash says so: only the half for the credential differs.
+    let half = |v: &Value, i: usize| v["content_hash"].as_str().unwrap().split('.').nth(i).unwrap().to_string();
+    assert_eq!(half(&second, 0), half(&first, 0));
+    assert_ne!(half(&second, 1), half(&first, 1));
+
+    // Removed.
+    g.api_as(&pat, "PUT", &path, json!({ "auth": { "type": "none" } })).await.ok();
+    let r = approve_seen(&g, &rae, &rev, &second).await;
+    assert!(refused_for_the_credential(&r), "{} {}", r.status, r.body);
+    let third = page(&g, &rev).await;
+    let c = &third["credential"];
+    assert_eq!((&c["version"], &c["stored"], &c["sent"], &c["origin"]), (&json!(3), &json!(false), &json!(false), &Value::Null), "{c}");
+    assert_eq!((&c["auth"], &c["by"]), (&json!({ "type": "none" }), &json!("operator:pat")), "the page says who removed it: {c}");
+
+    // Stored again, in another way.
+    g.api_as(&pat, "PUT", &path, json!({ "auth": { "type": "bearer" }, "secret": "another" })).await.ok();
+    let r = approve_seen(&g, &rae, &rev, &third).await;
+    assert!(refused_for_the_credential(&r), "{} {}", r.status, r.body);
+    // Every earlier page is worthless too.
+    for old in [&first, &second] {
+        assert!(refused_for_the_credential(&approve_seen(&g, &rae, &rev, old).await));
+    }
+    assert_eq!(status_of(&g, &rev).await, "pending");
+    assert!(shown(&g, &svc).await["live"].is_null());
+
+    // After a fresh read the approval works, and the record says which credential it was for.
+    g.api_as(&pat, "PUT", &path, header_key(demo::API_KEY)).await.ok();
+    let fresh = page(&g, &rev).await;
+    assert_eq!(approve_seen(&g, &rae, &rev, &fresh).await.status, 200);
+    let done = g.audit("kind=admin&q=revision.approve").await;
+    let d = &done.iter().find(|a| a["action"] == "revision.approve").unwrap()["detail"]["credential"];
+    assert_eq!(d, &json!({ "version": 5, "type": "header", "origin": g.demo_url }));
+    let key = served(&g, &svc).await;
+    assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], false);
+    assert_eq!(last_key(&g), demo::API_KEY);
+}
+
+/// The same on a later revision, where tools are already in use.
+#[tokio::test]
+async fn a_changed_credential_ends_the_approval_of_a_later_revision_too() {
+    // Without two-person review a publisher changes the credential of a live service, as in 0.1.
+    let g = start().await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let rae = operator(&g, "rae", &["reviewer"]).await;
+    let (svc, rev) = spec_service(&g, "shop", &demo::spec(1)).await;
+    assert_eq!(approve_as(&g, &rae, &rev).await, 200);
+    let path = format!("/services/{svc}/credential");
+    let later = g.api_as(&pat, "POST", &format!("/services/{svc}/revisions"), json!({ "spec": demo::spec(2).to_string() })).await.ok();
+    let later = later["revision"].as_str().unwrap().to_string();
+    for change in [header_key("swapped"), json!({ "auth": { "type": "none" } }), header_key(demo::API_KEY)] {
+        let seen = page(&g, &later).await;
+        g.api_as(&pat, "PUT", &path, change.clone()).await.ok();
+        let r = approve_seen(&g, &rae, &later, &seen).await;
+        assert!(refused_for_the_credential(&r), "{change}: {} {}", r.status, r.body);
+        assert_eq!(status_of(&g, &later).await, "pending");
+    }
+    let fresh = page(&g, &later).await;
+    assert_eq!(approve_seen(&g, &rae, &later, &fresh).await.status, 200);
+
+    // With two-person review only an administrator changes it there. That ends the approval as well.
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let rae = operator(&g, "rae", &["reviewer"]).await;
+    let ada = operator(&g, "ada", &["admin"]).await;
+    let new = json!({ "slug": "shop", "name": "Shop", "spec": demo::spec(1).to_string(), "base_url": g.demo_url,
+                      "auth": { "type": "header", "name": "X-Api-Key" }, "secret": demo::API_KEY });
+    let v = g.api_as(&pat, "POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    assert_eq!(approve_as(&g, &rae, &rev).await, 200);
+    let later = g.api_as(&pat, "POST", &format!("/services/{svc}/revisions"), json!({ "spec": demo::spec(2).to_string() })).await.ok();
+    let later = later["revision"].as_str().unwrap().to_string();
+    let seen = page(&g, &later).await;
+    g.api_as(&ada, "PUT", &format!("/services/{svc}/credential"), header_key("the-administrators")).await.ok();
+    assert!(refused_for_the_credential(&approve_seen(&g, &rae, &later, &seen).await));
+    let fresh = page(&g, &later).await;
+    assert_eq!(fresh["credential"]["by"], "operator:ada");
+    assert_eq!(approve_seen(&g, &rae, &later, &fresh).await.status, 200);
+}
+
+/// The number counts changes, not states: a credential that was stored and removed again leaves
+/// things as the reviewer saw them, and the approval is over all the same.
+#[tokio::test]
+async fn a_change_that_was_undone_still_ends_the_approval() {
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let rae = operator(&g, "rae", &["reviewer"]).await;
+    let new = json!({ "slug": "open", "name": "Open", "spec": demo::spec(1).to_string(), "base_url": g.demo_url });
+    let v = g.api_as(&pat, "POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    let seen = page(&g, &rev).await;
+    let c = &seen["credential"];
+    assert_eq!(
+        (&c["version"], &c["stored"], &c["sent"], &c["by"], &c["at"]),
+        (&json!(0), &json!(false), &json!(false), &Value::Null, &Value::Null)
+    );
+    let path = format!("/services/{svc}/credential");
+    g.api_as(&pat, "PUT", &path, header_key("for-a-moment")).await.ok();
+    g.api_as(&pat, "PUT", &path, json!({ "auth": { "type": "none" } })).await.ok();
+    let now = page(&g, &rev).await;
+    assert_eq!((&now["credential"]["stored"], &now["credential"]["auth"]), (&seen["credential"]["stored"], &seen["credential"]["auth"]));
+    assert_eq!(now["credential"]["version"], 2);
+    assert!(refused_for_the_credential(&approve_seen(&g, &rae, &rev, &seen).await));
+    assert_eq!(approve_seen(&g, &rae, &rev, &now).await.status, 200);
+}
+
+/// A hash from a page that did not show the credential approves nothing: one read from a replica of
+/// 0.1, or made up from the half that names the revision.
+#[tokio::test]
+async fn an_approval_that_does_not_name_the_credential_is_refused() {
+    let g = start().await;
+    let (_, rev) = spec_service(&g, "shop", &demo::spec(1)).await;
+    let seen = page(&g, &rev).await;
+    let whole = seen["content_hash"].as_str().unwrap();
+    let (revision, credential) = whole.split_once('.').unwrap();
+    for hash in
+        [revision.to_string(), format!("{revision}."), format!("{revision}.{revision}"), format!(".{credential}"), credential.to_string()]
+    {
+        let r = g.api("POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": hash })).await;
+        assert_eq!(r.status, 409, "{hash}: {}", r.body);
+    }
+    let r = g.api("POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": revision })).await;
+    assert!(refused_for_the_credential(&r), "{}", r.body);
+    assert_eq!(status_of(&g, &rev).await, "pending");
+    assert_eq!(approve_seen(&g, ADMIN, &rev, &seen).await.status, 200);
+}
+
+/// A replica of 0.1 stores a credential without counting the change. The time in the row shows it.
+#[tokio::test]
+async fn a_credential_that_a_0_1_replica_stored_ends_the_approval_too() {
+    let g = start().await;
+    let (svc, rev) = spec_service(&g, "shop", &demo::spec(1)).await;
+    let seen = page(&g, &rev).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    stored_by_0_1(&g, &svc).await;
+    let now = page(&g, &rev).await;
+    assert_eq!(now["credential"]["version"], seen["credential"]["version"], "0.1 counts nothing");
+    assert_eq!(now["credential"]["by"], Value::Null, "and names nobody");
+    assert!(refused_for_the_credential(&approve_seen(&g, ADMIN, &rev, &seen).await));
+    assert_eq!(approve_seen(&g, ADMIN, &rev, &now).await.status, 200);
+}
+
+/// The page, and every other answer on the way, shows how the secret is sent and for which host,
+/// who stored it and when. The secret is in none of them: not whole, not in part, not as a hash,
+/// and not in the sealed form in which it is stored.
+#[tokio::test]
+async fn the_review_page_shows_the_credential_and_nothing_of_the_secret() {
+    use base64::Engine;
+    use sha2::Digest;
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let rae = operator(&g, "rae", &["reviewer"]).await;
+    let secret = "Zq7-hunter2-Xv9-correct-horse-Lm3-battery-staple";
+    let new = json!({ "slug": "shop", "name": "Shop", "spec": demo::spec(1).to_string(), "base_url": g.demo_url,
+                      "auth": { "type": "header", "name": "X-Api-Key" }, "secret": secret });
+    let v = g.api_as(&pat, "POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    let shown_to_reviewer = page(&g, &rev).await;
+    // The publisher edits, so that the reviewer has had no hand in the revision.
+    let edited = g
+        .api_as(&pat, "PATCH", &format!("/revisions/{rev}"), json!({ "overrides": { "getOrder": { "description": "One order." } } }))
+        .await;
+    let edited = edited.ok();
+    assert_eq!(edited["credential"], shown_to_reviewer["credential"], "the answer to an edit carries it too");
+    let approved = approve_seen(&g, &rae, &rev, &edited).await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    let mut said = vec![v.to_string(), shown_to_reviewer.to_string(), edited.to_string(), approved.body.to_string()];
+    said.push(page(&g, &rev).await.to_string());
+    said.push(shown(&g, &svc).await.to_string());
+    said.push(g.api("GET", "/revisions", Value::Null).await.body.to_string());
+    said.push(g.api("GET", "/services", Value::Null).await.body.to_string());
+    said.push(json!(g.audit("limit=1000").await).to_string());
+    let said = said.join("\n");
+
+    let sealed = g.app.db.secrets().await.unwrap().into_iter().find(|(id, _, _)| *id == svc).unwrap().2;
+    let digest = sha2::Sha256::digest(secret.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let mut never = vec![sealed.clone(), hex.clone(), hex[..16].to_string(), base64::engine::general_purpose::STANDARD.encode(secret)];
+    never.push(base64::engine::general_purpose::STANDARD.encode(digest));
+    never.push(kronborg::crypto::token_hash(secret));
+    // Every part of the secret of eight characters.
+    never.extend((0..=secret.len() - 8).map(|i| secret[i..i + 8].to_string()));
+    for n in &never {
+        assert!(!said.contains(n.as_str()), "{n} is in an answer");
+    }
+    // The halves of the hash are made of what the page shows, so a reader can make them again.
+    let c = &shown_to_reviewer["credential"];
+    assert_eq!(c["stored"], true);
+    assert!(said.contains(&g.demo_url) && said.contains("X-Api-Key") && said.contains("operator:pat"));
+}
+
+/// An approval and a change of the credential at the same moment: one of them wins, never both.
+/// Either the reviewer approved what was there and the publisher is told that the tools are in use
+/// now, or the credential changed first and the approval is over.
+///
+/// The rounds close in on the moment at which the order turns: the change starts halfway between
+/// the latest start at which it still came first and the earliest at which the approval did. So
+/// most rounds land between the approval's questions and its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_and_a_credential_change_at_the_same_moment_never_both_win() {
+    let g = start_with(&["--two-person-review"]).await;
+    let pat = operator(&g, "pat", &["publisher"]).await;
+    let rae = operator(&g, "rae", &["reviewer"]).await;
+    // Every other service has a credential already, and the change swaps the secret and nothing
+    // else. Then only the number and the time tell the two credentials apart.
+    let service = async |slug: String, with: bool| {
+        let mut new = json!({ "slug": slug, "name": "S", "spec": demo::spec(1).to_string(), "base_url": g.demo_url });
+        if with {
+            (new["auth"], new["secret"]) = (json!({ "type": "header", "name": "X-Api-Key" }), json!("the-first"));
+        }
+        let v = g.api_as(&pat, "POST", "/services", new).await.ok();
+        (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string())
+    };
+    // How long an approval takes on this machine and this database, once things are warm.
+    let mut takes = std::time::Duration::MAX;
+    for i in 0..3 {
+        let (_, rev) = service(format!("measure{i}"), false).await;
+        let seen = page(&g, &rev).await;
+        let start = std::time::Instant::now();
+        assert_eq!(approve_seen(&g, &rae, &rev, &seen).await.status, 200);
+        takes = takes.min(start.elapsed());
+    }
+
+    let micros = std::time::Duration::from_micros;
+    let (mut approved, mut changed) = (0, 0);
+    let (mut early, mut late) = (micros(0), takes * 2);
+    for i in 0..60 {
+        let with = i % 2 == 1;
+        let (svc, rev) = service(format!("s{i}"), with).await;
+        let seen = page(&g, &rev).await;
+        let before = shown(&g, &svc).await;
+        let path = format!("/services/{svc}/credential");
+        let wait = (early + late) / 2;
+        let approve = approve_seen(&g, &rae, &rev, &seen);
+        let change = async {
+            tokio::time::sleep(wait).await;
+            g.api_as(&pat, "PUT", &path, header_key("slipped-in")).await
+        };
+        let (a, c) = tokio::join!(approve, change);
+        let now = shown(&g, &svc).await;
+        // Once the two are close, they are moved apart a little, because no two rounds take the same time.
+        if a.status == 200 {
+            late = wait
+        } else {
+            early = wait
+        }
+        if late.saturating_sub(early) < micros(40) {
+            (early, late) = (early.saturating_sub(micros(400)), late + micros(400));
+        }
+        match (a.status, c.status) {
+            (200, 403) => {
+                approved += 1;
+                assert!(!now["live"].is_null(), "{now}");
+                // What went live carries the credential that the reviewer saw.
+                let same = ["auth", "credential_origin", "credential_changed"].iter().all(|k| now[k] == before[k]);
+                assert!(same, "{before} {now}");
+                let c = page(&g, &rev).await["credential"].clone();
+                assert_eq!(c, seen["credential"], "a change that was held back is not counted either");
+            }
+            (409, 200) => {
+                changed += 1;
+                assert!(refused_for_the_credential(&a), "{}", a.body);
+                assert!(now["live"].is_null() && now["credential_origin"] == g.demo_url.as_str(), "{now}");
+                assert_ne!(now["credential_changed"], before["credential_changed"]);
+                let after = page(&g, &rev).await;
+                assert_eq!(after["status"], "pending");
+                assert_eq!(after["credential"]["version"].as_i64(), seen["credential"]["version"].as_i64().map(|n| n + 1));
+            }
+            other => panic!("round {i}: approve and change answered {other:?}: {} {}", a.body, c.body),
+        }
+    }
+    println!("an approval takes {takes:?}; the order turns near {early:?}; approved first {approved} times, changed first {changed} times");
+    assert!(approved > 5 && changed > 5, "both orders were tried: {approved} and {changed}");
 }

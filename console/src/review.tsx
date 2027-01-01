@@ -1,5 +1,5 @@
 import { Fragment, type ReactNode, useMemo, useState } from "react";
-import { type Declared, type Me, type Override, type Revision, type Risk, type Tool, api } from "./api";
+import { type Auth, type Declared, type Me, type Override, type Revision, type Risk, type Tool, api } from "./api";
 import { Badge, Empty, Page, Panel, Problem, RiskBadge, StatusBadge, go, num, useAction, useApi, when } from "./ui";
 
 interface Row {
@@ -22,6 +22,89 @@ const summary = (r: Row) => {
   ].filter(([n]) => n);
   return p.length ? p.map(([n, w]) => `${n} ${w}`).join(", ") : "Review settings only";
 };
+
+/** How a secret is sent, in words. */
+function sentAs(a: Auth): string {
+  switch (a.type) {
+    case "bearer":
+      return "as a bearer token";
+    case "basic":
+      return "as a user name and password";
+    case "header":
+      return `in the header ${a.name}`;
+    case "query":
+      return `in the query parameter ${a.name}`;
+    case "client_credentials":
+      return `as the secret of the OAuth client ${a.client_id}, which gets its token at ${a.token_url}`;
+    default:
+      return "";
+  }
+}
+
+/** Scheme, host and port of an address, which is what a secret is bound to. */
+function hostOf(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return url;
+  }
+}
+
+/**
+ * The credential that calls of this revision would carry. What the tools can do at the API depends
+ * on it as much as on their definition, so it is part of what a reviewer approves.
+ */
+function CredentialPanel({ r }: { r: Revision }) {
+  const c = r.credential;
+  // A replica of 0.1 answers without it.
+  if (!c) return null;
+  const who = c.by ? ` by ${c.by} on ${when(c.at ?? "")}` : c.at ? ` on ${when(c.at)}. The version that did it did not note who` : "";
+  const host = <span className="mono">{c.origin}</span>;
+  const calls = <span className="mono">{hostOf(r.base_url)}</span>;
+  let says: ReactNode;
+  let warns: ReactNode = null;
+  if (c.sent) {
+    says = (
+      <>
+        Calls carry a secret {sentAs(c.auth)}, only to {host}. Stored{who}.
+      </>
+    );
+  } else if (c.stored && c.auth.type !== "none") {
+    says = <>A secret is stored for {host}, and calls of this revision do not carry it.</>;
+    warns = (
+      <>
+        This revision calls {calls}, and the secret was stored for {host}. The gateway sends a secret only to the host it was stored for, so these
+        calls go out without one until it is stored again.
+      </>
+    );
+  } else if (c.auth.type !== "none") {
+    says = <>Calls go out without a credential.</>;
+    warns = <>The service is set to send a secret {sentAs(c.auth)}, but none is stored.</>;
+  } else if (c.stored) {
+    says = <>Calls go out without a credential. A secret is still stored for {host} and is not sent.</>;
+  } else {
+    says = <>Calls go out without a credential.{c.at && ` One was removed${who}.`}</>;
+  }
+  return (
+    <Panel
+      title="Credential"
+      note={
+        <>
+          {says}
+          {r.status === "pending" &&
+            " This is part of what you approve. If it is stored again, replaced or removed before you decide, the approval is refused and you are asked to look again."}{" "}
+          <small>Credential version {c.version}.</small>
+        </>
+      }
+    >
+      {warns && (
+        <p className="notice bad" role="status">
+          {warns}
+        </p>
+      )}
+    </Panel>
+  );
+}
 
 export function Reviews() {
   const { data, error } = useApi<Row[]>("/revisions");
@@ -287,6 +370,7 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
           The host changes from <span className="mono">{r.previous_base_url}</span>. The stored credential stays behind until someone enters it again.
         </p>
       )}
+      <CredentialPanel r={r} />
       {r.diff && (
         <Panel title="Compared with what is live">
           <ul className="changes">

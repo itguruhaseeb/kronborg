@@ -127,7 +127,22 @@ export interface Revision extends Omit<RevisionRow, "tools"> {
   edited_by: string[];
   /** Operators who chose the address the content was read from, or asked for the check that found it. */
   contributors?: string[];
+  /** Names the revision and, after a dot, the credential below. An approval sends it back. */
   content_hash: string;
+  /** The credential that calls of this revision would carry. Part of what is approved. Never the secret. */
+  credential?: {
+    /** Raised by every store, replace and remove. */
+    version: number;
+    stored: boolean;
+    auth: Auth;
+    /** The host the secret is bound to. */
+    origin: string | null;
+    /** Who last stored or removed it. Nobody is named where 0.1 did. */
+    by: string | null;
+    at: string | null;
+    /** Whether calls of this revision carry it: one is stored, and for the host this revision calls. */
+    sent: boolean;
+  };
   effective: { name: string; exposed_name: string; enabled: boolean; risk: Risk; description: string; est_tokens: number; declared?: Declared | null }[];
   previous?: Record<string, Tool>;
   previous_base_url?: string;

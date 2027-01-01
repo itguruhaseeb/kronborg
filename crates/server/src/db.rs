@@ -7,6 +7,17 @@ use serde::de::DeserializeOwned;
 use sqlx::any::{AnyPoolOptions, AnyRow};
 use sqlx::{AnyPool, AssertSqlSafe, Row};
 
+/// What came of an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approved {
+    /// The revision is live.
+    Live,
+    /// Someone decided on the revision first.
+    Decided,
+    /// The service's credential is no longer the one the reviewer saw.
+    CredentialChanged,
+}
+
 #[derive(Clone)]
 pub struct Db {
     pub pool: AnyPool,
@@ -103,6 +114,7 @@ impl Db {
         let later = [
             "CREATE TABLE IF NOT EXISTS pauses (subject TEXT PRIMARY KEY, doc TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS replicas (id TEXT PRIMARY KEY, at BIGINT NOT NULL, doc TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS credential_changes (service_id TEXT PRIMARY KEY REFERENCES services (id) ON DELETE CASCADE, n BIGINT NOT NULL)",
         ];
         for q in later {
             sqlx::query(q).execute(&pool).await.context("cannot prepare the database")?;
@@ -273,16 +285,32 @@ impl Db {
     ///
     /// `change` is applied to the service as it is stored at that moment, so nothing that another
     /// request wrote to it meanwhile is lost.
-    pub async fn approve(&self, r: &Revision, mut change: impl FnMut(&mut Service)) -> anyhow::Result<Option<Service>> {
+    ///
+    /// `seen` is the credential as the reviewer saw it. The revision goes live only if that is still
+    /// the service's credential at this moment. The first statement takes the row that every change
+    /// of the credential writes to, so such a change either came before, and is noticed here, or
+    /// waits until the revision is live, and is then judged as a change under tools in use.
+    pub async fn approve(&self, r: &Revision, seen: &CredentialSeen, mut change: impl FnMut(&mut Service)) -> anyhow::Result<Approved> {
         loop {
             let mut tx = self.pool.begin().await?;
+            let q = "INSERT INTO credential_changes (service_id, n) VALUES ($1, 0) \
+                     ON CONFLICT (service_id) DO UPDATE SET n = credential_changes.n RETURNING n";
+            let n: i64 = sqlx::query(q).bind(&r.service_id).fetch_one(&mut *tx).await?.try_get(0)?;
+            let row = sqlx::query("SELECT origin, updated_at FROM secrets WHERE service_id = $1")
+                .bind(&r.service_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let stored: Option<(String, String)> = row.map(|r| Ok::<_, sqlx::Error>((r.try_get(0)?, r.try_get(1)?))).transpose()?;
+            if n != seen.version || stored != seen.stored {
+                return Ok(Approved::CredentialChanged);
+            }
             let res = sqlx::query("UPDATE revisions SET status = 'live', doc = $1 WHERE id = $2 AND status = 'pending'")
                 .bind(text(r))
                 .bind(&r.id)
                 .execute(&mut *tx)
                 .await?;
             if res.rows_affected() != 1 {
-                return Ok(None);
+                return Ok(Approved::Decided);
             }
             let previous = sqlx::query("SELECT doc FROM revisions WHERE service_id = $1 AND status = 'live' AND id <> $2")
                 .bind(&r.service_id)
@@ -301,6 +329,9 @@ impl Db {
             let row = sqlx::query("SELECT doc FROM services WHERE id = $1").bind(&r.service_id).fetch_one(&mut *tx).await?;
             let before: String = row.try_get("doc")?;
             let mut svc: Service = serde_json::from_str(&before).context("a stored document cannot be read")?;
+            if svc.auth != seen.auth {
+                return Ok(Approved::CredentialChanged);
+            }
             change(&mut svc);
             let res = sqlx::query("UPDATE services SET doc = $1 WHERE id = $2 AND doc = $3")
                 .bind(text(&svc))
@@ -315,7 +346,7 @@ impl Db {
             }
             sqlx::query("UPDATE meta SET value = value + 1 WHERE name = 'epoch'").execute(&mut *tx).await?;
             tx.commit().await?;
-            return Ok(Some(svc));
+            return Ok(Approved::Live);
         }
     }
 
@@ -345,8 +376,31 @@ impl Db {
     }
 
     /// Returns the time that it stored, which says which change of the credential this was.
-    pub async fn set_secret(&self, service_id: &str, origin: &str, sealed: &str) -> anyhow::Result<String> {
+    /// Counts a change of a service's credential, as the first statement of the transaction that
+    /// makes it. `false` says that the change must not happen: `unless_live` was asked for, and the
+    /// service has a live revision by now.
+    async fn credential_change(tx: &mut sqlx::Transaction<'_, sqlx::Any>, service_id: &str, unless_live: bool) -> anyhow::Result<bool> {
+        let q = "INSERT INTO credential_changes (service_id, n) VALUES ($1, 1) \
+                 ON CONFLICT (service_id) DO UPDATE SET n = credential_changes.n + 1";
+        sqlx::query(q).bind(service_id).execute(&mut **tx).await?;
+        if !unless_live {
+            return Ok(true);
+        }
+        let live = sqlx::query("SELECT 1 FROM revisions WHERE service_id = $1 AND status = 'live'")
+            .bind(service_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+        Ok(live.is_none())
+    }
+
+    /// Stores a service's credential and returns the time in its row, or `None` where
+    /// `unless_live` held the change back. Every change raises the service's credential number.
+    pub async fn set_secret(&self, service_id: &str, origin: &str, sealed: &str, unless_live: bool) -> anyhow::Result<Option<String>> {
         let at = now();
+        let mut tx = self.pool.begin().await?;
+        if !Self::credential_change(&mut tx, service_id, unless_live).await? {
+            return Ok(None);
+        }
         sqlx::query(
             "INSERT INTO secrets (service_id, origin, sealed, updated_at) VALUES ($1,$2,$3,$4) \
              ON CONFLICT (service_id) DO UPDATE SET origin = excluded.origin, sealed = excluded.sealed, \
@@ -356,9 +410,16 @@ impl Db {
         .bind(origin)
         .bind(sealed)
         .bind(&at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(at)
+        tx.commit().await?;
+        Ok(Some(at))
+    }
+
+    /// How often a service's credential was stored, replaced or removed by a version that counts.
+    pub async fn credential_version(&self, service_id: &str) -> anyhow::Result<i64> {
+        let row = sqlx::query("SELECT n FROM credential_changes WHERE service_id = $1").bind(service_id).fetch_optional(&self.pool).await?;
+        Ok(row.map(|r| r.try_get(0)).transpose()?.unwrap_or(0))
     }
 
     /// The host that a service's credential is for, and when it was stored.
@@ -368,9 +429,15 @@ impl Db {
         row.map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).transpose()
     }
 
-    pub async fn clear_secret(&self, service_id: &str) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM secrets WHERE service_id = $1").bind(service_id).execute(&self.pool).await?;
-        Ok(())
+    /// Removes a service's credential. `false` where `unless_live` held the change back.
+    pub async fn clear_secret(&self, service_id: &str, unless_live: bool) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        if !Self::credential_change(&mut tx, service_id, unless_live).await? {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM secrets WHERE service_id = $1").bind(service_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// `(service_id, origin, sealed)`.

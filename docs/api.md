@@ -23,9 +23,9 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `POST /api/services/{id}/edit` | publisher or reviewer | Opens a copy of the live revision for changes |
 | `POST /api/services/{id}/check` | publisher | Checks the source for changes now |
 | `GET /api/revisions` | any | Lists revisions waiting for review |
-| `GET /api/revisions/{id}` | any | Tools, findings, comparison and `content_hash` |
+| `GET /api/revisions/{id}` | any | Tools, findings, comparison, the service's `credential` as a reviewer sees it, and `content_hash` |
 | `PATCH /api/revisions/{id}` | publisher or reviewer | Changes `overrides` of a pending revision |
-| `POST /api/revisions/{id}/approve` | reviewer | Publishes it. Needs `content_hash` |
+| `POST /api/revisions/{id}/approve` | reviewer | Publishes it. Needs the `content_hash` that was read. 409 if the revision or the service's credential changed since |
 | `POST /api/revisions/{id}/reject` | reviewer | Rejects it |
 | `GET /api/servers`, `GET /api/servers/{id}` | any | MCP servers |
 | `POST /api/servers`, `PUT /api/servers/{id}`, `DELETE /api/servers/{id}` | admin | Creates, replaces, removes |
@@ -104,6 +104,8 @@ For `basic`, the secret is `user:password`.
 **Who brought a revision in.** Besides `created_by` and `edited_by`, a revision lists `contributors`: whoever chose the address its content was read from, and whoever asked for the check that found it. With [two-person review](governance.md#reviews), none of these may approve it. A service names who chose its source URL in `source_set_by`, a list: one name, or two where a database from 0.1.0 does not say which of two people it was, or none where nobody is on record. A revision repeats it as `service.source_set_by`.
 
 **The credential of a service** is never shown. A service shows the host it is sent to as `credential_origin`, and the last change as `credential_changed`: `by`, `at`, and `stored`, which is false where the credential was removed. `by` is null for a credential that 0.1.0 stored, which kept the time only. The audit log has those changes as `service.credential`.
+
+**What an approval names.** A revision is read with `credential`, which is the credential its calls would carry: `version` (a number that every store, replace and remove raises), `stored`, `auth` (how it is sent), `origin` (the host it is bound to), `by` and `at` (who stored or removed it last, and when), and `sent` (false where no secret is stored, or where it is stored for another host than this revision calls). `content_hash` is two hashes joined by a dot. The first is over the revision: its address, its tools and the reviewer's changes. The second is over the credential: `version`, `auth`, `origin` and the time it was stored. Neither is made from the secret. An approval sends `content_hash` back as it was read. If the first half no longer matches, the answer is 409 "The revision changed after you opened it". If the second does not, or is missing, it is 409 "The credential of this service changed after you opened this page". Read the revision again and decide on what it shows now.
 
 **A change nobody has reviewed.** While the source of a service differs from its live revision and no reviewer has decided about that, the service has `drift`: `catalog`, the hash of what the source holds, `tools`, the names that differ, and `since`. With [quarantine](governance.md#when-a-source-changes) on, those tools are withheld, and a `PATCH` that switches quarantine off or changes `source_url` is answered with 409 until a reviewer has decided. Where no pending revision holds the change, a reviewer decides with `POST /api/services/{id}/keep-live` and `{"catalog": "<drift.catalog>", "note": "..."}`: the live revision stays, `drift` ends, and the service shows the decision as `kept_over` with `catalog`, `live` (the revision that stayed), `by`, `at` and `note`. The decision ends when another revision goes live. It answers 409 while a pending revision holds the change, and when `catalog` is not the recorded one.
 

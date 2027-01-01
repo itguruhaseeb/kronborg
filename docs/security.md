@@ -10,6 +10,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 | A definition changes after approval | Agents keep the approved version. Approval covers a hash of the exact content |
 | A definition points approved tools, and their credential, at another host | The address is part of what is approved. A credential works only for the host it was stored for |
 | A publisher swaps the credential under approved tools for one that may do more | With two-person review, only an administrator changes the credential of a service that is live. Every change and every refused attempt is in the audit log |
+| A publisher changes the credential while a reviewer is looking at a revision, so that what is approved is not what goes live | The reviewer is shown the credential, and the approval names its version. Any store, replace or remove since the page was read makes the approval fail, also one at the same moment |
 | A manipulated model tries something destructive | Risk limits per caller, and confirmation by a person for each call |
 | A caller probes for tools they may not use | Forbidden and missing tools give the same answer |
 | An agent misbehaves, or its key has leaked | An operator [pauses it or stops all agent traffic](governance.md#pause-and-stop). It holds within two seconds on every replica that reaches the database, and a replica that does not reach it stops serving agents after a minute |

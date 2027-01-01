@@ -459,7 +459,7 @@ async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog,
         })
         .await?;
     if svc.auth != UpstreamAuth::None {
-        store_secret(app, op, &svc.id, &base, &secret).await?;
+        store_secret(app, op, &svc.id, &base, &secret, false).await?;
     }
     let r = registry::submit(app, &svc, catalog, base, "upload", &op.label, "", vec![]).await?;
     log(app, op, "service.create", &svc.slug, json!({ "tools": r.catalog.tools.len(), "base_url": r.base_url, "catalog": r.catalog_hash }))
@@ -467,13 +467,41 @@ async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog,
     Ok((StatusCode::CREATED, Json(json!({ "id": svc.id, "slug": svc.slug, "revision": r.id }))).into_response())
 }
 
-/// Stores the credential and notes who did, for the service's page.
-async fn store_secret(app: &App, op: &Operator, service_id: &str, base: &str, secret: &str) -> Result<(), ApiError> {
+/// Stores the credential and notes who did, for the service's page and for a reviewer.
+///
+/// With `unless_live`, nothing is stored if the service has a live revision at the moment of the
+/// write, and the answer is `false`.
+async fn store_secret(app: &App, op: &Operator, service_id: &str, base: &str, secret: &str, unless_live: bool) -> Result<bool, ApiError> {
     let bound = origin(base).ok_or_else(|| bad("The base URL is not valid."))?;
     let sealed = app.keys.seal(&secret_context(service_id, &bound), secret.as_bytes());
-    let at = app.db.set_secret(service_id, &bound, &sealed).await?;
-    credential_changed_by(app, op, service_id, at, true).await
+    let Some(at) = app.db.set_secret(service_id, &bound, &sealed, unless_live).await? else { return Ok(false) };
+    credential_changed_by(app, op, service_id, at, true).await?;
+    Ok(true)
 }
+
+/// The service's credential as it is at this moment: what a reviewer is shown, and what the hash
+/// of an approval names.
+async fn credential_seen(app: &App, s: &Service) -> Result<CredentialSeen, ApiError> {
+    Ok(CredentialSeen {
+        version: app.db.credential_version(&s.id).await?,
+        auth: s.auth.clone(),
+        stored: app.db.secret_stored(&s.id).await?,
+    })
+}
+
+/// What a reviewer is shown of the credential that the calls of a revision would carry: how it is
+/// sent, the host it is bound to, who stored it and when. Never the secret, and nothing made from it.
+fn credential_view(seen: &CredentialSeen, watch: &Watch, r: &Revision) -> Value {
+    let change = credential_change(watch, seen.stored.as_ref());
+    let bound = seen.stored.as_ref().map(|(o, _)| o);
+    // The gateway sends a secret only to the host it was stored for.
+    let sent = seen.auth != UpstreamAuth::None && bound.is_some() && bound == origin(&r.base_url).as_ref();
+    json!({ "version": seen.version, "stored": bound.is_some(), "auth": seen.auth, "origin": bound,
+            "by": change["by"], "at": change["at"], "sent": sent })
+}
+
+const CREDENTIAL_CHANGED: &str = "The credential of this service changed after you opened this page, or the page did not show it. \
+     What the tools can do at the API depends on it. Reload the page and look at the credential before you approve.";
 
 async fn credential_changed_by(app: &App, op: &Operator, service_id: &str, at: String, stored: bool) -> Result<(), ApiError> {
     let change = CredentialChange { by: op.label.clone(), at, stored };
@@ -604,7 +632,21 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     let before = app.db.secret_stored(&s.id).await?;
     let replaces = s.auth != UpstreamAuth::None || before.is_some();
     let live = revisions.iter().any(|r| r.status == Status::Live);
-    if app.config.two_person_review && live && !op.has(Role::Admin) {
+    // Asked again in the transaction that writes, so that an approval at the same moment cannot
+    // slip between this question and the change.
+    let unless_live = app.config.two_person_review && !op.has(Role::Admin);
+    let changed = if unless_live && live {
+        false
+    } else if b.auth == UpstreamAuth::None {
+        let cleared = app.db.clear_secret(&s.id, unless_live).await?;
+        if cleared {
+            credential_changed_by(&app, &op, &s.id, now(), false).await?;
+        }
+        cleared
+    } else {
+        store_secret(&app, &op, &s.id, &target.base_url, &b.secret, unless_live).await?
+    };
+    if !changed {
         let detail = json!({ "auth": b.auth, "origin": origin(&target.base_url), "reason": "live_credential" });
         let e = Event {
             kind: "admin",
@@ -621,12 +663,6 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
              What calls carry stays as it is."
                 .into(),
         ));
-    }
-    if b.auth == UpstreamAuth::None {
-        app.db.clear_secret(&s.id).await?;
-        credential_changed_by(&app, &op, &s.id, now(), false).await?;
-    } else {
-        store_secret(&app, &op, &s.id, &target.base_url, &b.secret).await?;
     }
     s.auth = b.auth;
     app.db
@@ -787,9 +823,10 @@ async fn find_revision(app: &App, id: &str) -> Result<Revision, ApiError> {
     app.db.revision(id).await?.ok_or_else(|| missing("revision"))
 }
 
-fn revision_view(r: &Revision, slug: &str) -> Value {
+fn revision_view(r: &Revision, slug: &str, seen: &CredentialSeen, watch: &Watch) -> Value {
     let mut v = json!(r);
-    v["content_hash"] = r.content_hash().into();
+    v["content_hash"] = r.approval_hash(seen).into();
+    v["credential"] = credential_view(seen, watch, r);
     v["effective"] = r
         .catalog
         .tools
@@ -814,8 +851,8 @@ fn revision_view(r: &Revision, slug: &str) -> Value {
 async fn get_revision(State(app): State<App>, _op: Operator, Path(id): Path<String>) -> Api {
     let r = find_revision(&app, &id).await?;
     let s = find_service(&app, &r.service_id).await?;
-    let mut v = revision_view(&r, &s.slug);
     let watch = app.db.watch(&s.id).await?;
+    let mut v = revision_view(&r, &s.slug, &credential_seen(&app, &s).await?, &watch);
     v["service"] = json!({ "id": s.id, "slug": s.slug, "name": s.name, "kind": s.kind, "source_set_by": watch.chosen(&s) });
     if let Some(live) = s.live_revision.as_ref().filter(|l| **l != r.id) {
         // The reviewer sees the old text next to the new.
@@ -880,7 +917,7 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
     }
     let s = find_service(&app, &r.service_id).await?;
     log(&app, &op, "revision.edit", &s.slug, json!({ "revision": r.number, "overrides": r.overrides })).await?;
-    Ok(Json(revision_view(&r, &s.slug)))
+    Ok(Json(revision_view(&r, &s.slug, &credential_seen(&app, &s).await?, &app.db.watch(&s.id).await?)))
 }
 
 #[derive(Deserialize)]
@@ -900,8 +937,14 @@ async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, J
     if r.status != Status::Pending {
         return Err(conflict(format!("This revision is already {}.", r.status.as_str())));
     }
-    if b.content_hash != r.content_hash() {
+    // The hash names the revision and, after a dot, the credential that its calls would carry.
+    let seen = credential_seen(&app, &s).await?;
+    let (revision, credential) = b.content_hash.split_once('.').unwrap_or((&b.content_hash, ""));
+    if revision != r.content_hash() {
         return Err(conflict("The revision changed after you opened it. Reload it and review it again."));
+    }
+    if credential != seen.hash() {
+        return Err(conflict(CREDENTIAL_CHANGED));
     }
     // A revision that the gateway of 0.1.0 raised names nobody. Whoever chose its source still may not approve it.
     let unnamed = r.created_by == registry::GATEWAY && r.contributors.is_empty();
@@ -936,8 +979,11 @@ async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, J
         r.note = b.note;
     }
     let live = |s: &mut Service| s.live_revision = Some(r.id.clone());
-    if app.db.approve(&r, live).await?.is_none() {
-        return Err(conflict("Someone decided on this revision a moment ago."));
+    // Asked once more in the transaction that makes the revision live.
+    match app.db.approve(&r, &seen, live).await? {
+        crate::db::Approved::Live => {}
+        crate::db::Approved::Decided => return Err(conflict("Someone decided on this revision a moment ago.")),
+        crate::db::Approved::CredentialChanged => return Err(conflict(CREDENTIAL_CHANGED)),
     }
     // The reload brings the service's watch in line with what is live now, before anything is served from it.
     app.refresh().await?;
@@ -946,7 +992,8 @@ async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, J
         &op,
         "revision.approve",
         &s.slug,
-        json!({ "revision": r.number, "catalog": r.catalog_hash, "content": r.content_hash(), "note": r.note }),
+        json!({ "revision": r.number, "catalog": r.catalog_hash, "content": r.content_hash(), "note": r.note,
+                "credential": { "version": seen.version, "type": json!(seen.auth)["type"], "origin": seen.stored.as_ref().map(|(o, _)| o) } }),
     )
     .await?;
     Ok(Json(json!({ "ok": true })))
