@@ -6,6 +6,7 @@ import { Models } from "./models";
 import { type Me, type Overview, api } from "./api";
 import { CallsChart } from "./chart";
 import { RevisionPage, Reviews } from "./review";
+import { Runs } from "./runs";
 import { ServerPage, Servers } from "./servers";
 import { ServicePage, Services } from "./services";
 import "./style.css";
@@ -142,6 +143,7 @@ const NAV: [string, string, string[]][] = [
   ["servers", "MCP servers", []],
   ["agents", "Agents", []],
   ["models", "Models", []],
+  ["runs", "Runs", ["auditor", "approver"]],
   ["audit", "Audit log", ["auditor"]],
   ["operators", "Operators", ["none"]],
 ];
@@ -172,6 +174,7 @@ function App() {
 
   const [section = "", id] = path.split("/");
   const page = () => {
+    if (section === "runs") return <Runs key={path} path={path} />;
     if (id && section === "services") return <ServicePage key={id} id={id} me={me} />;
     if (id && section === "revisions") return <RevisionPage key={id} id={id} me={me} />;
     if (id && section === "servers") return <ServerPage key={id} slug={id} me={me} />;

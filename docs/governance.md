@@ -220,6 +220,27 @@ A call starts only when the log has room for its record. With `KRONBORG_AUDIT_SY
 
 The gateway never deletes audit records. Plan for the growth, and archive before deleting, since a gap shows as a broken chain.
 
+## Runs
+
+A run is what one agent did in one piece of work: its requests to models, its tool calls, the decisions on what it asked for, and the pauses and stops that fell into it, in the order they happened. The console shows them under **Runs**, with how long each step took, its outcome, its effect, its tokens and who approved.
+
+An agent makes a run in one of two ways:
+
+- It sends the header `X-Kronborg-Run` with a name of its own on every request of that work, to MCP servers and to model routes alike: `X-Kronborg-Run: refund-1002`. A name is at most 64 letters, digits and dashes. Anything else is not a name, and the request is served and belongs to no run.
+- It traces its work. Requests that carry the same trace in `traceparent` (for a tool call also in `_meta.traceparent`) are one run. When a request carries both, the name counts.
+
+A call with neither gets a trace of its own from the gateway. Such calls are listed by agent and time under **Calls outside any run**, and are not shown as a run.
+
+What to know:
+
+- A run belongs to the caller that made it. Two agents that send the same name have two runs, and no agent can put a call into another agent's run.
+- Nothing new is stored for a run. It is read from the [audit log](#audit-log), from the records of every replica, ordered by the time each call ended and then by replica. Two calls that ended in the same millisecond on two replicas can appear in either order.
+- A run shows the names of arguments and never values, and nothing of a prompt or an answer, because none of that is recorded.
+- The `auditor` and the `approver` role open runs. A publisher and a reviewer cannot. An approver still cannot open the audit log: a run shows the fields named above and nothing else of a record, so no signatures, digests or changes to the configuration.
+- A pause or a stop appears in a run when it concerned that agent and fell between the run's first and last call. A decision on a request for approval appears whenever it was made.
+- One page holds the first 2,000 steps of a run and says so when there are more. The list of runs is made from the newest 3,000 calls.
+- With 100,000 audit records the list and a run page answered in under 250 ms on SQLite and PostgreSQL ([benchmarks](benchmarks.md)). A run page reads the records of its agent, so it slows down as one agent's records grow into the millions.
+
 ## Search mode
 
 A server can present its tools as a **full list** or through **search**. In search mode agents get `search_tools` and `call_tool`, whatever the catalog's size. All rules apply in the same way: search shows only tools the caller may use, and calls are checked, confirmed and logged under the real tool's name. A search is a call too. It counts against the server's rate limit, and the audit log records it under `search_tools` with the names of its arguments and how many tools were searched and found.

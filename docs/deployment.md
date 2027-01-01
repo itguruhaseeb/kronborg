@@ -142,7 +142,7 @@ The span of a call has the id that the API or the provider received as its paren
 
 A call that the gateway refused or that failed has the status "error" and its outcome in `error.type`, such as `denied`, `paused` or `budget_exceeded`.
 
-What a span never holds: argument values or names, what a tool answered, a prompt, a model's answer, a key or a token, the reason an operator gave for a pause, and a tool name or model name that matched nothing (the span is then `tools/call` or `chat unknown`). It does hold the caller as the audit log names it, such as `consumer:billing-bot` or `user:<issuer>#<subject>`, and the run name an agent sent in `X-Kronborg-Run`. Send spans only to a collector that may see those.
+What a span never holds: argument values or names, what a tool answered, a prompt, a model's answer, a key or a token, the reason an operator gave for a pause, and a tool name or model name that matched nothing (the span is then `tools/call` or `chat unknown`). It does hold the caller as the audit log names it, such as `consumer:billing-bot` or, for a person, `user:<issuer>#<subject>` with the issuer and the subject of that person, and the run name an agent sent in `X-Kronborg-Run`. Send spans only to a collector that may see those.
 
 What to know before relying on it:
 
@@ -151,7 +151,8 @@ What to know before relying on it:
 - Every call is exported, whatever the sampling flag of the incoming `traceparent` says. Sample in the collector.
 - `tools/list` and `search_tools` are not exported. Neither is anything an operator does.
 - Only OTLP over HTTP in JSON. A collector takes that on port 4318 by default. There is no gRPC export, and no metrics or logs over OTLP. Metrics stay at `/metrics`.
-- The collector's address is not held to `KRONBORG_EGRESS_*`. It is a setting of the operator, like the database's address.
+- The collector's address is not held to `KRONBORG_EGRESS_*`, and spans do not go through `KRONBORG_EGRESS_PROXY`. It is a setting of the operator, like the database's address.
+- `gen_ai.provider.name` is the format the provider speaks, `openai` or `anthropic`. For another server that speaks OpenAI's format it still says `openai`; `kronborg.provider` names the provider you stored.
 - At shutdown a replica waits up to five seconds for the last spans to go out.
 - This was tested against a stand-in collector that checks the JSON, not against the OpenTelemetry Collector or a tracing product.
 

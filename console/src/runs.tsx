@@ -1,0 +1,379 @@
+import type { ReactNode } from "react";
+import { Badge, Empty, Page, Panel, Problem, num, useApi, when } from "./ui";
+
+interface Totals {
+  tools: number;
+  models: number;
+  not_completed: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micro: number;
+  waiting_for_approval: number;
+}
+
+interface RunRow {
+  caller: string;
+  by: "run" | "trace";
+  id: string;
+  first: string;
+  last: string;
+  totals: Totals;
+}
+
+interface Step {
+  type: "tool" | "model" | "approval" | "stop";
+  at: string;
+  replica: string;
+  outcome: string;
+  ms?: number;
+  tool?: string;
+  server?: string;
+  service?: string;
+  risk?: string;
+  effect?: string;
+  arguments?: string[] | null;
+  confirmed?: boolean;
+  preview?: boolean;
+  stopped?: unknown;
+  approval?: { id?: string; by?: string };
+  model?: string;
+  route?: string;
+  provider?: string;
+  input_tokens?: number;
+  output_tokens?: number;
+  estimated?: boolean;
+  cost_micro?: number;
+  decision?: "approved" | "refused" | "expired";
+  by?: string;
+  note?: string;
+  action?: string;
+  reason?: string;
+}
+
+interface Run extends RunRow {
+  replicas: number;
+  truncated: boolean;
+  steps: Step[];
+}
+
+interface RunList {
+  runs: RunRow[];
+  outside: { caller: string; calls: number; last: string }[];
+  from_calls: number;
+  more_before: string | null;
+}
+
+const agent = (caller: string) => caller.replace(/^(consumer|agent):/, "");
+// A run of a few hundred tokens costs less than any coin, and "$0.00" would read as free.
+const money = (micro: number) =>
+  micro > 0 && micro < 100 ? "under $0.0001" : (micro / 1e6).toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: micro < 1e6 ? 4 : 2 });
+const link = (r: { caller: string; by: string; id: string }) => `#/runs/${encodeURIComponent(r.caller)}/${r.by}/${r.id}`;
+const clock = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" });
+
+/// How long something took, in the unit a person would say it in.
+function lasted(ms: number) {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
+  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)} min ${Math.round((ms % 60_000) / 1000)} s`;
+  return `${Math.floor(ms / 3_600_000)} h ${Math.round((ms % 3_600_000) / 60_000)} min`;
+}
+
+const span = (r: { first: string; last: string }) => lasted(new Date(r.last).getTime() - new Date(r.first).getTime());
+
+const tone = (o: string) =>
+  o === "ok" ? "good" : o === "confirmation_requested" || o === "approval_requested" || o === "waiting_for_approval" ? "plain" : o === "denied" || o === "unknown_tool" || o === "paused" || o === "approval_refused" ? "bad" : "warn";
+
+function Numbers({ t }: { t: Totals }) {
+  return (
+    <>
+      {t.not_completed > 0 && <Badge tone="warn">{num(t.not_completed)} not completed</Badge>} {t.waiting_for_approval > 0 && <Badge tone="warn">waiting for approval</Badge>}
+    </>
+  );
+}
+
+const HOW = (
+  <>
+    <p>
+      A run is what one agent did in one piece of work. An agent starts one by sending the header <span className="mono">X-Kronborg-Run</span> with a name of its own, up to 64 letters, digits and dashes, on
+      each request of that work. An agent that traces its work needs nothing more: requests that carry one <span className="mono">traceparent</span> are one run.
+    </p>
+    <p>Two agents that use the same name have two runs. Argument values, prompts and answers are never stored, so they are not here.</p>
+  </>
+);
+
+function List() {
+  const { data, error, reload } = useApi<RunList>("/runs");
+  return (
+    <Page
+      title="Runs"
+      note="What each agent did in one piece of work: its model calls, tool calls, approvals and refusals, in order."
+      actions={
+        <button type="button" className="quiet" onClick={reload}>
+          Refresh
+        </button>
+      }
+    >
+      <Problem text={error} />
+      {data && data.runs.length === 0 && (
+        <Panel title="No runs yet">
+          <div className="pad">{HOW}</div>
+        </Panel>
+      )}
+      {data && data.runs.length > 0 && (
+        <Panel note={data.more_before ? `From the newest ${num(data.from_calls)} calls. A run that began before them shows in full on its own page.` : undefined}>
+          <div className="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Run</th>
+                  <th>Agent</th>
+                  <th>Started</th>
+                  <th className="n">Lasted</th>
+                  <th className="n">Tool calls</th>
+                  <th className="n">Model calls</th>
+                  <th className="n">Tokens</th>
+                  <th className="n">Cost</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {data.runs.map((r) => (
+                  <tr key={`${r.caller} ${r.by} ${r.id}`}>
+                    <td>
+                      <a className="mono" href={link(r)}>
+                        {r.by === "trace" ? `trace ${r.id.slice(0, 8)}…` : r.id}
+                      </a>
+                    </td>
+                    <td>{agent(r.caller)}</td>
+                    <td>{when(r.first)}</td>
+                    <td className="n nowrap">{span(r)}</td>
+                    <td className="n">{num(r.totals.tools)}</td>
+                    <td className="n">{num(r.totals.models)}</td>
+                    <td className="n">{r.totals.models ? num(r.totals.input_tokens + r.totals.output_tokens) : ""}</td>
+                    <td className="n">{r.totals.cost_micro ? money(r.totals.cost_micro) : ""}</td>
+                    <td>
+                      <Numbers t={r.totals} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Panel>
+      )}
+      {data && data.outside.length > 0 && (
+        <Panel title="Calls outside any run" note="These calls named no run and came without a trace of the agent's own. They are listed by agent and time, and are not a run.">
+          <table>
+            <thead>
+              <tr>
+                <th>Agent</th>
+                <th className="n">Calls</th>
+                <th className="n">Latest</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.outside.map((o) => (
+                <tr key={o.caller}>
+                  <td>
+                    <a href={`#/runs/${encodeURIComponent(o.caller)}`}>{agent(o.caller)}</a>
+                  </td>
+                  <td className="n">{num(o.calls)}</td>
+                  <td className="n">{when(o.last)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Panel>
+      )}
+    </Page>
+  );
+}
+
+/// What a step was, in the words of the page and not of the record.
+function what(s: Step): { kind: string; name: ReactNode; about: ReactNode } {
+  if (s.type === "model")
+    return {
+      kind: "Model",
+      name: <span className="mono">{s.model}</span>,
+      about: (
+        <>
+          route {s.route}
+          {s.provider ? `, provider ${s.provider}` : ""}
+        </>
+      ),
+    };
+  if (s.type === "approval")
+    return {
+      kind: "Approval",
+      name: <span className="mono">{s.tool}</span>,
+      about: (
+        <>
+          {s.decision === "expired" ? "Nobody decided in time" : `${s.decision === "approved" ? "Approved" : "Refused"} by ${(s.by ?? "").replace(/^operator:/, "")}`}
+          {s.note ? `: ${s.note}` : ""}
+        </>
+      ),
+    };
+  if (s.type === "stop") {
+    const words: Record<string, string> = {
+      "agent.pause": "Agent paused",
+      "agent.resume": "Agent resumed",
+      "user.pause": "Person paused",
+      "user.resume": "Person resumed",
+      "gateway.stop": "All agent traffic stopped",
+      "gateway.resume": "All agent traffic resumed",
+    };
+    return {
+      kind: "Operator",
+      name: words[s.action ?? ""] ?? s.action,
+      about: (
+        <>
+          by {(s.by ?? "").replace(/^operator:/, "")}
+          {s.reason ? `: ${s.reason}` : ""}
+        </>
+      ),
+    };
+  }
+  // A call that was refused before its arguments were read has none on record.
+  const args = !s.arguments ? "" : s.arguments.length ? `arguments ${s.arguments.join(", ")}` : "no arguments";
+  return {
+    kind: "Tool",
+    name: <span className="mono">{s.tool}</span>,
+    about: (
+      <>
+        {[s.server ? `server ${s.server}` : "", args].filter(Boolean).join(", ")}
+        {s.approval?.by ? `, approved by ${s.approval.by.replace(/^operator:/, "")}` : s.confirmed ? ", confirmed by the person at the agent" : ""}
+        {s.preview ? ", preview only" : ""}
+      </>
+    ),
+  };
+}
+
+function Steps({ steps, start }: { steps: Step[]; start?: string }) {
+  const zero = start ? new Date(start).getTime() : 0;
+  return (
+    <div className="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>{start ? "After" : "Time"}</th>
+            <th>Step</th>
+            <th>What</th>
+            <th>Effect</th>
+            <th>Result</th>
+            <th className="n">Took</th>
+            <th className="n">Tokens</th>
+          </tr>
+        </thead>
+        <tbody>
+          {steps.map((s, i) => {
+            const w = what(s);
+            const effect = s.effect ?? s.risk;
+            return (
+              // Steps have no id of their own, and the list is never reordered.
+              <tr key={i}>
+                <td className="nowrap" title={clock(s.at)}>
+                  {start ? `+${lasted(new Date(s.at).getTime() - zero)}` : clock(s.at)}
+                </td>
+                <td className="step">
+                  <small>{w.kind}</small> {w.name}
+                </td>
+                <td>{w.about}</td>
+                <td>{effect && <Badge tone={effect === "read" ? "plain" : effect === "irreversible" || effect === "destructive" ? "bad" : "warn"}>{effect}</Badge>}</td>
+                <td>{(s.type === "tool" || s.type === "model") && <Badge tone={tone(s.outcome)}>{s.outcome.replaceAll("_", " ")}</Badge>}</td>
+                <td className="n nowrap">{s.ms === undefined ? "" : lasted(s.ms)}</td>
+                <td className="n nowrap">
+                  {s.type === "model" && s.input_tokens !== undefined ? `${num(s.input_tokens)} in, ${num(s.output_tokens ?? 0)} out${s.estimated ? ", estimated" : ""}` : ""}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function One({ caller, by, id }: { caller: string; by: string; id: string }) {
+  const { data: r, error } = useApi<Run>(`/runs/one?caller=${encodeURIComponent(caller)}&${by === "trace" ? "trace" : "run"}=${encodeURIComponent(id)}`);
+  const title = by === "trace" ? `Trace ${id.slice(0, 8)}…` : id;
+  if (!r)
+    return (
+      <Page title={title}>
+        <Problem text={error} />
+        {error && (
+          <p>
+            <a href="#/runs">All runs</a>
+          </p>
+        )}
+      </Page>
+    );
+  const t = r.totals;
+  return (
+    <Page
+      title={title}
+      note={
+        <>
+          A run of <b>{agent(r.caller)}</b>, {by === "trace" ? <>trace <span className="mono">{id}</span></> : "named by the agent"}. <a href="#/runs">All runs</a>
+        </>
+      }
+    >
+      <div className="tiles">
+        <div>
+          <span>Started</span>
+          <b className="small">{when(r.first)}</b>
+          <small>lasted {span(r)}</small>
+        </div>
+        <div>
+          <span>Tool calls</span>
+          <b>{num(t.tools)}</b>
+          <small>{t.waiting_for_approval > 0 ? `${num(t.waiting_for_approval)} waiting for approval` : t.not_completed > 0 ? `${num(t.not_completed)} calls not completed` : "all completed"}</small>
+        </div>
+        <div>
+          <span>Model calls</span>
+          <b>{num(t.models)}</b>
+          <small>
+            {num(t.input_tokens)} tokens in, {num(t.output_tokens)} out
+          </small>
+        </div>
+        <div>
+          <span>Cost</span>
+          <b>{t.cost_micro ? money(t.cost_micro) : "none"}</b>
+          <small>{t.cost_micro ? "by the prices entered" : t.models ? "no price is entered for its models" : "no model was called"}</small>
+        </div>
+      </div>
+      {r.truncated && (
+        <p className="notice" role="status">
+          This run has more steps than one page holds. The first {num(r.steps.length)} are here.
+        </p>
+      )}
+      <Panel title="In order" note={r.replicas > 1 ? `Recorded by ${r.replicas} replicas and put in order by time. Hover over a time for the clock.` : "Hover over a time for the clock."}>
+        <Steps steps={r.steps} start={r.first} />
+      </Panel>
+    </Page>
+  );
+}
+
+function Outside({ caller }: { caller: string }) {
+  const { data, error } = useApi<{ steps: Step[] }>(`/runs/outside?caller=${encodeURIComponent(caller)}`);
+  return (
+    <Page
+      title={`Calls of ${agent(caller)} outside any run`}
+      note={
+        <>
+          The newest calls that named no run and came without a trace of the agent's own, newest first. They are not a run. <a href="#/runs">All runs</a>
+        </>
+      }
+    >
+      <Problem text={error} />
+      {data && (data.steps.length ? <Panel><Steps steps={data.steps} /></Panel> : <Empty>Every recent call of this agent belongs to a run.</Empty>)}
+    </Page>
+  );
+}
+
+/// `path` is what follows `#/`: `runs`, `runs/<caller>` or `runs/<caller>/<run|trace>/<id>`.
+export function Runs({ path }: { path: string }) {
+  const [, caller, by, id] = path.split("/");
+  if (caller && by && id) return <One caller={decodeURIComponent(caller)} by={by} id={decodeURIComponent(id)} />;
+  if (caller) return <Outside caller={decodeURIComponent(caller)} />;
+  return <List />;
+}

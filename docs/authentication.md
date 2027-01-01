@@ -46,8 +46,8 @@ The gateway never forwards a caller's token upstream. It calls the API with the 
 |---|---|
 | `publisher` | Register services, submit revisions and edit pending ones |
 | `reviewer` | Approve, reject and edit pending revisions |
-| `auditor` | Read the audit log |
-| `approver` | [Pause](governance.md#pause-and-stop) agents and people, and stop all agent traffic. Resuming takes an administrator |
+| `auditor` | Read the audit log and [runs](governance.md#runs) |
+| `approver` | [Pause](governance.md#pause-and-stop) agents and people, and stop all agent traffic. Resuming takes an administrator. Read [runs](governance.md#runs), and not the audit log |
 | `admin` | Everything, including servers, agents and operators |
 
 Every operator can read the configuration, without secrets.

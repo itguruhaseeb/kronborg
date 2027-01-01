@@ -851,3 +851,39 @@ fn audit_row(r: &AnyRow) -> anyhow::Result<AuditRow> {
         hash: r.try_get("hash")?,
     })
 }
+
+/// What the run pages read. Each question is answered through an index, by caller or by time.
+impl Db {
+    /// A caller's calls whose record matches `like`, oldest first.
+    pub async fn run_calls(&self, caller: &str, like: &str, limit: i64) -> anyhow::Result<Vec<AuditRow>> {
+        let q = "SELECT * FROM audit WHERE actor = $1 AND kind IN ('call', 'model') AND detail LIKE $2 ORDER BY at, chain, seq LIMIT $3";
+        sqlx::query(q).bind(caller).bind(like).bind(limit).fetch_all(&self.pool).await?.iter().map(audit_row).collect()
+    }
+
+    /// Decisions on requests for approval, and requests that ran out, from `from` on, whose record matches `like`.
+    pub async fn run_decisions(&self, from: &str, like: &str) -> anyhow::Result<Vec<AuditRow>> {
+        let q = "SELECT * FROM audit WHERE at >= $1 AND kind IN ('admin', 'system') AND action IN ('approval.approve', 'approval.refuse', 'approval.expire') \
+                 AND detail LIKE $2 ORDER BY at, chain, seq LIMIT 500";
+        sqlx::query(q).bind(from).bind(like).fetch_all(&self.pool).await?.iter().map(audit_row).collect()
+    }
+
+    /// Pauses, resumes and stops between two times, both included.
+    pub async fn run_stops(&self, from: &str, to: &str) -> anyhow::Result<Vec<AuditRow>> {
+        let q = "SELECT * FROM audit WHERE at >= $1 AND at <= $2 AND kind = 'admin' \
+                 AND action IN ('agent.pause', 'agent.resume', 'user.pause', 'user.resume', 'gateway.stop', 'gateway.resume') ORDER BY at, chain, seq LIMIT 500";
+        sqlx::query(q).bind(from).bind(to).fetch_all(&self.pool).await?.iter().map(audit_row).collect()
+    }
+
+    /// The newest calls of all callers before `before`, newest first. Empty means from the end.
+    pub async fn recent_calls(&self, before: &str, limit: i64) -> anyhow::Result<Vec<AuditRow>> {
+        let q =
+            "SELECT * FROM audit WHERE kind IN ('call', 'model') AND ($1 = '' OR at < $1) ORDER BY at DESC, chain DESC, seq DESC LIMIT $2";
+        sqlx::query(q).bind(before).bind(limit).fetch_all(&self.pool).await?.iter().map(audit_row).collect()
+    }
+
+    /// The newest calls of one caller, newest first.
+    pub async fn calls_of(&self, caller: &str, limit: i64) -> anyhow::Result<Vec<AuditRow>> {
+        let q = "SELECT * FROM audit WHERE actor = $1 AND kind IN ('call', 'model') ORDER BY at DESC, chain DESC, seq DESC LIMIT $2";
+        sqlx::query(q).bind(caller).bind(limit).fetch_all(&self.pool).await?.iter().map(audit_row).collect()
+    }
+}

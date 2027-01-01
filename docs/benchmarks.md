@@ -42,6 +42,20 @@ KRONBORG_MOCK_DELAY_MS=0 kronborg demo-api & KRONBORG_EGRESS_ALLOW=127.0.0.0/8 k
 cargo run --release --example model_ttfb -- http://127.0.0.1:9100/mock/openai/v1/chat/completions http://127.0.0.1:8080/models/llm kbk_...
 ```
 
+## Run pages with 100,000 audit records
+
+Measured on 1 January 2027 on the same kind of machine, with a release build and the database on the same machine. The log held 100,000 records, half of them of one agent, which is the slow case for a run page because a run is read from its agent's records. Each request was made five times through the management API, and the table has the slowest.
+
+| Request | SQLite | PostgreSQL 16 |
+|---|---:|---:|
+| List of runs, `GET /api/runs` | 199 ms | 137 ms |
+| A run of the busy agent, early in the log | 44 ms | 83 ms |
+| A run of the busy agent, late in the log | 33 ms | 41 ms |
+| The busy agent's calls outside any run | 45 ms | 53 ms |
+| Overview, `GET /api/overview` | 65 ms | 82 ms |
+
+The runs in this log are short, 20 steps each. Run it again with `cargo test -p kronborg --release --test runs -- --ignored --nocapture`, and with `TEST_POSTGRES_URL` set for PostgreSQL.
+
 ## Real definitions
 
 Published definitions, compiled as they are. Every input schema was valid JSON Schema, and every name was unique and at most 64 characters.

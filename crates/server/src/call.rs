@@ -26,6 +26,8 @@ pub struct Request<'a> {
     pub request_state: Option<&'a str>,
     pub client: String,
     pub traceparent: Option<&'a str>,
+    /// The run the agent says this call belongs to.
+    pub run: Option<&'a str>,
 }
 
 pub enum Outcome {
@@ -203,6 +205,7 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
         detail: json!({ "trace": trace_id, "client": rq.client }),
     };
     crate::otel::mark(&mut rec.detail, rq.traceparent, &traceparent);
+    rq.run.into_iter().for_each(|run| rec.detail["run"] = run.into());
     // A stop comes before everything else: before access, so that a stopped caller learns nothing
     // new, and before a confirmation, so that one given earlier cannot be used now. It is read from
     // the configuration as it is at this moment, not as it was when the request came in.

@@ -1,0 +1,383 @@
+//! Runs: what one agent did in one piece of work, in the order it happened.
+//!
+//! A run is nothing stored. It is the audit records of one caller that share a run name, which
+//! the agent sent in `X-Kronborg-Run`, or a trace that the agent started. So two agents that use
+//! the same name have two runs, and a run holds records of every replica.
+//!
+//! An approver may read runs and may not read the audit log. So a run is not the records
+//! themselves: each step holds the named fields below and nothing else of a record.
+use crate::auth::Operator;
+use crate::db::AuditRow;
+use crate::domain::Role;
+use crate::state::App;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+/// The most steps one answer holds. A run with more says so.
+const STEPS: i64 = 2_000;
+/// How many of the newest calls the list of runs is made from.
+const WINDOW: i64 = 3_000;
+/// Calls outside any run that one answer lists for a caller.
+const LOOSE: usize = 200;
+
+pub struct Fail(StatusCode, String);
+
+type Api = Result<Json<Value>, Fail>;
+
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for Fail {
+    fn from(e: anyhow::Error) -> Self {
+        tracing::error!(error = %format!("{e:#}"), "reading runs failed");
+        Self(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong. The gateway log has the details.".into())
+    }
+}
+
+pub fn router() -> Router<App> {
+    Router::new().route("/runs", get(list)).route("/runs/one", get(one)).route("/runs/outside", get(outside))
+}
+
+/// The run name an agent gave with a request: at most 64 letters, digits and dashes. Anything
+/// else is not a name, and the request then belongs to no named run.
+pub fn named(headers: &HeaderMap) -> Option<&str> {
+    let v = headers.get("x-kronborg-run")?.to_str().ok()?;
+    name_ok(v).then_some(v)
+}
+
+fn name_ok(v: &str) -> bool {
+    (1..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn trace_ok(v: &str) -> bool {
+    v.len() == 32 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Runs are for the people who look into what an agent did and who decide on what it asks.
+fn may_read(op: &Operator) -> Result<(), Fail> {
+    if op.has(Role::Auditor) || op.has(Role::Approver) {
+        return Ok(());
+    }
+    Err(Fail(StatusCode::FORBIDDEN, "This needs the auditor or the approver role.".into()))
+}
+
+/// Which run a call's record belongs to: the name the agent gave, or else the trace the agent
+/// started. A trace that the gateway started for a single call is no run.
+fn run_of(detail: &Value) -> Option<(&'static str, &str)> {
+    if let Some(name) = detail["run"].as_str().filter(|n| name_ok(n)) {
+        return Some(("run", name));
+    }
+    let trace = detail["trace"].as_str().filter(|t| trace_ok(t))?;
+    detail["parent"].is_string().then_some(("trace", trace))
+}
+
+/// How the log writes the field that holds a run's id. Ids are letters, digits and dashes, so
+/// nothing in one means anything to `LIKE`.
+fn pattern(by: &str, id: &str) -> String {
+    format!("%\"{by}\":\"{id}\"%")
+}
+
+fn copy(into: &mut Map<String, Value>, from: &Value, names: &[&str]) {
+    for n in names {
+        if !from[*n].is_null() {
+            into.insert((*n).into(), from[*n].clone());
+        }
+    }
+}
+
+/// One record as a step of a run. `None` for a record that is no part of what an agent did.
+fn step(r: &AuditRow) -> Option<Value> {
+    let d = &r.detail;
+    let mut s = Map::new();
+    s.insert("at".into(), r.at.clone().into());
+    s.insert("replica".into(), r.chain.clone().into());
+    s.insert("outcome".into(), r.outcome.clone().into());
+    let (first, second) = r.target.split_once('/').unwrap_or((r.target.as_str(), ""));
+    match (r.kind.as_str(), r.action.as_str()) {
+        ("call", _) => {
+            s.insert("type".into(), "tool".into());
+            s.insert("tool".into(), r.action.clone().into());
+            s.insert("server".into(), first.into());
+            s.insert("service".into(), second.into());
+            copy(&mut s, d, &["ms", "risk", "effect", "arguments", "confirmed", "preview", "stopped", "status", "trace", "span", "client"]);
+            // Which request for approval this call made, waited for or ran under, and who decided.
+            if d["approval"].is_object() {
+                let mut a = Map::new();
+                copy(&mut a, &d["approval"], &["id", "by", "by_key_issuer"]);
+                s.insert("approval".into(), a.into());
+            }
+        }
+        ("model", _) => {
+            s.insert("type".into(), "model".into());
+            s.insert("model".into(), r.action.clone().into());
+            s.insert("route".into(), first.into());
+            s.insert("provider".into(), second.into());
+            let names = [
+                "ms",
+                "ttfb_ms",
+                "input_tokens",
+                "output_tokens",
+                "cached_tokens",
+                "estimated",
+                "cost_micro",
+                "stream",
+                "stopped",
+                "status",
+                "trace",
+                "span",
+            ];
+            copy(&mut s, d, &names);
+        }
+        ("admin", "approval.approve" | "approval.refuse") | ("system", "approval.expire") => {
+            s.insert("type".into(), "approval".into());
+            let decision = match r.action.as_str() {
+                "approval.approve" => "approved",
+                "approval.refuse" => "refused",
+                _ => "expired",
+            };
+            s.insert("decision".into(), decision.into());
+            s.insert("tool".into(), second.into());
+            s.insert("server".into(), first.into());
+            if r.kind == "admin" {
+                s.insert("by".into(), r.actor.clone().into());
+            }
+            copy(&mut s, d, &["note", "by_key_issuer", "was", "requested_at"]);
+            if let Some(id) = d["approval"]["id"].as_str() {
+                s.insert("approval".into(), json!({ "id": id }));
+            }
+        }
+        ("admin", "agent.pause" | "agent.resume" | "user.pause" | "user.resume" | "gateway.stop" | "gateway.resume") => {
+            s.insert("type".into(), "stop".into());
+            s.insert("action".into(), r.action.clone().into());
+            s.insert("by".into(), r.actor.clone().into());
+            copy(&mut s, d, &["reason", "at_upstream"]);
+        }
+        _ => return None,
+    }
+    Some(s.into())
+}
+
+/// Whether a pause, a resume or a stop was about this caller.
+fn concerns(r: &AuditRow, caller: &str) -> bool {
+    match r.action.split_once('.').map_or("", |(what, _)| what) {
+        "gateway" => true,
+        "agent" => caller.strip_prefix("consumer:").or_else(|| caller.strip_prefix("agent:")) == Some(r.target.as_str()),
+        // A person's calls carry the short name while one issuer is trusted, and the long one otherwise.
+        "user" => r.target == caller || r.target.split_once('#').is_some_and(|(_, name)| caller.strip_prefix("user:") == Some(name)),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct Sums {
+    tools: i64,
+    models: i64,
+    refused: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost_micro: i64,
+    waiting: BTreeMap<String, bool>,
+}
+
+impl Sums {
+    fn add(&mut self, r: &AuditRow) {
+        let d = &r.detail;
+        match r.kind.as_str() {
+            "call" => {
+                // A call that was held has two records, the waiting one and the one that went on.
+                let held = matches!(r.outcome.as_str(), "approval_requested" | "waiting_for_approval");
+                if let Some(id) = d["approval"]["id"].as_str() {
+                    let open = self.waiting.entry(id.to_string()).or_insert(true);
+                    *open = *open && held;
+                }
+                if !held {
+                    self.tools += 1;
+                }
+                if !held && !matches!(r.outcome.as_str(), "ok" | "confirmation_requested") {
+                    self.refused += 1;
+                }
+            }
+            "model" => {
+                self.models += 1;
+                self.input_tokens += d["input_tokens"].as_i64().unwrap_or(0);
+                self.output_tokens += d["output_tokens"].as_i64().unwrap_or(0);
+                self.cost_micro += d["cost_micro"].as_i64().unwrap_or(0);
+                if r.outcome != "ok" {
+                    self.refused += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({ "tools": self.tools, "models": self.models, "not_completed": self.refused, "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens, "cost_micro": self.cost_micro, "waiting_for_approval": self.waiting.values().filter(|w| **w).count() })
+    }
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    #[serde(default)]
+    before: String,
+}
+
+/// The runs among the newest calls, newest first, and for each caller how many of its calls
+/// there belong to no run.
+async fn list(State(app): State<App>, op: Operator, Query(q): Query<ListQuery>) -> Api {
+    may_read(&op)?;
+    let rows = app.db.recent_calls(&q.before, WINDOW).await?;
+    // Keyed by caller and run, so the same name from two agents is two runs.
+    let mut runs: BTreeMap<(String, &'static str, String), (String, String, Sums)> = BTreeMap::new();
+    let mut outside: BTreeMap<String, (i64, String)> = BTreeMap::new();
+    for r in &rows {
+        match run_of(&r.detail) {
+            Some((by, id)) => {
+                let e = runs.entry((r.actor.clone(), by, id.to_string())).or_insert_with(|| (r.at.clone(), r.at.clone(), Sums::default()));
+                // Newest first, so every later record is an earlier one.
+                e.0 = r.at.clone();
+                e.2.add(r);
+            }
+            None => {
+                let e = outside.entry(r.actor.clone()).or_insert_with(|| (0, r.at.clone()));
+                e.0 += 1;
+            }
+        }
+    }
+    let mut out: Vec<Value> = runs
+        .into_iter()
+        .map(|((caller, by, id), (first, last, sums))| json!({ "caller": caller, "by": by, "id": id, "first": first, "last": last, "totals": sums.json() }))
+        .collect();
+    out.sort_by(|a, b| b["last"].as_str().cmp(&a["last"].as_str()));
+    let outside: Vec<Value> =
+        outside.into_iter().map(|(caller, (calls, last))| json!({ "caller": caller, "calls": calls, "last": last })).collect();
+    // The window was full, so older calls exist. The next page starts before the oldest one read.
+    let more = if rows.len() as i64 == WINDOW { rows.last().map(|r| r.at.clone()) } else { None };
+    Ok(Json(json!({ "runs": out, "outside": outside, "from_calls": rows.len(), "more_before": more })))
+}
+
+#[derive(Deserialize)]
+struct OneQuery {
+    caller: String,
+    #[serde(default)]
+    run: String,
+    #[serde(default)]
+    trace: String,
+}
+
+/// One run: its model calls, tool calls, decisions on what it asked for, and the pauses and stops
+/// that fell into it, oldest first.
+async fn one(State(app): State<App>, op: Operator, Query(q): Query<OneQuery>) -> Api {
+    may_read(&op)?;
+    let (by, id) = match (q.run.as_str(), q.trace.as_str()) {
+        (name, "") if name_ok(name) => ("run", name),
+        ("", trace) if trace_ok(trace) => ("trace", trace),
+        _ => return Err(Fail(StatusCode::BAD_REQUEST, "Give the caller and either `run`, a run name, or `trace`, 32 hex digits.".into())),
+    };
+    let like = pattern(by, id);
+    let mut rows = app.db.run_calls(&q.caller, &like, STEPS + 1).await?;
+    // The pattern finds the field anywhere in a record. Only its own place counts.
+    rows.retain(|r| r.detail[by].as_str() == Some(id));
+    let truncated = rows.len() as i64 > STEPS;
+    rows.truncate(STEPS as usize);
+    // A trace that no record says the agent started is one call that the gateway gave a trace to.
+    let is_run = by == "run" || rows.iter().any(|r| r.detail["parent"].is_string());
+    let (Some(first), Some(last), true) = (rows.first().map(|r| r.at.clone()), rows.last().map(|r| r.at.clone()), is_run) else {
+        return Err(Fail(StatusCode::NOT_FOUND, "No such run.".into()));
+    };
+    let mut sums = Sums::default();
+    rows.iter().for_each(|r| sums.add(r));
+    // A decision can come after the run's last call, when the agent gave up or was refused.
+    let decisions = app.db.run_decisions(&first, &like).await?;
+    rows.extend(
+        decisions.into_iter().filter(|r| r.detail[by].as_str() == Some(id) && r.detail["caller"].as_str() == Some(q.caller.as_str())),
+    );
+    let stops = app.db.run_stops(&first, &last).await?;
+    rows.extend(stops.into_iter().filter(|r| concerns(r, &q.caller)));
+    rows.sort_by(|a, b| (&a.at, &a.chain, a.seq).cmp(&(&b.at, &b.chain, b.seq)));
+    let steps: Vec<Value> = rows.iter().filter_map(step).collect();
+    let replicas: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.chain.as_str()).collect();
+    Ok(Json(
+        json!({ "caller": q.caller, "by": by, "id": id, "first": first, "last": rows.last().map(|r| r.at.clone()), "totals": sums.json(),
+                    "replicas": replicas.len(), "truncated": truncated, "steps": steps }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct OutsideQuery {
+    caller: String,
+}
+
+/// A caller's newest calls that belong to no run, newest first. They are a list, not a run.
+async fn outside(State(app): State<App>, op: Operator, Query(q): Query<OutsideQuery>) -> Api {
+    may_read(&op)?;
+    let rows = app.db.calls_of(&q.caller, WINDOW).await?;
+    let steps: Vec<Value> = rows.iter().filter(|r| run_of(&r.detail).is_none()).filter_map(step).take(LOOSE).collect();
+    Ok(Json(json!({ "caller": q.caller, "steps": steps })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(kind: &str, action: &str, target: &str, detail: Value) -> AuditRow {
+        let at = "2027-01-01T10:00:00.000Z".to_string();
+        AuditRow {
+            chain: "a".into(),
+            seq: 1,
+            at,
+            kind: kind.into(),
+            actor: "consumer:bot".into(),
+            action: action.into(),
+            target: target.into(),
+            outcome: "ok".into(),
+            detail,
+            hash: "h".into(),
+        }
+    }
+
+    #[test]
+    fn a_name_wins_over_a_trace_and_a_trace_of_the_gateways_own_is_no_run() {
+        let t = "4bf92f3577b34da6a3ce929d0e0e4736";
+        assert_eq!(run_of(&json!({ "run": "nightly-7", "trace": t, "parent": "00f067aa0ba902b7" })), Some(("run", "nightly-7")));
+        assert_eq!(run_of(&json!({ "trace": t, "parent": "00f067aa0ba902b7" })), Some(("trace", t)));
+        assert_eq!(run_of(&json!({ "trace": t })), None);
+        assert_eq!(run_of(&json!({ "run": "not a name", "trace": t })), None);
+        assert_eq!(run_of(&json!({ "run": "x".repeat(65) })), None);
+    }
+
+    #[test]
+    fn a_step_holds_named_fields_only() {
+        let d = json!({ "trace": "t", "ms": 3.5, "arguments": ["id"], "arguments_digest": "sha256:abc", "digest": "sha256:def", "something_new": "secret",
+                        "approval": { "id": "apr_1", "by": "operator:ann", "extra": "x" } });
+        let s = step(&row("call", "shop_getOrder", "ops/shop", d)).unwrap();
+        let text = s.to_string();
+        assert!(text.contains("\"arguments\":[\"id\"]") && text.contains("operator:ann"), "{text}");
+        assert!(
+            !text.contains("something_new") && !text.contains("arguments_digest") && !text.contains("extra") && !text.contains("\"hash\""),
+            "{text}"
+        );
+        // A record of what an operator changed is no step, whatever it carries.
+        assert!(step(&row("admin", "service.credential", "shop", json!({ "run": "nightly-7" }))).is_none());
+    }
+
+    #[test]
+    fn a_pause_concerns_its_agent_and_a_stop_concerns_everybody() {
+        let pause = |action: &str, target: &str| row("admin", action, target, json!({}));
+        assert!(concerns(&pause("agent.pause", "bot"), "consumer:bot"));
+        assert!(!concerns(&pause("agent.pause", "bot2"), "consumer:bot"));
+        assert!(concerns(&pause("gateway.stop", "everything"), "consumer:bot"));
+        assert!(concerns(&pause("user.pause", "user:https://id.example#ada"), "user:ada"));
+        assert!(concerns(&pause("user.resume", "user:https://id.example#ada"), "user:https://id.example#ada"));
+        assert!(!concerns(&pause("user.pause", "user:https://id.example#ada"), "user:bob"));
+    }
+}

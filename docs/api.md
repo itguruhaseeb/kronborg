@@ -44,6 +44,9 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `DELETE /api/credentials/{id}` | admin | Revokes a key or operator token |
 | `GET /api/audit` | auditor | Audit records, newest first. Filters: `kind`, `outcome`, `q`, `before`, `limit`. For the next page, pass the `at` of the last record as `before`. A page never ends between records of the same time, so it can be a little longer than `limit` |
 | `GET /api/audit/verify` | auditor | Checks every signature |
+| `GET /api/runs` | auditor or approver | The [runs](governance.md#runs) among the newest 3,000 calls, newest first, each with `caller`, `by` (`run` or `trace`), `id`, `first`, `last` and `totals`; and under `outside`, for each caller, how many of those calls belong to no run. `before` takes `more_before` of the last answer for older ones |
+| `GET /api/runs/one?caller=&run=` or `&trace=` | auditor or approver | One run of one caller: `steps` oldest first, each of `type` `tool`, `model`, `approval` or `stop`, with `totals`, `replicas` and `truncated`. 404 when the caller has no such run |
+| `GET /api/runs/outside?caller=` | auditor or approver | The caller's newest calls that belong to no run, newest first |
 | `GET /api/model-providers`, `POST /api/model-providers` | any, admin | [Model providers](models.md#providers). `POST` takes `slug`, `name`, `format`, `base_url`, `models`, `prices`, `usage_in_stream` and, once, `secret`. The key is never returned: `credential` says whether one is stored, for which host, by whom, and whether it is `usable` |
 | `GET`, `PUT`, `DELETE /api/model-providers/{id}` | any, admin, admin | One provider. A provider that a route uses cannot be deleted (409) |
 | `PUT /api/model-providers/{id}/credential` | admin | Stores the provider's key from `{"secret": "..."}`. An empty `secret` removes it |

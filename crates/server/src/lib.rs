@@ -21,6 +21,7 @@ pub mod models;
 pub mod otel;
 pub mod redact;
 pub mod registry;
+pub mod runs;
 pub mod search;
 pub mod show;
 pub mod state;

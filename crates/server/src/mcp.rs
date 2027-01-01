@@ -435,6 +435,7 @@ impl Ctx<'_> {
                 request_state: self.params.get("requestState").and_then(Value::as_str),
                 client: client.chars().take(120).collect(),
                 traceparent,
+                run: crate::runs::named(headers),
             },
         )
         .await;

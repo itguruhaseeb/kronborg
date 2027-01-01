@@ -287,8 +287,7 @@ fn trace(incoming: Option<&str>) -> (String, String) {
 
 /// The run an agent without tracing says its request belongs to.
 fn run_id(headers: &HeaderMap) -> Option<&str> {
-    let v = headers.get("x-kronborg-run")?.to_str().ok()?;
-    ((1..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(v)
+    crate::runs::named(headers)
 }
 
 /// Why work that is held open ends: an operator's stop, or a replica that no longer knows whether it is current.
