@@ -2,7 +2,8 @@
 // Usage: node scripts/console_check.mjs <operator token> [gateway URL]
 // It expects a gateway filled by scripts/demo.py. `scripts/local.sh console` starts one and runs this.
 //
-// On every page, at both sizes: no script errors, and the page is not wider than the screen. A bar
+// First, by the API: no server of the sample data needs attention. Then, on every page, at both
+// sizes: no script errors, no warning about the sample data, and the page is not wider than the screen. A bar
 // that holds a decision is on the screen without scrolling. On the phone, nothing has to be scrolled
 // sideways to be read, a table included, and no name is broken in the middle of a word while there
 // is room for it. On the desktop, the Tab key reaches every control, each shows where the focus is,
@@ -59,6 +60,11 @@ async function look(page, where, keyboard) {
       out.push(`the page is ${wide}px wider than the screen${what.length ? `, for example at ${what.join(" and ")}` : ""}`);
     }
     const shown = (e) => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+    // The sample data is in order, so a first visitor must not meet a warning about it.
+    for (const e of document.querySelectorAll("main .notice.bad, main .badge.bad")) {
+      const says = (e.textContent ?? "").trim();
+      if (shown(e) && (e.matches(".notice") || /attention/.test(says))) out.push(`the sample data is marked as faulty: ${says.slice(0, 80)}`);
+    }
     for (const bar of document.querySelectorAll(".decide")) {
       const r = bar.getBoundingClientRect();
       const height = Math.min(innerHeight, window.visualViewport ? visualViewport.height : innerHeight);
@@ -117,6 +123,16 @@ async function look(page, where, keyboard) {
   await page.evaluate(() => document.querySelectorAll("[data-check]").forEach((e) => e.removeAttribute("data-check")));
 }
 
+// What the console marks comes from here, so this says it without a browser as well.
+const servers = await (await fetch(`${url}/api/servers`, { headers: { authorization: `Bearer ${token}` } })).json();
+if (!Array.isArray(servers) || servers.length === 0) problems.push("the sample data has no MCP server, or the token is not an operator's");
+else {
+  for (const s of servers) {
+    const faults = [...s.clashes.map((c) => `two tools named ${c.name}`), ...s.unmatched.map((u) => `${u.subject}: ${u.reason}`)];
+    if (faults.length) problems.push(`the sample server "${s.name}" needs attention: ${faults.join("; ")}`);
+  }
+}
+
 const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL });
 const sizes = [
   ["phone", { ...devices["iPhone 13"], defaultBrowserType: undefined }, false],
@@ -127,12 +143,33 @@ for (const [size, options, keyboard] of sizes) {
   const page = await context.newPage();
   page.on("console", (m) => m.type() === "error" && !m.text().includes("401") && problems.push(`${size}: script error: ${m.text()}`));
   page.on("pageerror", (e) => problems.push(`${size}: script error: ${e}`));
-  const open = async (path) => {
+  // A page is looked at once it has what it shows, and not while it still asks for it. Going from
+  // one page of the console to the next loads no new document, so the browser's own "the network
+  // is idle" is true at once and says nothing. This counts the requests that are still open.
+  let asking = 0;
+  page.on("request", () => (asking += 1));
+  for (const over of ["requestfinished", "requestfailed"]) page.on(over, () => (asking -= 1));
+  const settled = async (where) => {
+    for (let quiet = 0, waited = 0; quiet < 300; waited += 50) {
+      await page.waitForTimeout(50);
+      quiet = asking === 0 ? quiet + 50 : 0;
+      if (waited > 15000) {
+        problems.push(`${size}, ${where}: the page is still loading after 15 seconds`);
+        break;
+      }
+    }
+  };
+  // Every page of the console that has data shows a table of it. The sample data fills each one.
+  const open = async (path, shows = "main table") => {
     await page.goto(`${url}/#/${path}`);
     await page.waitForSelector("main h1");
-    await page.waitForLoadState("networkidle");
+    await settled(path);
+    if ((await page.locator(shows).count()) === 0) problems.push(`${size}, ${path}: the page was opened and never showed its content (${shows})`);
   };
-  const seen = (name) => look(page, `${size}, ${name}`, keyboard);
+  const seen = async (name) => {
+    await settled(name);
+    await look(page, `${size}, ${name}`, keyboard);
+  };
 
   // Signing in, with the keyboard alone.
   await page.goto(url);
