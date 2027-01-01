@@ -5,7 +5,7 @@ help:
 	@echo "make demo        run the gateway with a sample API and sample data, and print how to sign in"
 	@echo "make e2e         run the end-to-end test against a local gateway and the sample API"
 	@echo "make story       play the demo from a fresh start: the sample agent, an approval and a pause"
-	@echo "make console-check   walk through the console in a browser, on a phone and a desktop size and by keyboard"
+	@echo "make console-check   walk through the console in a browser, from a phone to a desktop, and by keyboard"
 	@echo "make test        run the unit and integration tests"
 	@echo "make standards   run the test vectors of both standards against both implementations"
 	@echo "make build       build the console and a release binary"
