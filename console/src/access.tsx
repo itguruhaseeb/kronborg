@@ -117,7 +117,7 @@ export function Operators() {
   );
 }
 
-const REFUSED = ["denied", "unknown_tool", "declined", "paused", "approval_refused"];
+const REFUSED = ["denied", "unknown_tool", "declined", "paused", "approval_refused", "approval_by_key_issuer", "key_revoked"];
 const WAITS = ["approval_requested", "waiting_for_approval"];
 const tone = (o: string) => (o === "ok" ? "good" : REFUSED.includes(o) ? "bad" : o.startsWith("confirmation_") || WAITS.includes(o) ? "plain" : "warn");
 

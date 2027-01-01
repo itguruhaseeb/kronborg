@@ -607,26 +607,53 @@ impl Db {
     pub async fn insert_audit(&self, rows: &[AuditRow]) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         for r in rows {
-            sqlx::query(
-                "INSERT INTO audit (chain, seq, at, kind, actor, action, target, outcome, detail, hash) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) \
-                 ON CONFLICT (chain, seq) DO NOTHING",
-            )
-            .bind(&r.chain)
-            .bind(r.seq)
-            .bind(&r.at)
-            .bind(&r.kind)
-            .bind(&r.actor)
-            .bind(&r.action)
-            .bind(&r.target)
-            .bind(&r.outcome)
-            .bind(r.detail.to_string())
-            .bind(&r.hash)
-            .execute(&mut *tx)
-            .await?;
+            insert_audit_row(&mut tx, r).await?;
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Stores a change and its record in one transaction. `false` says that the change found
+    /// nothing to change any more, and then nothing was stored, the record included.
+    pub async fn insert_audit_with(&self, row: &AuditRow, change: &crate::audit::Together) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let applied = match change {
+            crate::audit::Together::Decision { id, approve, doc, now, until } => {
+                // A refusal empties the stored arguments. The count tells the other replicas that there was a decision.
+                let q = if *approve {
+                    "UPDATE approvals SET status = 'approved', decided_at = $1, expires_at = $2, doc = $3 WHERE id = $4 AND status = 'waiting' AND expires_at >= $5"
+                } else {
+                    "UPDATE approvals SET status = 'refused', decided_at = $1, expires_at = $2, doc = $3, sealed = '' WHERE id = $4 AND status = 'waiting' AND expires_at >= $5"
+                };
+                let decided =
+                    sqlx::query(q).bind(now).bind(until).bind(doc).bind(id).bind(now).execute(&mut *tx).await?.rows_affected() == 1;
+                if decided {
+                    sqlx::query("UPDATE meta SET value = value + 1 WHERE name = 'approvals'").execute(&mut *tx).await?;
+                }
+                decided
+            }
+            crate::audit::Together::Expiry { id, now } => {
+                let q = "UPDATE approvals SET status = 'expired', sealed = '' WHERE id = $1 AND status IN ('waiting', 'approved') AND expires_at < $2";
+                sqlx::query(q).bind(id).bind(now).execute(&mut *tx).await?.rows_affected() == 1
+            }
+        };
+        if !applied {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        insert_audit_row(&mut tx, row).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Whether a chain has the record with this number.
+    pub async fn audit_has(&self, chain: &str, seq: i64) -> anyhow::Result<bool> {
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit WHERE chain = $1 AND seq = $2")
+            .bind(chain)
+            .bind(seq)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(n == 1)
     }
 
     /// Newest first. Empty filters match everything; `before` is exclusive.
@@ -813,36 +840,9 @@ impl Db {
         Ok(Requested::Created)
     }
 
-    /// Records an approver's decision on a request that still waits. `false` says that it no longer
-    /// did: somebody decided first, or its time was over.
-    ///
-    /// `until` is how long the decision holds: an approval has to be used by then, and a refusal
-    /// answers the same call until then. A refusal empties the stored arguments.
-    pub async fn decide_approval(&self, id: &str, approve: bool, doc: &str, now: i64, until: i64) -> anyhow::Result<bool> {
-        let q = if approve {
-            "UPDATE approvals SET status = 'approved', decided_at = $1, expires_at = $2, doc = $3 WHERE id = $4 AND status = 'waiting' AND expires_at >= $5"
-        } else {
-            "UPDATE approvals SET status = 'refused', decided_at = $1, expires_at = $2, doc = $3, sealed = '' WHERE id = $4 AND status = 'waiting' AND expires_at >= $5"
-        };
-        let mut tx = self.pool.begin().await?;
-        let decided = sqlx::query(q).bind(now).bind(until).bind(doc).bind(id).bind(now).execute(&mut *tx).await?.rows_affected() == 1;
-        if decided {
-            sqlx::query("UPDATE meta SET value = value + 1 WHERE name = 'approvals'").execute(&mut *tx).await?;
-        }
-        tx.commit().await?;
-        Ok(decided)
-    }
-
     /// Uses an approval up. `true` for exactly one of all the calls that try, on whatever replica.
     pub async fn use_approval(&self, id: &str, now: i64) -> anyhow::Result<bool> {
         let q = "UPDATE approvals SET status = 'used', sealed = '' WHERE id = $1 AND status = 'approved' AND expires_at >= $2";
-        Ok(sqlx::query(q).bind(id).bind(now).execute(&self.pool).await?.rows_affected() == 1)
-    }
-
-    /// Ends a request whose time is over. `true` for the one that ended it, so that it is recorded once.
-    pub async fn expire_approval(&self, id: &str, now: i64) -> anyhow::Result<bool> {
-        let q =
-            "UPDATE approvals SET status = 'expired', sealed = '' WHERE id = $1 AND status IN ('waiting', 'approved') AND expires_at < $2";
         Ok(sqlx::query(q).bind(id).bind(now).execute(&self.pool).await?.rows_affected() == 1)
     }
 
@@ -1030,6 +1030,28 @@ impl Db {
         let row = sqlx::query("SELECT * FROM audit WHERE chain = $1 AND seq = 1").bind(chain).fetch_optional(&self.pool).await?;
         row.as_ref().map(audit_row).transpose()
     }
+}
+
+/// Writes one record. Safe to repeat: a chain has one writer, so a conflict means the record is already there.
+async fn insert_audit_row(tx: &mut sqlx::AnyConnection, r: &AuditRow) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO audit (chain, seq, at, kind, actor, action, target, outcome, detail, hash) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) \
+         ON CONFLICT (chain, seq) DO NOTHING",
+    )
+    .bind(&r.chain)
+    .bind(r.seq)
+    .bind(&r.at)
+    .bind(&r.kind)
+    .bind(&r.actor)
+    .bind(&r.action)
+    .bind(&r.target)
+    .bind(&r.outcome)
+    .bind(r.detail.to_string())
+    .bind(&r.hash)
+    .execute(tx)
+    .await?;
+    Ok(())
 }
 
 fn audit_row(r: &AnyRow) -> anyhow::Result<AuditRow> {

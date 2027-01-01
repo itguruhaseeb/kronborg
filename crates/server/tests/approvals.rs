@@ -81,6 +81,12 @@ async fn decide(g: &Gateway, token: &str, id: &str, what: &str, note: &str) -> R
 fn received(g: &Gateway) -> u64 {
     g.demo.with(|d| d.received)
 }
+/// The requests that reached the sample API, as method and path, each with the trace it came in,
+/// which says whose call it was.
+fn reached(g: &Gateway) -> Vec<String> {
+    let trace = |h: &axum::http::HeaderMap| h.get("traceparent").and_then(|v| v.to_str().ok()).unwrap_or("no trace").to_string();
+    g.demo.with(|d| d.seen.iter().map(|(what, headers)| format!("{what} ({})", trace(headers))).collect())
+}
 fn has_order(g: &Gateway, id: u64) -> bool {
     g.demo.with(|d| d.orders.contains_key(&id))
 }
@@ -568,7 +574,7 @@ async fn whoever_issued_the_agents_key_approves_only_without_two_person_review()
         let r = decide(&g, ADMIN, &request, "approve", "").await;
         if two_person {
             assert!(
-                r.status == 403 && r.body["error"].as_str().unwrap().contains("You issued a key of this agent"),
+                r.status == 403 && r.body["error"].as_str().unwrap().contains("You issued the key that this call came with"),
                 "{named}: {} {}",
                 r.status,
                 r.body
@@ -593,7 +599,8 @@ async fn whoever_issued_the_agents_key_approves_only_without_two_person_review()
             (&json!(!two_person), &json!(!two_person))
         );
         assert_eq!(run["detail"]["approval"]["by"], if two_person { "operator:ann" } else { decision["actor"].as_str().unwrap() });
-        // A key that was revoked is nobody's to use: issuing it holds nobody back any more.
+        // A key that was revoked is nobody's to use. Where it is not the key that asked, having
+        // issued it holds nobody back any more.
         if two_person && named {
             let agents = g.api("GET", "/agents", Value::Null).await.ok();
             let bot = agents.as_array().unwrap().iter().find(|a| a["slug"] == "bot").unwrap()["id"].as_str().unwrap().to_string();
@@ -602,14 +609,150 @@ async fn whoever_issued_the_agents_key_approves_only_without_two_person_review()
             let other_admin = g.operator("cy", &["admin"]).await;
             let k2 = g.api_as(&other_admin, "POST", &format!("/agents/{bot}/keys"), json!({ "name": "second" })).await.ok();
             let request = asked(&call(&g, k2["token"].as_str().unwrap(), delete(1002)).await);
-            assert_eq!(decide(&g, &other_admin, &request, "approve", "").await.status, 403, "cy issued a key of the agent");
-            assert_eq!(decide(&g, ADMIN, &request, "approve", "").await.status, 403, "so did the first administrator");
+            assert_eq!(decide(&g, &other_admin, &request, "approve", "").await.status, 403, "cy issued the key that asked");
+            let r = decide(&g, ADMIN, &request, "approve", "").await;
+            assert!(
+                r.status == 403 && r.body["error"].as_str().unwrap().contains("You issued a key of this agent"),
+                "{} {}",
+                r.status,
+                r.body
+            );
             let first = g.api("GET", &format!("/agents/{bot}"), Value::Null).await.ok();
             let old = first["keys"].as_array().unwrap().iter().find(|k| k["name"] == "test").unwrap()["id"].as_str().unwrap().to_string();
             g.api("DELETE", &format!("/credentials/{old}"), Value::Null).await.ok();
             assert_eq!(decide(&g, ADMIN, &request, "approve", "").await.status, 200, "the first administrator's key is revoked");
         }
     }
+}
+
+/// The id of the agent `bot` and the id of its key called `name`.
+async fn key_of(g: &Gateway, name: &str) -> (String, String) {
+    let agents = g.api("GET", "/agents", Value::Null).await.ok();
+    let bot = agents.as_array().unwrap().iter().find(|a| a["slug"] == "bot").unwrap()["id"].as_str().unwrap().to_string();
+    let agent = g.api("GET", &format!("/agents/{bot}"), Value::Null).await.ok();
+    let key = agent["keys"].as_array().unwrap().iter().find(|k| k["name"] == name).unwrap()["id"].as_str().unwrap().to_string();
+    (bot, key)
+}
+/// A new key of the agent, issued by the holder of `token`.
+async fn issue(g: &Gateway, token: &str, bot: &str, name: &str) -> String {
+    g.api_as(token, "POST", &format!("/agents/{bot}/keys"), json!({ "name": name })).await.ok()["token"].as_str().unwrap().to_string()
+}
+
+/// One person cannot ask and approve by changing keys in between. Whoever issued the key that
+/// asked stays that person after revoking it, and an approval is not used through a key that its
+/// approver issued, whenever they issued it. With two-person review neither call runs.
+#[tokio::test]
+async fn changing_keys_does_not_let_one_person_ask_and_approve() {
+    let g = start_with(&["--two-person-review"]).await;
+    // The administrator of the test issued the agent's key.
+    let key = inbox_under_review(&g).await;
+    let ann = g.operator("ann", &["approver"]).await;
+    let (bot, first) = key_of(&g, "test").await;
+
+    // Asked through their key, then the key revoked: still theirs, on the page and at the API.
+    let request = asked(&call(&g, &key, delete(1001)).await);
+    assert_eq!(decide(&g, ADMIN, &request, "approve", "").await.status, 403);
+    g.api("DELETE", &format!("/credentials/{first}"), Value::Null).await.ok();
+    let r = decide(&g, ADMIN, &request, "approve", "").await;
+    assert!(
+        r.status == 403 && r.body["error"].as_str().unwrap().contains("You issued the key that this call came with"),
+        "{} {}",
+        r.status,
+        r.body
+    );
+    let page = shown(&g, ADMIN, &request).await;
+    assert_eq!((&page["may_approve"], &page["issued_key"]), (&json!(false), &json!(true)), "{page}");
+    // A new key of theirs finds the same request, and changes nothing about it.
+    let again = issue(&g, ADMIN, &bot, "again").await;
+    assert_eq!(asked(&call(&g, &again, delete(1001)).await), request);
+    assert_eq!(decide(&g, ADMIN, &request, "approve", "").await.status, 403);
+    assert!(has_order(&g, 1001) && received(&g) == 0);
+    // Somebody else decides, and then it runs.
+    decide(&g, &ann, &request, "approve", "").await.ok();
+    assert!(call(&g, &again, delete(1001)).await["isError"] == false && !has_order(&g, 1001));
+
+    // The other way round. Another administrator's key asks. The first one holds no key while
+    // they approve, which is allowed, and issues themselves a key afterwards.
+    let cy = g.operator("cy", &["admin"]).await;
+    let theirs = issue(&g, &cy, &bot, "of cy").await;
+    let request = asked(&call(&g, &theirs, delete(1002)).await);
+    let (_, again_id) = key_of(&g, "again").await;
+    g.api("DELETE", &format!("/credentials/{again_id}"), Value::Null).await.ok();
+    decide(&g, ADMIN, &request, "approve", "").await.ok();
+    let late = issue(&g, ADMIN, &bot, "late").await;
+    let r = call(&g, &late, delete(1002)).await;
+    assert!(r["isError"] == true && text(&r).contains("by the person who issued the key it came with"), "{r}");
+    assert!(has_order(&g, 1002), "one person approved and sent the call, so it did not run");
+    assert_eq!(row(&g, &request).await.0, "approved", "the approval is still there for the key that asked");
+    let last = g.audit("kind=call").await[0].clone();
+    assert_eq!((&last["outcome"], &last["detail"]["approval"]["id"]), (&json!("approval_by_key_issuer"), &json!(request)), "{last}");
+    assert!(call(&g, &theirs, delete(1002)).await["isError"] == false && !has_order(&g, 1002));
+
+    // Without two-person review there may be nobody else, so the call runs, and its record says
+    // that the approver had issued the key it came with.
+    let g = start().await;
+    inbox(&g, 0).await;
+    let (bot, _) = key_of(&g, "test").await;
+    let (cy, dee) = (g.operator("cy", &["admin"]).await, g.operator("dee", &["admin"]).await);
+    let theirs = issue(&g, &cy, &bot, "of cy").await;
+    let request = asked(&call(&g, &theirs, delete(1001)).await);
+    assert_eq!(decide(&g, &dee, &request, "approve", "").await.ok()["by_key_issuer"], false);
+    let late = issue(&g, &dee, &bot, "late").await;
+    assert!(call(&g, &late, delete(1001)).await["isError"] == false && !has_order(&g, 1001));
+    let run = g.audit("kind=call&outcome=ok").await[0].clone();
+    assert_eq!(
+        (&run["detail"]["approval"]["by"], &run["detail"]["approval"]["by_key_issuer"]),
+        (&json!("operator:dee"), &json!(true)),
+        "{run}"
+    );
+}
+
+/// A decision and its record are one write. While the record cannot be written, the decision is
+/// not stored either, and it is not made later: no call can run on an approval that the audit log
+/// does not have, and an approver who was told that it failed is not overtaken by it afterwards.
+#[tokio::test]
+async fn a_decision_is_stored_with_its_record_or_not_at_all() {
+    let g = start().await;
+    let (_, key) = inbox(&g, 0).await;
+    let ann = g.operator("ann", &["approver"]).await;
+    let request = asked(&call(&g, &key, delete(1001)).await);
+    flush(&g.app).await;
+    // The audit log cannot be written for a while.
+    sqlx::query("ALTER TABLE audit RENAME TO audit_away").execute(&g.app.db.pool).await.unwrap();
+    let deciding = decide(&g, &ann, &request, "approve", "");
+    let meanwhile = async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let state = row(&g, &request).await.0;
+        sqlx::query("ALTER TABLE audit_away RENAME TO audit").execute(&g.app.db.pool).await.unwrap();
+        state
+    };
+    let (decided, state) = tokio::join!(deciding, meanwhile);
+    assert_eq!(state, "waiting", "the decision was stored while its record could not be");
+    assert_eq!(decided.status, 503, "{}", decided.body);
+    assert_eq!(row(&g, &request).await.0, "waiting", "a decision that failed is not made later");
+    assert!(g.app.db.audit_of("approval.approve").await.unwrap().is_empty());
+    assert_eq!(status(&call(&g, &key, delete(1001)).await), "waiting_for_approval");
+    // Asked again, it is stored, and its record is there when the answer is, with no wait for the writer.
+    decide(&g, &ann, &request, "approve", "").await.ok();
+    let records = g.app.db.audit_of("approval.approve").await.unwrap();
+    assert!(records.len() == 1 && records[0].detail["approval"]["id"] == request.as_str(), "{records:?}");
+    assert!(call(&g, &key, delete(1001)).await["isError"] == false && !has_order(&g, 1001));
+    // A refusal and the end of a request that nobody decided are written the same way.
+    let request = asked(&call(&g, &key, delete(1002)).await);
+    decide(&g, &ann, &request, "refuse", "no").await.ok();
+    let records = g.app.db.audit_of("approval.refuse").await.unwrap();
+    assert!(records.len() == 1 && records[0].detail["approval"]["id"] == request.as_str(), "{records:?}");
+    let undecided = asked(&call(&g, &key, delete(1003)).await);
+    let_time_pass(&g, &undecided).await;
+    kronborg::approvals::sweep(&g.app, false).await;
+    let records = g.app.db.audit_of("approval.expire").await.unwrap();
+    assert!(records.len() == 1 && records[0].detail["approval"]["id"] == undecided.as_str(), "{records:?}");
+    // A decision that came second stored nothing, and neither did the one that failed, so the
+    // chain has no gap where their records would be.
+    assert_eq!(decide(&g, &ann, &request, "approve", "").await.status, 409);
+    flush(&g.app).await;
+    let verified = g.api("GET", "/audit/verify", Value::Null).await.ok();
+    assert_eq!(verified["ok"], true, "{verified}");
 }
 
 /// What each role sees and may do. An approver sees the whole call and decides. Everybody else
@@ -914,7 +1057,7 @@ async fn a_caller_has_at_most_twenty_requests_open() {
     let g = start().await;
     let (_, key) = inbox(&g, 0).await;
     let ann = g.operator("ann", &["approver"]).await;
-    let (_second, there) = g.second(&[]).await;
+    let (second, there) = g.second(&[]).await;
     let answers = futures_util::future::join_all((0..30u64).map(|i| {
         let (g, key, base) = (&g, &key, if i % 2 == 0 { &g.url } else { &there });
         async move { modern(g, base, key, delete(3000 + i)).await }
@@ -925,6 +1068,8 @@ async fn a_caller_has_at_most_twenty_requests_open() {
     assert_eq!((waiting.len(), full.len()), (20, 10), "{answers:?}");
     assert!(text(full[0]).starts_with("20 of your calls are waiting for an approver already"), "{}", full[0]);
     assert_eq!(inbox_of(&g, &ann).await["waiting"].as_array().unwrap().len(), 20);
+    // Half of the calls went through the second replica, which writes its own records.
+    flush(&second).await;
     assert_eq!(g.audit("outcome=approval_inbox_full").await.len(), 10);
     // A call that has its request is still answered.
     let first = waiting[0]["structuredContent"]["approval_id"].as_str().unwrap();
@@ -941,8 +1086,8 @@ async fn a_caller_has_at_most_twenty_requests_open() {
     asked(&call(&g, &key2, delete(1001)).await);
     // One decided, one expired: room for two more, and no more than two.
     decide(&g, &ann, first, "refuse", "").await.ok();
-    let second = waiting[1]["structuredContent"]["approval_id"].as_str().unwrap();
-    let_time_pass(&g, second).await;
+    let another = waiting[1]["structuredContent"]["approval_id"].as_str().unwrap();
+    let_time_pass(&g, another).await;
     asked(&call(&g, &key, delete(4001)).await);
     asked(&call(&g, &key, delete(4002)).await);
     assert_eq!(call(&g, &key, delete(4003)).await["isError"], true);
@@ -1027,7 +1172,9 @@ async fn held_calls_use_no_database_connection_and_slow_nobody_down() {
         _ = held => panic!("the calls were to be held for 45 seconds"),
         busy = meanwhile => busy,
     };
-    assert!(busy < quiet * 2 + Duration::from_millis(5), "a call took {quiet:?} with nothing held and {busy:?} with 200 calls held");
+    // A held call that kept a connection would leave none for the reader, who would then wait for
+    // seconds. The margin is for a machine that runs other tests at the same time.
+    assert!(busy < quiet * 3 + Duration::from_millis(250), "a call took {quiet:?} with nothing held and {busy:?} with 200 calls held");
     // The callers hung up. Nothing is held for them any more.
     until("the calls to be let go", async || g.app.held_open() == 0).await;
     assert_eq!(g.app.metrics.approvals_held.get(), 0);
@@ -1102,6 +1249,95 @@ async fn a_stop_ends_a_held_call_within_two_seconds() {
     }
     // The stop page says how many calls wait for an approver.
     assert_eq!(g.api("GET", "/stop", Value::Null).await.ok()["approvals_waiting"], 0);
+}
+
+/// A held call does not outlive its key or its agent. Revoking the key ends the hold, on whatever
+/// replica the call is held, and an approval that comes afterwards runs nothing. The request of an
+/// agent that was removed cannot be approved at all.
+#[tokio::test]
+async fn a_held_call_does_not_outlive_its_key_or_its_agent() {
+    let g = start().await;
+    let (_, key) = inbox(&g, 60).await;
+    let ann = g.operator("ann", &["approver"]).await;
+    let (second, there) = g.second(&[]).await;
+    let (bot, first) = key_of(&g, "test").await;
+
+    // The key is revoked while the call is held by the other replica.
+    let held = async {
+        let r = modern(&g, &there, &key, delete(1001)).await;
+        (r, Instant::now())
+    };
+    let operator = async {
+        until("the call to be held open", async || second.held_open() == 1).await;
+        g.api("DELETE", &format!("/credentials/{first}"), Value::Null).await.ok();
+        Instant::now()
+    };
+    let ((r, ended), revoked) = tokio::join!(held, operator);
+    assert!(
+        ended.duration_since(revoked) < Duration::from_secs(2),
+        "the held call ended {:?} after its key was revoked",
+        ended.duration_since(revoked)
+    );
+    assert!(r["isError"] == true && text(&r).contains("was revoked while the call waited"), "{r}");
+    assert_eq!(second.held_open(), 0);
+    flush(&second).await;
+    let last = g.audit("kind=call").await[0].clone();
+    assert_eq!(last["outcome"], "key_revoked", "{last}");
+    let request = last["detail"]["approval"]["id"].as_str().unwrap().to_string();
+    // The agent has no key now. An approval is for its next key, if somebody else issues one.
+    decide(&g, &ann, &request, "approve", "").await.ok();
+    assert!(has_order(&g, 1001) && received(&g) == 0);
+
+    // Revoked and then approved, one right after the other, while the call is held: it does not
+    // run, whichever of the two its replica hears of first.
+    for round in 0..8u64 {
+        let name = format!("round {round}");
+        let key = issue(&g, ADMIN, &bot, &name).await;
+        second.refresh().await.unwrap();
+        let id = 3000 + round;
+        let held = modern(&g, &there, &key, delete(id));
+        let operator = async {
+            until("the call to be held open", async || second.held_open() == 1).await;
+            let waiting = inbox_of(&g, &ann).await;
+            let shown_as = id.to_string();
+            let request = waiting["waiting"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|w| w["arguments"]["lines"][0]["value"] == shown_as.as_str())
+                .unwrap()["id"]
+                .clone();
+            let (_, key_id) = key_of(&g, &name).await;
+            g.api("DELETE", &format!("/credentials/{key_id}"), Value::Null).await.ok();
+            decide(&g, &ann, request.as_str().unwrap(), "approve", "").await.ok();
+        };
+        let (r, ()) = tokio::join!(held, operator);
+        assert!(r["isError"] == true && text(&r).contains("was revoked while the call waited"), "round {round}: {r}");
+    }
+    assert_eq!(received(&g), 0, "no call reached the API");
+
+    // The agent is removed while its call is held.
+    let (other, key) = g.consumer("leaving").await;
+    let mut s = g.api("GET", "/servers/ops", Value::Null).await.ok();
+    s["access"].as_array_mut().unwrap().push(json!({ "subject": format!("agent:{other}"), "max_risk": "destructive" }));
+    g.api("PUT", "/servers/ops", s).await.ok();
+    second.refresh().await.unwrap();
+    let held = modern(&g, &there, &key, delete(1002));
+    let operator = async {
+        until("the call to be held open", async || second.held_open() == 1).await;
+        g.api("DELETE", &format!("/agents/{other}"), Value::Null).await.ok();
+    };
+    let (r, ()) = tokio::join!(held, operator);
+    assert!(r["isError"] == true && text(&r).contains("its agent was removed"), "{r}");
+    flush(&second).await;
+    let request = g.audit("kind=call").await[0]["detail"]["approval"]["id"].as_str().unwrap().to_string();
+    let page = shown(&g, &ann, &request).await;
+    assert_eq!(page["may_approve"], false, "{page}");
+    assert!(page["why_not"].as_str().unwrap().contains("was removed or turned off"), "{page}");
+    let r = decide(&g, &ann, &request, "approve", "").await;
+    assert!(r.status == 409 && r.body["error"].as_str().unwrap().contains("was removed or turned off"), "{} {}", r.status, r.body);
+    assert_eq!(decide(&g, &ann, &request, "refuse", "").await.status, 200, "it can still be refused");
+    assert!(has_order(&g, 1002) && received(&g) == 0);
 }
 
 /// A decision made through one replica reaches a call that another replica holds open.
@@ -1412,7 +1648,7 @@ async fn a_call_through_the_search_tools_waits_for_the_same_approval() {
 async fn the_same_call_at_once_on_two_replicas_makes_one_request() {
     let g = start().await;
     let (_, key) = inbox(&g, 0).await;
-    let (_second, there) = g.second(&[]).await;
+    let (second, there) = g.second(&[]).await;
     let answers = futures_util::future::join_all((0..10).map(|i| {
         let (g, key, base) = (&g, &key, if i % 2 == 0 { &g.url } else { &there });
         async move { if i % 3 == 0 { legacy(g, base, key, delete(1001)).await } else { modern(g, base, key, delete(1001)).await } }
@@ -1420,6 +1656,8 @@ async fn the_same_call_at_once_on_two_replicas_makes_one_request() {
     .await;
     let ids: std::collections::HashSet<String> = answers.iter().map(asked).collect();
     assert_eq!((ids.len(), requests(&g).await), (1, 1), "{ids:?}");
+    // Either replica may have made the request, and each writes its own records.
+    flush(&second).await;
     let first: Vec<Value> = g.audit("outcome=approval_requested").await;
     assert_eq!(first.len(), 1, "one of the ten made the request, and the others found it");
 }
@@ -1446,7 +1684,7 @@ async fn a_stop_set_before_the_approval_holds_when_both_arrive_together() {
         let (r, request) = tokio::join!(held, operator);
         assert!(r["isError"] == true && text(&r) == "An operator paused this agent.", "round {id}: {r}");
         assert_eq!(row(&g, &request).await.0, "approved", "round {id}: the approval is not used up");
-        assert_eq!(received(&g), 0, "round {id}: nothing reached the API");
+        assert_eq!(received(&g), 0, "round {id}: nothing reached the API, and this did: {:?}", reached(&g));
         g.api("POST", "/agents/bot/resume", json!({ "reason": "The next round" })).await.ok();
         second.refresh().await.unwrap();
     }
@@ -1463,6 +1701,21 @@ async fn in_run(g: &Gateway, key: &str, run: &str, params: Value) -> Value {
     let headers = [("mcp-protocol-version", MODERN), ("mcp-method", "tools/call"), ("mcp-name", tool.as_str()), ("x-kronborg-run", run)];
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
     g.send_to(&g.url, "ops", key, &headers, body.to_string()).await.ok()["result"].clone()
+}
+
+/// Whether `value` stands anywhere in `v` by itself: as a number, or in a text with no letter or
+/// digit next to it.
+fn holds_value(v: &Value, value: &str) -> bool {
+    match v {
+        Value::Number(n) => n.to_string() == value,
+        Value::String(s) => s.match_indices(value).any(|(at, _)| {
+            let alone = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+            alone(s[..at].chars().next_back()) && alone(s[at + value.len()..].chars().next())
+        }),
+        Value::Array(a) => a.iter().any(|x| holds_value(x, value)),
+        Value::Object(o) => o.values().any(|x| holds_value(x, value)),
+        _ => false,
+    }
 }
 
 /// One run with three requests: one approved and run, one refused, one that nobody decided. The
@@ -1513,8 +1766,9 @@ async fn a_run_shows_what_was_asked_who_decided_and_what_then_ran() {
     ];
     assert_eq!(steps, expected, "{page}");
     assert_eq!(page["steps"][5]["note"], "Ask Rae first", "{page}");
-    // No value of any call is on the page.
-    assert!(!page.to_string().contains("1001") && !page.to_string().contains("1002"), "{page}");
+    // No value of any call is on the page. An id made by chance can hold the same digits, so this
+    // looks for the value standing by itself: as a number, or as a word in a text.
+    assert!(!holds_value(&page, "1001") && !holds_value(&page, "1002") && !holds_value(&page, "1003"), "{page}");
     assert_eq!(page["totals"]["waiting_for_approval"], 0, "nothing waits any more: {}", page["totals"]);
     let listed = g.api_as(&ann, "GET", "/runs", Value::Null).await.ok();
     assert_eq!(listed["runs"][0]["totals"]["waiting_for_approval"], 0, "{listed}");

@@ -407,6 +407,8 @@ pub struct Caller {
     /// Subjects an access rule can name.
     pub subjects: Vec<String>,
     pub daily_quota: u64,
+    /// The id of the agent's key that the request came with. A person who signed in has none.
+    pub key: Option<String>,
 }
 
 impl LiveServer {
@@ -702,6 +704,29 @@ impl App {
             (e.key().clone(), e.value().load(std::sync::atomic::Ordering::Relaxed))
         };
         self.in_flight.iter().map(count).filter(|(_, n)| *n > 0).collect()
+    }
+
+    /// Whether the key that a caller came with is still good: not revoked, not past its time, and
+    /// of an agent that is still there and not turned off. A request is let in on its key once,
+    /// when it arrives. Work that is held open asks again before it goes on, because revoking a
+    /// key is how an operator takes an agent's access away. A person who signed in has no key here.
+    pub fn admits_still(&self, caller: &Caller) -> bool {
+        let Some(key) = &caller.key else { return true };
+        let snap = self.snap();
+        snap.credentials.values().find(|c| c.id == *key).is_some_and(|c| {
+            c.active()
+                && matches!(&c.holder, Holder::Consumer { consumer_id } if snap.consumers.get(consumer_id).is_some_and(|a| !a.disabled))
+        })
+    }
+
+    /// Resolves once the key that a caller came with is no longer good. For work that is held open.
+    pub async fn until_gone(&self, caller: &Caller) {
+        let mut changed = self.changed.subscribe();
+        while self.admits_still(caller) {
+            if changed.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
     }
 
     /// Resolves once an operator has stopped this caller, or everything. For work that is held

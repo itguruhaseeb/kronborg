@@ -83,7 +83,7 @@ function lasted(ms: number) {
 const span = (r: { first: string; last: string }) => lasted(new Date(r.last).getTime() - new Date(r.first).getTime());
 
 const tone = (o: string) =>
-  o === "ok" ? "good" : o === "confirmation_requested" || o === "approval_requested" || o === "waiting_for_approval" ? "plain" : o === "denied" || o === "unknown_tool" || o === "paused" || o === "approval_refused" ? "bad" : "warn";
+  o === "ok" ? "good" : o === "confirmation_requested" || o === "approval_requested" || o === "waiting_for_approval" ? "plain" : ["denied", "unknown_tool", "paused", "approval_refused", "approval_by_key_issuer", "key_revoked"].includes(o) ? "bad" : "warn";
 
 function Numbers({ t }: { t: Totals }) {
   return (

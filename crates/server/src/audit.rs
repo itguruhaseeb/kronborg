@@ -28,7 +28,39 @@ pub struct Event {
     pub detail: Value,
 }
 
-type Item = (Event, String, Option<oneshot::Sender<()>>);
+/// A change that is stored in one transaction with its record: both are there afterwards, or
+/// neither. For a change that something else may act on at once, on another replica, so that the
+/// record can never be the later of the two and never be missing.
+#[derive(Debug, Clone)]
+pub enum Together {
+    /// An approver's decision on a request that still waits. `until` is how long the decision holds.
+    Decision { id: String, approve: bool, doc: String, now: i64, until: i64 },
+    /// The end of a request whose time is over.
+    Expiry { id: String, now: i64 },
+}
+
+/// What became of a change that was to be stored with its record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Stored {
+    /// Both are stored.
+    Yes,
+    /// The change found nothing to change any more. Nothing was stored.
+    NoLonger,
+    /// The database did not take it. Nothing was stored, and nothing will be: a change is not
+    /// made later than it was asked for.
+    Failed,
+}
+
+/// What the sender of a record waits for, if anything.
+enum Done {
+    Nothing,
+    /// Told once the record is committed.
+    Written(oneshot::Sender<()>),
+    /// Told what became of the change. Where it was not made, nothing was stored, the record included.
+    Changed(Together, oneshot::Sender<Stored>),
+}
+
+type Item = (Event, String, Done);
 
 #[derive(Clone)]
 pub struct Audit {
@@ -90,13 +122,21 @@ pub struct Slot {
 
 impl Slot {
     pub fn fill(self, e: Event) {
-        self.permit.send((e, now(), None));
+        self.permit.send((e, now(), Done::Nothing));
     }
 
     /// Resolves once the record is committed.
     pub fn fill_sync(self, e: Event) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
-        self.permit.send((e, now(), Some(tx)));
+        self.permit.send((e, now(), Done::Written(tx)));
+        rx
+    }
+
+    /// Stores a change and its record in one transaction, and resolves to what became of them.
+    /// Where the change was not made there is no record either.
+    pub fn fill_with(self, e: Event, change: Together) -> oneshot::Receiver<Stored> {
+        let (tx, rx) = oneshot::channel();
+        self.permit.send((e, now(), Done::Changed(change, tx)));
         rx
     }
 }
@@ -108,18 +148,69 @@ fn body(r: &AuditRow) -> String {
     }))
 }
 
+/// Writes records, and does not give up: records are never dropped. While the database is down
+/// the channel fills and calls are refused.
+async fn store(db: &Db, rows: &mut Vec<AuditRow>, waiting: &mut Vec<oneshot::Sender<()>>) {
+    if !rows.is_empty() {
+        let mut delay = Duration::from_millis(100);
+        while let Err(e) = db.insert_audit(rows).await {
+            tracing::error!(error = %e, records = rows.len(), "cannot write the audit log; retrying");
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
+        }
+        rows.clear();
+    }
+    for w in waiting.drain(..) {
+        let _ = w.send(());
+    }
+}
+
+/// Stores a change with its record. It is tried once: a record of something that happened is
+/// written however long that takes, but a change that the database does not take is not made later.
+///
+/// A commit can go through and its answer be lost. Whether the record is there says which it was,
+/// and the chain cannot go on before that is known: its next record takes this number or the next.
+async fn store_with(db: &Db, row: &AuditRow, change: &Together) -> Stored {
+    let failed = match db.insert_audit_with(row, change).await {
+        Ok(true) => return Stored::Yes,
+        Ok(false) => return Stored::NoLonger,
+        Err(e) => e,
+    };
+    tracing::error!(error = %failed, "cannot write a change and its audit record");
+    let mut delay = Duration::from_millis(100);
+    loop {
+        match db.audit_has(&row.chain, row.seq).await {
+            Ok(true) => return Stored::Yes,
+            Ok(false) => return Stored::Failed,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read the audit log; asking again");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(10));
+            }
+        }
+    }
+}
+
 async fn write_loop(db: Db, keys: Keys, chain: String, mut rx: mpsc::Receiver<Item>, export: Option<crate::otel::Export>) {
     let (spans, sender) = export.unzip();
     let (mut seq, mut prev) = (0i64, String::new());
     let mut batch = Vec::with_capacity(256);
+    // The whole record, so that a copy of the process log is a copy of the audit log. A record
+    // holds no argument values and no secrets, so neither does this line.
+    let said = |row: &AuditRow| {
+        tracing::info!(target: "audit", chain = %row.chain, seq = row.seq, at = %row.at, kind = %row.kind, actor = %row.actor,
+            action = %row.action, on = %row.target, outcome = %row.outcome, detail = %row.detail, hash = %row.hash, "audit");
+        if let Some(spans) = &spans {
+            spans.observe(row);
+        }
+    };
     while rx.recv_many(&mut batch, 256).await > 0 {
         let mut waiting = vec![];
         let mut rows = Vec::with_capacity(batch.len());
         for (e, at, done) in batch.drain(..) {
-            seq += 1;
             let mut row = AuditRow {
                 chain: chain.clone(),
-                seq,
+                seq: seq + 1,
                 at,
                 kind: e.kind.into(),
                 actor: e.actor,
@@ -130,27 +221,29 @@ async fn write_loop(db: Db, keys: Keys, chain: String, mut rx: mpsc::Receiver<It
                 hash: String::new(),
             };
             row.hash = keys.audit_mac(&prev, &body(&row));
-            prev.clone_from(&row.hash);
-            // The whole record, so that a copy of the process log is a copy of the audit log. A
-            // record holds no argument values and no secrets, so neither does this line.
-            tracing::info!(target: "audit", chain = %row.chain, seq = row.seq, at = %row.at, kind = %row.kind, actor = %row.actor,
-                action = %row.action, on = %row.target, outcome = %row.outcome, detail = %row.detail, hash = %row.hash, "audit");
-            if let Some(spans) = &spans {
-                spans.observe(&row);
+            match done {
+                Done::Changed(change, answer) => {
+                    // In its place in the chain: what came before it is written first. The record
+                    // takes its number only if the change applied, so the chain has no gap.
+                    store(&db, &mut rows, &mut waiting).await;
+                    let stored = store_with(&db, &row, &change).await;
+                    if stored == Stored::Yes {
+                        (seq, prev) = (row.seq, row.hash.clone());
+                        said(&row);
+                    }
+                    let _ = answer.send(stored);
+                }
+                done => {
+                    (seq, prev) = (row.seq, row.hash.clone());
+                    said(&row);
+                    rows.push(row);
+                    if let Done::Written(w) = done {
+                        waiting.push(w);
+                    }
+                }
             }
-            rows.push(row);
-            waiting.extend(done);
         }
-        // Records are never dropped. While the database is down the channel fills and calls are refused.
-        let mut delay = Duration::from_millis(100);
-        while let Err(e) = db.insert_audit(&rows).await {
-            tracing::error!(error = %e, records = rows.len(), "cannot write the audit log; retrying");
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(10));
-        }
-        for w in waiting {
-            let _ = w.send(());
-        }
+        store(&db, &mut rows, &mut waiting).await;
     }
     // The last spans go out before the gateway ends, within a time that shutting down can afford.
     drop(spans);
