@@ -534,6 +534,17 @@ def main():
           any(f"e2e-approver-{run}" in json.dumps(s) for s in steps if s["type"] == "approval") and all(s.get("arguments") in (["id"], None) for s in tools)
           and "Checked the photo" not in json.dumps(tools), json.dumps(steps)[:600])
 
+    def values(v):
+        """Every value in an answer, whatever it is nested in."""
+        if isinstance(v, dict):
+            return [x for item in v.values() for x in values(item)]
+        return [x for item in v for x in values(item)] if isinstance(v, list) else [v]
+
+    said = json.dumps(page)
+    check("nothing on the page is a value the agent sent: not the order's number, not a word of its questions",
+          broken not in values(page) and str(broken) not in values(page)
+          and not any(text in said for text in ("arrived broken", "one sentence for the customer", "Anything else")), said[:600])
+
     section("Stopping an agent")
     why = "Its owner asked for it while a fault is looked into"
     api("POST", f"/agents/{reader_id}/pause", {"reason": why})
