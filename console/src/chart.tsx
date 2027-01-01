@@ -2,10 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Overview } from "./api";
 import { num } from "./ui";
 
+// The three hues are told apart in every pair, also without red or green vision. Which one a series takes is by meaning:
+// what the gateway stopped is in its own green, and a failure past it is in orange, never in a green that reads as good.
 const SERIES = [
   { key: "ok", label: "Completed", color: "var(--series-1)" },
-  { key: "stopped", label: "Stopped by the gateway", color: "var(--series-2)" },
-  { key: "failed", label: "Failed upstream", color: "var(--series-3)" },
+  { key: "stopped", label: "Stopped by the gateway", color: "var(--series-3)" },
+  { key: "failed", label: "Failed upstream", color: "var(--series-2)" },
 ] as const;
 type Key = (typeof SERIES)[number]["key"];
 
