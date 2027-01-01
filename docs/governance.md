@@ -238,7 +238,8 @@ What to know:
 - A run shows the names of arguments and never values, and nothing of a prompt or an answer, because none of that is recorded.
 - The `auditor` and the `approver` role open runs. A publisher and a reviewer cannot. An approver still cannot open the audit log: a run shows the fields named above and nothing else of a record, so no signatures, digests or changes to the configuration.
 - A pause or a stop appears in a run when it concerned that agent and fell between the run's first and last call. A decision on a request for approval appears whenever it was made.
-- One page holds the first 2,000 steps of a run and says so when there are more. The list of runs is made from the newest 3,000 calls.
+- A call that carries both a name and a trace is in the named run alone, not on the trace's page.
+- One page shows the first 2,000 calls of a run as steps and says so when there are more. Its numbers (calls, tokens, cost, how long it lasted) are of the whole run, up to 50,000 calls, and beyond that the page says that they are of the first 50,000. The list of runs is made from the newest 3,000 calls.
 - With 100,000 audit records the list and a run page answered in under 250 ms on SQLite and PostgreSQL ([benchmarks](benchmarks.md)). A run page reads the records of its agent, so it slows down as one agent's records grow into the millions.
 
 ## Search mode

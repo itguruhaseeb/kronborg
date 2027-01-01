@@ -210,6 +210,92 @@ async fn a_trace_the_agent_started_is_a_run_across_replicas_and_a_trace_of_the_g
 }
 
 #[tokio::test]
+async fn a_call_with_a_name_and_a_trace_is_in_the_named_run_alone_and_a_long_run_is_counted_whole() {
+    let g = start().await;
+    let (_, key) = g.ready(json!({})).await;
+    let parent = format!("00-{TRACE}-00f067aa0ba902b7-01");
+    for _ in 0..2 {
+        call_with(
+            &g,
+            &g.url,
+            &key,
+            &[("traceparent", parent.as_str()), ("x-kronborg-run", "job-1")],
+            "shop_getOrder",
+            json!({ "id": 1001 }),
+        )
+        .await;
+    }
+    call_with(&g, &g.url, &key, &[("traceparent", parent.as_str())], "shop_getCustomer", json!({ "id": 1 })).await;
+    let by_trace = run(&g, "consumer:bot", &format!("trace={TRACE}")).await.ok();
+    let by_name = run(&g, "consumer:bot", "run=job-1").await.ok();
+    let tools = |r: &Value| r["steps"].as_array().unwrap().iter().map(|s| s["tool"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!((tools(&by_trace), tools(&by_name)), (vec!["shop_getCustomer".to_string()], vec!["shop_getOrder".to_string(); 2]));
+    // The page of each run says what the list says of it.
+    let list = g.api("GET", "/runs", Value::Null).await.ok();
+    for r in list["runs"].as_array().unwrap() {
+        let page = if r["by"] == "trace" { &by_trace } else { &by_name };
+        assert_eq!((&r["totals"], &r["first"], &r["last"]), (&page["totals"], &page["first"], &page["last"]), "{r}");
+    }
+    // A decision about a call of the named run is not on the trace's page.
+    let decision = Event {
+        kind: "admin",
+        actor: "operator:ann".into(),
+        action: "approval.refuse".into(),
+        target: "ops/shop_getOrder".into(),
+        outcome: "ok".into(),
+        detail: json!({ "approval": { "id": "apr_1" }, "caller": "consumer:bot", "run": "job-1", "trace": TRACE }),
+    };
+    g.app.audit.record(decision).await.unwrap();
+    let kinds_of = |r: Value| kinds(&r);
+    assert_eq!(kinds_of(run(&g, "consumer:bot", &format!("trace={TRACE}")).await.ok()), ["tool ok"]);
+    assert_eq!(kinds_of(run(&g, "consumer:bot", "run=job-1").await.ok()).last().map(String::as_str), Some("approval ok"));
+
+    // A run of 2,100 calls: the page has the first 2,000 as steps, and its numbers are of all 2,100.
+    for i in 0..2_100 {
+        let outcome = if i % 100 == 99 { "denied" } else { "ok" };
+        let detail = json!({ "run": "long", "trace": format!("{i:032x}"), "ms": 1.0, "risk": "read", "arguments": ["id"] });
+        g.app
+            .audit
+            .record(Event {
+                kind: "call",
+                actor: "consumer:bot".into(),
+                action: "shop_getOrder".into(),
+                target: "ops/shop".into(),
+                outcome: outcome.into(),
+                detail,
+            })
+            .await
+            .unwrap();
+    }
+    g.api("POST", "/agents/bot/pause", json!({ "reason": "after the long run's last step here" })).await.ok();
+    g.app
+        .audit
+        .record(Event {
+            kind: "call",
+            actor: "consumer:bot".into(),
+            action: "shop_getOrder".into(),
+            target: "ops/shop".into(),
+            outcome: "paused".into(),
+            detail: json!({ "run": "long", "trace": "ff".repeat(16) }),
+        })
+        .await
+        .unwrap();
+    let long = run(&g, "consumer:bot", "run=long").await.ok();
+    let t = &long["totals"];
+    assert_eq!(
+        (long["steps"].as_array().map(Vec::len), long["calls"].as_i64(), long["truncated"].as_bool(), long["uncounted"].as_bool()),
+        (Some(2_000), Some(2_101), Some(true), Some(false))
+    );
+    assert_eq!((t["tools"].as_i64(), t["not_completed"].as_i64()), (Some(2_101), Some(22)), "{t}");
+    // The run ends with its last call, also where the steps stop earlier, and no step is from after them.
+    let last_step = long["steps"].as_array().unwrap().last().unwrap();
+    assert!(last_step["at"].as_str() < long["last"].as_str() && last_step["type"] == "tool", "{last_step}");
+    let listed =
+        g.api("GET", "/runs", Value::Null).await.ok()["runs"].as_array().unwrap().iter().find(|r| r["id"] == "long").cloned().unwrap();
+    assert_eq!((&listed["totals"], &listed["last"]), (t, &long["last"]));
+}
+
+#[tokio::test]
 async fn auditors_and_approvers_read_runs_and_publishers_and_reviewers_do_not() {
     let g = start().await;
     let (_, key) = g.ready(json!({})).await;

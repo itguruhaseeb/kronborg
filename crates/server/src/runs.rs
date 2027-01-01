@@ -19,8 +19,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
-/// The most steps one answer holds. A run with more says so.
-const STEPS: i64 = 2_000;
+/// The most calls of a run that one answer shows as steps. A run with more says so.
+const STEPS: usize = 2_000;
+/// The most calls of one run that are read to count it. A run with more says that its numbers are of these.
+const COUNTED: i64 = 50_000;
 /// How many of the newest calls the list of runs is made from.
 const WINDOW: i64 = 3_000;
 /// Calls outside any run that one answer lists for a caller.
@@ -284,32 +286,37 @@ async fn one(State(app): State<App>, op: Operator, Query(q): Query<OneQuery>) ->
         _ => return Err(Fail(StatusCode::BAD_REQUEST, "Give the caller and either `run`, a run name, or `trace`, 32 hex digits.".into())),
     };
     let like = pattern(by, id);
-    let mut rows = app.db.run_calls(&q.caller, &like, STEPS + 1).await?;
-    // The pattern finds the field anywhere in a record. Only its own place counts.
-    rows.retain(|r| r.detail[by].as_str() == Some(id));
-    let truncated = rows.len() as i64 > STEPS;
-    rows.truncate(STEPS as usize);
+    let mut rows = app.db.run_calls(&q.caller, &like, COUNTED + 1).await?;
+    // The pattern finds the field anywhere in a record. Only its own place counts. And a call that
+    // names a run belongs to that run alone, whatever trace it carries.
+    let belongs = |d: &Value| d[by].as_str() == Some(id) && (by == "run" || !d["run"].as_str().is_some_and(name_ok));
+    rows.retain(|r| belongs(&r.detail));
+    let uncounted = rows.len() as i64 > COUNTED;
+    rows.truncate(COUNTED as usize);
     // A trace that no record says the agent started is one call that the gateway gave a trace to.
     let is_run = by == "run" || rows.iter().any(|r| r.detail["parent"].is_string());
     let (Some(first), Some(last), true) = (rows.first().map(|r| r.at.clone()), rows.last().map(|r| r.at.clone()), is_run) else {
         return Err(Fail(StatusCode::NOT_FOUND, "No such run.".into()));
     };
+    // The numbers are of the whole run. The steps are its first ones.
     let mut sums = Sums::default();
     rows.iter().for_each(|r| sums.add(r));
+    let calls = rows.len();
+    let truncated = calls > STEPS;
+    rows.truncate(STEPS);
+    let shown_to = if truncated { rows.last().map_or(last.clone(), |r| r.at.clone()) } else { String::new() };
     // A decision can come after the run's last call, when the agent gave up or was refused.
     let decisions = app.db.run_decisions(&first, &like).await?;
-    rows.extend(
-        decisions.into_iter().filter(|r| r.detail[by].as_str() == Some(id) && r.detail["caller"].as_str() == Some(q.caller.as_str())),
-    );
+    rows.extend(decisions.into_iter().filter(|r| belongs(&r.detail) && r.detail["caller"].as_str() == Some(q.caller.as_str())));
     let stops = app.db.run_stops(&first, &last).await?;
     rows.extend(stops.into_iter().filter(|r| concerns(r, &q.caller)));
+    // Of a run that is cut short, nothing is shown that happened after its last step here.
+    rows.retain(|r| shown_to.is_empty() || r.at <= shown_to);
     rows.sort_by(|a, b| (&a.at, &a.chain, a.seq).cmp(&(&b.at, &b.chain, b.seq)));
     let steps: Vec<Value> = rows.iter().filter_map(step).collect();
     let replicas: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.chain.as_str()).collect();
-    Ok(Json(
-        json!({ "caller": q.caller, "by": by, "id": id, "first": first, "last": rows.last().map(|r| r.at.clone()), "totals": sums.json(),
-                    "replicas": replicas.len(), "truncated": truncated, "steps": steps }),
-    ))
+    Ok(Json(json!({ "caller": q.caller, "by": by, "id": id, "first": first, "last": last, "totals": sums.json(), "calls": calls,
+                    "replicas": replicas.len(), "truncated": truncated, "uncounted": uncounted, "steps": steps })))
 }
 
 #[derive(Deserialize)]

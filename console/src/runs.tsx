@@ -52,7 +52,9 @@ interface Step {
 
 interface Run extends RunRow {
   replicas: number;
+  calls: number;
   truncated: boolean;
+  uncounted: boolean;
   steps: Step[];
 }
 
@@ -151,7 +153,7 @@ function List() {
                     <td className="n">{num(r.totals.models)}</td>
                     <td className="n">{r.totals.models ? num(r.totals.input_tokens + r.totals.output_tokens) : ""}</td>
                     <td className="n">{r.totals.cost_micro ? money(r.totals.cost_micro) : ""}</td>
-                    <td>
+                    <td className="wide">
                       <Numbers t={r.totals} />
                     </td>
                   </tr>
@@ -271,15 +273,16 @@ function Steps({ steps, start }: { steps: Step[]; start?: string }) {
             return (
               // Steps have no id of their own, and the list is never reordered.
               <tr key={i}>
-                <td className="nowrap" title={clock(s.at)}>
+                <td className="nowrap">
                   {start ? `+${lasted(new Date(s.at).getTime() - zero)}` : clock(s.at)}
+                  {start && <small>{new Date(s.at).toLocaleTimeString()}</small>}
                 </td>
                 <td className="step">
                   <small>{w.kind}</small> {w.name}
                 </td>
                 <td>{w.about}</td>
                 <td>{effect && <Badge tone={effect === "read" ? "plain" : effect === "irreversible" || effect === "destructive" ? "bad" : "warn"}>{effect}</Badge>}</td>
-                <td>{(s.type === "tool" || s.type === "model") && <Badge tone={tone(s.outcome)}>{s.outcome.replaceAll("_", " ")}</Badge>}</td>
+                <td className="wide">{(s.type === "tool" || s.type === "model") && <Badge tone={tone(s.outcome)}>{s.outcome.replaceAll("_", " ")}</Badge>}</td>
                 <td className="n nowrap">{s.ms === undefined ? "" : lasted(s.ms)}</td>
                 <td className="n nowrap">
                   {s.type === "model" && s.input_tokens !== undefined ? `${num(s.input_tokens)} in, ${num(s.output_tokens ?? 0)} out${s.estimated ? ", estimated" : ""}` : ""}
@@ -343,10 +346,11 @@ function One({ caller, by, id }: { caller: string; by: string; id: string }) {
       </div>
       {r.truncated && (
         <p className="notice" role="status">
-          This run has more steps than one page holds. The first {num(r.steps.length)} are here.
+          This run has {r.uncounted ? "more than " : ""}
+          {num(r.calls)} calls. The numbers above are of {r.uncounted ? "those" : "all of them"}, and the steps below are the first {num(2000)} calls with what happened between them.
         </p>
       )}
-      <Panel title="In order" note={r.replicas > 1 ? `Recorded by ${r.replicas} replicas and put in order by time. Hover over a time for the clock.` : "Hover over a time for the clock."}>
+      <Panel title="In order" note={r.replicas > 1 ? `Recorded by ${r.replicas} replicas and put in order by the time each step ended.` : "By the time each step ended, counted from the first."}>
         <Steps steps={r.steps} start={r.first} />
       </Panel>
     </Page>
