@@ -128,7 +128,7 @@ For `basic`, the secret is `user:password`.
 {"mode": "token_exchange", "token_url": "https://...", "client_id": "...", "issuer": "https://...", "audience": "...", "scope": "..."}
 ```
 
-`issuer` may be left out where the gateway trusts one issuer, and `audience` and `scope` may be empty. A service shows it as `identity`, and a revision shows it under `credential.identity`, where it is part of what an approval names. A record of a call on such a service has `detail.identity`: `mode`, `issuer` and `subject` of the caller, and `upstream_subject`, which is the subject of the token the API was sent where that token says one. No token is in any record.
+`issuer` may be left out where the gateway trusts one issuer, and `audience` and `scope` may be empty. `token_url` may be left out too, and the `token_endpoint` that the issuer publishes is then used. It has to start with `https://` unless it is inside the networks of `KRONBORG_EGRESS_ALLOW`, and it is refused (400) where it has the host and port of the service's API. A service shows it as `identity`, and a revision shows it under `credential.identity`, where it is part of what an approval names. Beside it, `credential.tokens_sent_to` says where every caller's sign-in token goes: `address`, `published` (true where the issuer's address is used) and `encrypted`. A record of a call on such a service has `detail.identity`: `mode`, `issuer` and `subject` of the caller, and `upstream_subject`, which is the subject of the token the API was sent where that token says one. No token is in any record.
 
 **Overrides** of a revision, by tool name:
 

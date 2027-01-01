@@ -171,6 +171,12 @@ export interface Revision extends Omit<RevisionRow, "tools"> {
     auth: Auth;
     /** Set where the API sees each caller as themselves. */
     identity?: Identity;
+    /**
+     * Where every caller's sign-in token is sent, for token exchange: the address in use, whether it is the one the
+     * issuer publishes (none is written), and whether the way there is encrypted. The address is null while the
+     * issuer's metadata cannot be read.
+     */
+    tokens_sent_to?: { address: string | null; published: boolean; encrypted: boolean | null };
     /** The host the secret is bound to. */
     origin: string | null;
     /** Who last stored or removed it. Nobody is named where 0.1 did. */
