@@ -155,6 +155,9 @@ struct DeskKnows {
     crossed: u32,
     /// The text of the tool that closes a ticket.
     description: String,
+    /// The server also has a tool that reopens a ticket, with this text, and one that it marks
+    /// destructive itself. Empty: it has neither.
+    reopens: String,
     /// Tool calls that ran, and who listed the tools: each with the account the server saw.
     calls: Vec<(String, String)>,
     listed: Vec<String>,
@@ -375,6 +378,12 @@ async fn desk_mcp(State(d): State<Desk>, h: HeaderMap, b: Bytes) -> Response {
         "tools/list" => {
             k.listed.push(account.clone());
             let mut tools = vec![tool("whoami", "Says which account the server sees.", true), tool("close_ticket", &k.description, false)];
+            if !k.reopens.is_empty() {
+                tools.push(tool("reopen_ticket", &k.reopens, false));
+                let mut wipe = tool("wipe_ticket", "Takes a ticket away for good.", false);
+                wipe["annotations"]["destructiveHint"] = true.into();
+                tools.push(wipe);
+            }
             // Only a chief's account is shown this one.
             if account.starts_with("chief") {
                 tools.push(tool("purge_queue", "Empties a queue.", false));
@@ -2351,4 +2360,287 @@ async fn whoever_connected_the_reading_account_does_not_approve_what_is_read_wit
     let (at, body) = approve(&rev);
     assert_eq!(dana.change(&g, "POST", &format!("/api{at}"), body.clone()).await.status, 403);
     g.api_as(&rita, "POST", &at, body).await.ok();
+}
+
+// ---------- What a reviewer declares about a vendor's tool ----------
+
+/// Desk with a tool that reopens a ticket and one it marks destructive, live behind the server
+/// "ops" with these settings, and alice connected as `a-1`. Returns the service's id, alice's
+/// token, and the tokens of the reviewer rae and the approver ann.
+async fn desk_that_reopens(g: &Gateway, c: &Company, d: &Desk, server: Value) -> (String, String, String, String) {
+    d.set(|k| k.reopens = "Reopens a closed ticket.".into());
+    let (svc, ..) = ready(g, c, d, "reader-1", server).await;
+    let (rae, ann) = (g.operator("rae", &["reviewer"]).await, g.operator("ann", &["approver"]).await);
+    connected(g, c, d, "alice", "a-1").await;
+    (svc, c.caller(g, "alice"), rae, ann)
+}
+
+/// A copy of what is live, waiting for review, in which the reviewer with `token` declares this.
+/// Returns the revision's id and what the gateway answered to the declaration.
+async fn declare(g: &Gateway, svc: &str, token: &str, declared: Value) -> (String, Reply) {
+    let page = service(g, svc).await;
+    let pending = match page["pending"]["id"].as_str() {
+        Some(id) => id.to_string(),
+        None => g.api("POST", &format!("/services/{svc}/edit"), json!({})).await.ok()["revision"].as_str().unwrap().to_string(),
+    };
+    let said = g.api_as(token, "PATCH", &format!("/revisions/{pending}"), json!({ "declared": declared })).await;
+    (pending, said)
+}
+
+/// Approves a revision as the reviewer "second", who had no hand in it.
+async fn approved_by_second(g: &Gateway, revision: &str) {
+    let second = g.operator(&fresh("second"), &["reviewer"]).await;
+    let shown = g.api("GET", &format!("/revisions/{revision}"), Value::Null).await.ok();
+    g.api_as(&second, "POST", &format!("/revisions/{revision}/approve"), json!({ "content_hash": shown["content_hash"] })).await.ok();
+}
+
+fn shown_tool<'a>(revision: &'a Value, name: &str) -> &'a Value {
+    revision["effective"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{revision}"))
+}
+
+/// What the approver is told about the call that waits.
+async fn told(g: &Gateway, ann: &str, r: &Value) -> Value {
+    assert_eq!(r["structuredContent"]["status"], "waiting_for_approval", "{r}");
+    let id = r["structuredContent"]["approval_id"].as_str().unwrap();
+    g.api_as(ann, "GET", &format!("/approvals/{id}"), Value::Null).await.ok()["effect"].clone()
+}
+
+const WHOSE: &str = "Declared by the reviewer, not by the vendor: rae.";
+
+#[tokio::test]
+async fn an_approver_reads_what_the_reviewer_declared_and_whose_word_it_is() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let held = json!({ "confirm_by": "inbox", "confirm_at": "write", "approval_wait_seconds": 0, "keep_for_undo": true,
+        "access": [{ "subject": "authenticated", "max_risk": "destructive" }] });
+    let (svc, alice, rae, ann) = desk_that_reopens(&g, &c, &d, held).await;
+
+    // Without a declaration the approver is told that nobody said it.
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await;
+    let before = told(&g, &ann, &r).await;
+    assert_eq!(before, json!({ "class": null, "text": "The API does not say whether this can be undone." }));
+
+    // What cannot be declared.
+    let (pending, _) = declare(&g, &svc, &rae, json!({})).await;
+    for (what, declared) in [
+        ("an undo for something that changes nothing", json!({ "close_ticket": { "class": "read", "undo": "reopen_ticket" } })),
+        ("a time for something that cannot be undone", json!({ "close_ticket": { "class": "irreversible", "within": "P1D" } })),
+        ("a time with no tool", json!({ "close_ticket": { "class": "reversible", "within": "P1D" } })),
+        ("a time that is none", json!({ "close_ticket": { "class": "reversible", "undo": "reopen_ticket", "within": "a week" } })),
+        ("itself as its undo", json!({ "close_ticket": { "class": "reversible", "undo": "close_ticket" } })),
+        ("an undo that is no tool of the server", json!({ "close_ticket": { "class": "reversible", "undo": "restore_ticket" } })),
+        ("a tool that is not there", json!({ "archive_ticket": { "class": "read" } })),
+        ("a class that is none", json!({ "close_ticket": { "class": "harmless" } })),
+        ("free text", json!({ "close_ticket": { "class": "read", "note": "trust me" } })),
+    ] {
+        let said = declare(&g, &svc, &rae, declared).await.1;
+        assert!(matches!(said.status, 400 | 422), "{what}: {} {}", said.status, said.body);
+    }
+    assert!(g.api("GET", &format!("/revisions/{pending}"), Value::Null).await.ok()["declared"].is_null(), "nothing was stored");
+    // An agent's key and an approver declare nothing.
+    assert_eq!(declare(&g, &svc, &ann, json!({ "close_ticket": { "class": "read" } })).await.1.status, 403);
+
+    // Only a reviewer declares: a publisher can change other things in a revision, and not this.
+    let pat = g.operator("pat", &["publisher"]).await;
+    assert_eq!(declare(&g, &svc, &pat, json!({ "close_ticket": { "class": "read" } })).await.1.status, 403);
+
+    let declared = json!({ "close_ticket": { "class": "reversible", "undo": "reopen_ticket", "within": "P2D" },
+                           "wipe_ticket": { "class": "read" }, "whoami": { "class": "read" }, "reopen_ticket": { "class": "compensable" } });
+    let (pending, said) = declare(&g, &svc, &rae, declared).await;
+    let shown = said.ok();
+    let close = shown_tool(&shown, "close_ticket");
+    assert_eq!(close["reviewer_declared"]["by"], "operator:rae", "{close}");
+    assert_eq!(
+        (close["reviewer_declared"]["class"].as_str(), close["reviewer_declared"]["undo"].as_str()),
+        (Some("reversible"), Some("reopen_ticket"))
+    );
+    // "Changes nothing" lowers a tool that the gateway rated as writing, and leaves one that the vendor marks destructive where it was.
+    assert_eq!(
+        (shown_tool(&shown, "whoami")["risk"].as_str(), shown_tool(&shown, "wipe_ticket")["risk"].as_str()),
+        (Some("read"), Some("destructive"))
+    );
+    // The record of the change names class and undo, and nothing else about it.
+    let edit = &records_of(&g, "revision.edit").await[0];
+    assert_eq!(
+        edit["detail"]["declared"]["close_ticket"],
+        json!({ "class": "reversible", "undo": "reopen_ticket", "within": "P2D" }),
+        "{edit}"
+    );
+    // Until somebody approves it, nothing of it is in force.
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!(told(&g, &ann, &r).await, before);
+    approved_by_second(&g, &pending).await;
+
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "8" })).await;
+    let now = told(&g, &ann, &r).await;
+    assert_eq!(now, json!({ "class": "reversible", "text": format!("Can be undone with desk_reopen_ticket for 2 days. {WHOSE}") }));
+    // With no tool named it can be made good at the vendor and not from here, and that is what the approver reads.
+    let r = g.call(&alice, "desk_reopen_ticket", json!({ "id": "8" })).await;
+    let elsewhere = told(&g, &ann, &r).await;
+    assert_eq!(
+        elsewhere,
+        json!({ "class": "compensable", "text": format!("Can be made good, but not through the gateway, and a trace remains. {WHOSE}") })
+    );
+    // A tool that the vendor marks destructive still waits for a person, whatever was declared, and says whose word that was.
+    let r = g.call(&alice, "desk_wipe_ticket", json!({ "id": "8" })).await;
+    assert_eq!(told(&g, &ann, &r).await, json!({ "class": "read", "text": format!("Changes nothing. {WHOSE}") }));
+    let listed = g.rpc(&alice, "tools/list", json!({})).await.ok();
+    let of = |name: &str| listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).cloned().unwrap_or_default();
+    let wipe = of("desk_wipe_ticket");
+    assert_eq!((&wipe["annotations"]["readOnlyHint"], &wipe["annotations"]["destructiveHint"]), (&json!(false), &json!(true)), "{wipe}");
+    // A client is told the class, the undo and whose word it is, and nothing that only a definition could say.
+    let meta = of("desk_close_ticket")["_meta"].as_object().and_then(|m| m.values().next().cloned()).unwrap_or_default();
+    assert_eq!(
+        meta,
+        json!({ "class": "reversible", "declaredBy": "reviewer", "undo": { "by": "restore", "tool": "desk_reopen_ticket", "within": "P2D" } })
+    );
+    // whoami now only reads, so it runs without anybody being asked.
+    assert_eq!(g.call(&alice, "desk_whoami", json!({})).await["structuredContent"]["account"], "a-1");
+
+    // The approved call runs, and an approver can take it back: once, and with the caller's account.
+    let request = r_id(&g.call(&alice, "desk_close_ticket", json!({ "id": "8" })).await);
+    g.api_as(&ann, "POST", &format!("/approvals/{request}/approve"), json!({ "note": "" })).await.ok();
+    let ran = g.call(&alice, "desk_close_ticket", json!({ "id": "8" })).await;
+    assert_eq!(ran["structuredContent"]["account"], "a-1", "{ran}");
+    let calls = g.audit("kind=call&outcome=ok&limit=5").await;
+    let call = calls.iter().find(|r| r["action"] == "desk_close_ticket").unwrap_or_else(|| panic!("{calls:?}"));
+    assert_eq!(
+        (call["detail"]["effect"].as_str(), call["detail"]["effect_declared_by"].as_str()),
+        (Some("reversible"), Some("operator:rae")),
+        "{call}"
+    );
+    let id = call["detail"]["undo"]["id"].as_str().expect("the call is kept for undo").to_string();
+    let page = g.api_as(&ann, "GET", &format!("/undo/{id}"), Value::Null).await.ok();
+    assert_eq!(
+        (page["offered"].as_bool(), page["undo"]["tool"].as_str(), page["undo"]["as_caller"].as_bool()),
+        (Some(true), Some("desk_reopen_ticket"), Some(true)),
+        "{page}"
+    );
+    assert_eq!(page["undo"]["declared_by"], WHOSE, "{page}");
+    let (run, press) = (format!("/undo/{id}/run"), json!({ "digest": page["digest"] }));
+    assert_eq!(g.api_as(&ann, "POST", &run, press.clone()).await.ok()["outcome"], "ok");
+    assert_eq!(g.api_as(&ann, "POST", &run, press).await.status, 409);
+    let reopened: Vec<_> = d.calls().into_iter().filter(|(tool, _)| tool == "reopen_ticket").collect();
+    assert_eq!(reopened, vec![("reopen_ticket".to_string(), "a-1".to_string())], "once, as the caller");
+}
+
+fn r_id(r: &Value) -> String {
+    r["structuredContent"]["approval_id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()
+}
+
+#[tokio::test]
+async fn a_declaration_holds_for_the_texts_it_was_made_for() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, alice, rae, ann) = desk_that_reopens(&g, &c, &d, json!({ "keep_for_undo": true })).await;
+    let reversible = json!({ "close_ticket": { "class": "reversible", "undo": "reopen_ticket" } });
+    let (pending, said) = declare(&g, &svc, &rae, reversible.clone()).await;
+    said.ok();
+    approved_by_second(&g, &pending).await;
+    let kept = |ticket: &'static str| {
+        let (g, alice) = (&g, &alice);
+        async move {
+            assert_eq!(g.call(alice, "desk_close_ticket", json!({ "id": ticket })).await["isError"], false);
+            g.audit("kind=call&outcome=ok&limit=1").await[0]["detail"]["undo"]["id"].as_str().map(String::from)
+        }
+    };
+    let offered = |id: String| {
+        let (g, ann) = (&g, &ann);
+        async move { g.api_as(ann, "GET", &format!("/undo/{id}"), Value::Null).await.ok()["offered"].clone() }
+    };
+    let first = kept("1").await.expect("kept for undo");
+    assert_eq!(offered(first.clone()).await, true);
+
+    // The vendor changes what the undoing tool says about itself. A reviewer takes the new text as it comes.
+    d.set(|k| k.reopens = "Reopens a ticket and everything under it.".into());
+    assert_eq!(g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok()["result"], "changed");
+    let waiting = service(&g, &svc).await["pending"]["id"].as_str().unwrap().to_string();
+    let shown = g.api("GET", &format!("/revisions/{waiting}"), Value::Null).await.ok();
+    let close = shown_tool(&shown, "close_ticket");
+    assert!(close["reviewer_declared"].is_null(), "the new revision holds no declaration: {close}");
+    assert_eq!(
+        (close["reviewer_declared_before"]["class"].as_str(), close["reviewer_declared_before"]["by"].as_str()),
+        (Some("reversible"), Some("operator:rae")),
+        "{close}"
+    );
+    approved_by_second(&g, &waiting).await;
+
+    // No undo for the call from before, and none is kept for a new one.
+    assert_eq!(offered(first.clone()).await, false);
+    assert_eq!(kept("2").await, None);
+    let listed = g.rpc(&alice, "tools/list", json!({})).await.ok();
+    assert!(!listed["result"]["tools"].to_string().contains("declaredBy"), "{listed}");
+
+    // The reviewer declares it again, for the text as it is now.
+    let (pending, said) = declare(&g, &svc, &rae, reversible).await;
+    assert!(shown_tool(&said.ok(), "close_ticket")["reviewer_declared_before"].is_null());
+    approved_by_second(&g, &pending).await;
+    let third = kept("3").await.expect("kept again");
+    assert_eq!(offered(third.clone()).await, true);
+
+    // The same when the vendor changes the text of the tool itself.
+    d.set(|k| k.description = "Closes a ticket and every ticket linked to it.".into());
+    assert_eq!(g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok()["result"], "changed");
+    let waiting = service(&g, &svc).await["pending"]["id"].as_str().unwrap().to_string();
+    let shown = g.api("GET", &format!("/revisions/{waiting}"), Value::Null).await.ok();
+    let close = shown_tool(&shown, "close_ticket");
+    assert!(close["reviewer_declared"].is_null() && close["reviewer_declared_before"]["class"] == "reversible", "{close}");
+    assert_eq!(close["risk"], "write", "rated as the gateway rates it, not as was declared for another text: {close}");
+    approved_by_second(&g, &waiting).await;
+    assert_eq!(offered(third).await, false);
+    assert_eq!(kept("4").await, None);
+}
+
+#[tokio::test]
+async fn who_declared_cannot_approve_where_it_takes_two() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &["--two-person-review"]).await;
+    let (svc, _, rae, _) = desk_that_reopens(&g, &c, &d, json!({})).await;
+    // What another reviewer had on the page before she declared anything.
+    let (pending, _) = declare(&g, &svc, &rae, json!({})).await;
+    let seen_before = g.api("GET", &format!("/revisions/{pending}"), Value::Null).await.ok()["content_hash"].clone();
+    let (pending, said) = declare(&g, &svc, &rae, json!({ "close_ticket": { "class": "irreversible" } })).await;
+    let shown = said.ok();
+    let other = g.operator("olga", &["reviewer"]).await;
+    let stale = g.api_as(&other, "POST", &format!("/revisions/{pending}/approve"), json!({ "content_hash": seen_before })).await;
+    assert_eq!(stale.status, 409, "an approval of the page without the declaration does not cover it: {}", stale.body);
+    assert_eq!(shown_tool(&shown, "close_ticket")["risk"], "destructive", "what cannot be undone is rated as that");
+    let approve = json!({ "content_hash": shown["content_hash"] });
+    assert_eq!(g.api_as(&rae, "POST", &format!("/revisions/{pending}/approve"), approve).await.status, 403, "the one who declared");
+    // Taking the declaration away again does not make her a stranger to the revision.
+    let shown = g.api_as(&rae, "PATCH", &format!("/revisions/{pending}"), json!({ "declared": { "close_ticket": null } })).await.ok();
+    assert!(shown_tool(&shown, "close_ticket")["reviewer_declared"].is_null());
+    let approve = json!({ "content_hash": shown["content_hash"] });
+    assert_eq!(g.api_as(&rae, "POST", &format!("/revisions/{pending}/approve"), approve.clone()).await.status, 403);
+    g.api_as(&other, "POST", &format!("/revisions/{pending}/approve"), approve).await.ok();
+}
+
+#[tokio::test]
+async fn a_declared_undo_counts_only_where_the_caller_can_reach_the_tool() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    // Nobody on this server is given the tool that reopens.
+    let held = json!({ "confirm_by": "inbox", "confirm_at": "write", "approval_wait_seconds": 0, "keep_for_undo": true,
+        "access": [{ "subject": "authenticated", "max_risk": "destructive", "tools": ["desk_close_ticket", "desk_whoami"] }] });
+    let (svc, alice, rae, ann) = desk_that_reopens(&g, &c, &d, held).await;
+    let (pending, said) = declare(&g, &svc, &rae, json!({ "close_ticket": { "class": "reversible", "undo": "reopen_ticket" } })).await;
+    said.ok();
+    approved_by_second(&g, &pending).await;
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await;
+    let effect = told(&g, &ann, &r).await;
+    assert_eq!(effect["class"], "irreversible", "{effect}");
+    assert_eq!(
+        effect["text"],
+        format!("The tool named as its undo is not within reach on this server, so treat it as something that cannot be undone. {WHOSE}")
+    );
+    let listed = g.rpc(&alice, "tools/list", json!({})).await.ok();
+    let close =
+        listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "desk_close_ticket").cloned().unwrap_or_default();
+    assert_eq!(close["annotations"]["destructiveHint"], true, "{close}");
+    assert!(close["_meta"].to_string().contains("irreversible") && !close["_meta"].to_string().contains("undo"), "{close}");
+    // The approved call runs and nothing is kept for an undo.
+    g.api_as(&ann, "POST", &format!("/approvals/{}/approve", r_id(&r)), json!({ "note": "" })).await.ok();
+    assert_eq!(g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await["isError"], false);
+    let calls = g.audit("kind=call&outcome=ok&limit=1").await;
+    assert!(calls[0]["detail"]["undo"].is_null(), "{}", calls[0]);
 }

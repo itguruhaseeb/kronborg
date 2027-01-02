@@ -141,6 +141,9 @@ fn binding(app: &App, server: &LiveServer, caller: &Caller, tool: &Exposed, args
 
 /// What the call does and whether it can be undone, for a person who has to decide about it.
 pub fn effect_text(tool: &Exposed) -> (Option<&'static str>, String) {
+    if let Some(d) = &tool.tool.declared {
+        return declared_text(tool, d);
+    }
     let Some(e) = tool.tool.effect_in_force() else {
         // What an API says about itself counts once a reviewer has accepted it.
         let text = match tool.tool.effect {
@@ -175,6 +178,38 @@ pub fn effect_text(tool: &Exposed) -> (Option<&'static str>, String) {
         _ => text.push_str(" It can act on many items at once."),
     }
     (Some(e.class().as_str()), text)
+}
+
+/// Whose word a reviewer's declaration is. Wherever one is shown, this goes with it.
+pub fn declared_by(by: &str) -> String {
+    // The name without the word that says how the person signed in, as the console shows names.
+    let name = by.strip_prefix("operator:").or(by.strip_prefix("user:")).unwrap_or(by);
+    format!("Declared by the reviewer, not by the vendor: {}.", crate::show::label(name))
+}
+
+/// The same for a tool of an upstream MCP server, where a reviewer at the gateway declared it.
+/// The reviewer named a class and nothing else, so nothing else is said.
+fn declared_text(tool: &Exposed, d: &kronborg_compiler::Declared) -> (Option<&'static str>, String) {
+    let on_server = tool.listing.pointer(&format!("/_meta/{}/undo/tool", effect::META_KEY.replace('/', "~1"))).and_then(Value::as_str);
+    let undo = tool.tool.effect.as_ref().and_then(|e| e.undo.as_ref());
+    let within = undo.and_then(|u| u.within.as_deref()).map(|w| format!(" for {}", effect::spoken(w))).unwrap_or_default();
+    let (class, text) = match (d.class, on_server, tool.tool.effect.as_ref()) {
+        (Class::Read, ..) => (Class::Read, "Changes nothing.".to_string()),
+        (Class::Irreversible, ..) => (Class::Irreversible, "Cannot be undone.".to_string()),
+        (Class::Reversible, Some(with), _) => (Class::Reversible, format!("Can be undone with {with}{within}.")),
+        (Class::Compensable, Some(with), _) => (Class::Compensable, format!("Can be made good with {with}{within}, but a trace remains.")),
+        // No tool was named: it can be undone, but at the vendor and not from here.
+        (Class::Reversible, None, None) => (Class::Reversible, "Can be undone, but not through the gateway.".to_string()),
+        (Class::Compensable, None, None) => {
+            (Class::Compensable, "Can be made good, but not through the gateway, and a trace remains.".to_string())
+        }
+        // A tool was named and is not within reach on this server.
+        (_, None, Some(_)) => (
+            Class::Irreversible,
+            "The tool named as its undo is not within reach on this server, so treat it as something that cannot be undone.".to_string(),
+        ),
+    };
+    (Some(class.as_str()), format!("{text} {}", declared_by(&d.by)))
 }
 
 /// A call that may run: an approver said yes to exactly this call, and that yes is now used up.

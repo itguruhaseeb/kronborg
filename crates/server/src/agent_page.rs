@@ -49,7 +49,8 @@ async fn uses(State(app): State<App>, op: Operator, Path(id): Path<String>) -> R
                 let grant = s.grant(&caller, &t.name, t.tool.risk);
                 // Whether the gateway asks for confirmation before this tool runs for this agent.
                 let asks = s.server.confirm_at.is_some_and(|c| t.tool.risk >= c) && !grant.is_some_and(|g| g.skip_confirmation);
-                json!({ "name": t.name, "title": t.tool.title, "risk": t.tool.risk.as_str(), "effect": t.tool.effect_in_force().map(|e| e.class().as_str()),
+                json!({ "name": t.name, "title": t.tool.title, "risk": t.tool.risk.as_str(), "effect": t.tool.effect_in_force().map(|e| e.class().as_str()).or(t.tool.declared.as_ref().map(|d| d.class.as_str())),
+                        "effect_declared_by": t.tool.declared.as_ref().map(|d| &d.by),
                         "service": t.service.service.slug, "asks_first": asks })
             })
             .collect();

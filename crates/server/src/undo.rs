@@ -62,6 +62,9 @@ struct Kept {
     by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     within: Option<String>,
+    /// The reviewer who declared this undo, where the tool is a vendor's and says nothing itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declared_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,6 +199,7 @@ pub async fn keep(
         undo_tool,
         by: kind(by).into(),
         within,
+        declared_by: tool.tool.declared.as_ref().map(|d| d.by.clone()),
         run: run.filter(|(by, _)| *by == "run").map(|(_, id)| id.to_string()),
         trace: run.filter(|(by, _)| *by == "trace").map(|(_, id)| id.to_string()),
         argument_names: args.keys().cloned().collect(),
@@ -489,7 +493,8 @@ async fn view(app: &App, row: &UndoRow, whole: bool) -> Result<Value, ApiError> 
         "agent": agent.map(|c| json!({ "id": c.id, "slug": c.slug, "name": c.name })),
         "server": doc.server, "service": doc.service, "tool": doc.tool, "title": show::label(&doc.title),
         "run": doc.run, "trace": doc.trace, "argument_names": doc.argument_names,
-        "undo": { "tool": doc.undo_tool, "by": doc.by, "within": doc.within.as_deref().map(effect::spoken) },
+        "undo": { "tool": doc.undo_tool, "by": doc.by, "within": doc.within.as_deref().map(effect::spoken),
+                  "declared_by": doc.declared_by.as_deref().map(crate::approvals::declared_by) },
         "last": doc.last, "tries": doc.tries, "offered": false,
     });
     let why_not = match st {

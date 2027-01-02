@@ -1,4 +1,4 @@
-use crate::effect::{Effect, Hints};
+use crate::effect::{Class, Effect, Hints};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -96,6 +96,15 @@ pub enum Binding {
     },
 }
 
+/// A reviewer's word on whether a tool's effect can be undone. It is the reviewer's, not the
+/// vendor's, and says so wherever it is shown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Declared {
+    pub class: Class,
+    /// The reviewer, as the gateway names them.
+    pub by: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tool {
     pub name: String,
@@ -117,6 +126,11 @@ pub struct Tool {
     /// What the definition declares the operation does (`x-effect`). A claim: see [`Tool::effect_in_force`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<Effect>,
+    /// What a reviewer at the gateway declared about a tool whose definition says nothing: a tool of
+    /// an upstream MCP server, for which the protocol has no field. Never read from a definition.
+    /// The gateway sets it on the tool as agents see it, from the approved revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared: Option<Declared>,
     /// 0 to 100. How usable the definition is for a model.
     pub quality: u8,
     /// Rough context cost: bytes of the model-visible definition divided by four.
@@ -137,6 +151,11 @@ impl Tool {
             "input": self.input_schema, "output": self.output_schema,
             "risk": self.risk, "idempotent": self.idempotent, "binding": self.binding, "effect": self.effect,
         });
+        // Only where there is one, so that every other tool keeps the hash it had.
+        let mut pinned = pinned;
+        if let Some(d) = &self.declared {
+            pinned["declared"] = json!(d);
+        }
         self.hash = hex(&Sha256::digest(canonical(&pinned).as_bytes()));
     }
 
@@ -145,16 +164,28 @@ impl Tool {
     /// A declaration that asks for more caution than the method implies takes hold at once.
     /// One that asks for less stays a claim until a reviewer sets the risk it implies.
     pub fn effect_in_force(&self) -> Option<&Effect> {
-        self.effect.as_ref().filter(|e| e.risk() == self.risk)
+        // A reviewer's declaration is in force by being approved. The risk can stand above it:
+        // a tool rated destructive keeps that rating whatever is declared.
+        self.effect.as_ref().filter(|e| self.declared.is_some() || e.risk() == self.risk)
     }
 
     pub fn hints(&self) -> Hints {
-        self.effect_in_force().map(Effect::hints).unwrap_or(Hints {
+        let by_risk = Hints {
             read_only: self.risk == Risk::Read,
             destructive: self.risk == Risk::Destructive,
             idempotent: self.idempotent,
             open_world: true,
-        })
+        };
+        match (self.effect_in_force(), &self.declared) {
+            (Some(e), None) => e.hints(),
+            // A reviewer's declaration says less than a definition does, and the risk can stand
+            // above it. The hints say nothing more lenient than the risk.
+            (Some(e), Some(_)) => {
+                let h = e.hints();
+                Hints { read_only: h.read_only && by_risk.read_only, destructive: h.destructive || by_risk.destructive, ..by_risk }
+            }
+            (None, _) => by_risk,
+        }
     }
 
     pub fn annotations(&self) -> Value {

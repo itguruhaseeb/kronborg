@@ -44,7 +44,7 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `POST /api/services/{id}/reject-reading-account` | admin | `{"mark"}` turns the account that was signed in to down. Nothing was read with it, and its tokens are handed back to the server's sign-in service, unless that account is still connected at the service ([why](upstream-identity.md#when-a-connection-ends)). 409 where no sign-in waits under that mark |
 | `GET /api/revisions` | any | Lists revisions waiting for review |
 | `GET /api/revisions/{id}` | any | Tools, findings, comparison, the service's `credential` as a reviewer sees it, and `content_hash` |
-| `PATCH /api/revisions/{id}` | publisher or reviewer | Changes `overrides` of a pending revision |
+| `PATCH /api/revisions/{id}` | publisher or reviewer | Changes `overrides` of a pending revision. With `declared`, reviewer: [what a reviewer declares](governance.md#what-a-reviewer-declares-for-a-vendors-tool) for tools of an upstream MCP server, such as `{"declared": {"close_ticket": {"class": "reversible", "undo": "reopen_ticket", "within": "P7D"}}}`; `null` for a tool takes it away |
 | `POST /api/revisions/{id}/approve` | reviewer | Publishes it. Needs the `content_hash` that was read. 409 if the revision or the service's credential changed since, and 409 without `same_machine_seen` where the review [warns](#shapes) that the token address leads to the API's own machine |
 | `POST /api/revisions/{id}/reject` | reviewer | Rejects it |
 | `GET /api/servers`, `GET /api/servers/{id}` | any | MCP servers |

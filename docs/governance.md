@@ -92,6 +92,22 @@ Two parts of a declaration depend on the server that publishes the tool:
 
 `kronborg lint` prints the declared class next to the risk, with an asterisk on claims that are waiting.
 
+
+### What a reviewer declares for a vendor's tool
+
+A tool of an upstream MCP server comes with no declaration: the protocol has no field in which a vendor could say whether a call can be undone. So an approver reads "The API does not say whether this can be undone.", and there is no [undo](#undo) for such a tool.
+
+A reviewer can say it in the vendor's place. On the review page, each tool of an upstream MCP server has **Whether it can be undone**, with four choices: it changes nothing, it can be undone, it can be made good with a trace remaining, or it cannot be undone. For the middle two the reviewer can name the tool of the same server that undoes it, and for how long. For an HTTP API there is no such choice: its publisher adds `x-effect` to the definition.
+
+- **It is shown as what it is.** On the review page, in the approver's inbox, on the run page and on the undo page it reads "Declared by the reviewer, not by the vendor", with the reviewer's name. Agents are told the class and the undo tool with `declaredBy: reviewer`. Nothing checks it against what the vendor's server does.
+- **It is approved with the revision.** Declaring takes the `reviewer` role and a waiting revision. Nothing of it is in force until the revision is approved, and with two-person review whoever declared cannot approve it. The audit record of the change names the class and the undo tool.
+- **It sets the risk** as an accepted declaration of an API would: "changes nothing" makes the tool `read`, "cannot be undone" makes it `destructive`, the other two `write`. There is one exception. A tool that the gateway rated `destructive`, which it does for every tool that the vendor marks destructive and for names such as "delete", keeps that risk whatever is declared. So it still waits for a person where the server asks one at that risk. A reviewer who wants it lower sets the risk by hand, as before.
+- **It holds for the texts it was made for.** When the vendor changes the text of the tool, or of the tool named as its undo, or that tool is gone, the new revision holds no declaration. The reviewer is shown what was declared before and can declare it again. Until then calls of the tool cannot be undone from here, also those made before the change.
+- **Undo works as for an API**, under every rule [below](#undo): the tool that undoes has to be within the caller's reach on the same server, an approver presses once, and on a service where each person uses their own account it goes out with the account of the person who made the call.
+- **With no tool named**, "can be undone" says that it can be undone at the vendor, not from the gateway. The approver reads that, and no undo is offered.
+
+A gateway of version 0.2 that runs on the same database, during an upgrade or after a way back, does not know declarations. It shows and rates the tools as it did before, and a revision that it approves or changes loses them.
+
 ## Definition digests
 
 Every tool the gateway publishes carries a [digest](../standards/tool-definition-digest.md) of its definition in `_meta`: a SHA-256 over the canonical form of exactly what the agent reads. A client can remember the digest when a person approves a tool, and ask again when it changes. Remembering the name is not enough, since a server can keep a name and change everything else.

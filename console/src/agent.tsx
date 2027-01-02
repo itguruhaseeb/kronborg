@@ -21,7 +21,7 @@ interface Uses {
     of: number;
     through: string[];
     asks: keyof typeof ASKS;
-    tools: { name: string; title: string; risk: "read" | "write" | "destructive"; effect: string | null; service: string; asks_first: boolean }[];
+    tools: { name: string; title: string; risk: "read" | "write" | "destructive"; effect: string | null; effect_declared_by?: string | null; service: string; asks_first: boolean }[];
   }[];
   routes: { slug: string; name: string; enabled: boolean; models: { model: string; provider: string; format: string; priced: boolean; usable: boolean }[] }[];
   turned_off: { kind: "server" | "route"; slug: string; name: string }[];
@@ -312,7 +312,7 @@ export function AgentPage({ id, me, query = "" }: { id: string; me: Me; query?: 
                     <td>
                       <RiskBadge risk={t.risk} />
                     </td>
-                    <td>{t.effect && t.effect !== "read" ? <Badge tone={t.effect === "irreversible" ? "bad" : "warn"}>{t.effect}</Badge> : (t.effect ?? "not declared")}</td>
+                    <td>{t.effect && t.effect !== "read" ? <Badge tone={t.effect === "irreversible" ? "bad" : "warn"}>{t.effect}</Badge> : (t.effect ?? "not declared")}{t.effect_declared_by && <small> by the reviewer, not by the vendor: {who(t.effect_declared_by)}</small>}</td>
                     <td>{t.asks_first ? ASKS[s.asks] : "Nothing"}</td>
                   </tr>
                 ))}

@@ -379,7 +379,16 @@ fn expose(name: String, tool: Arc<Tool>, service: Arc<LiveService>, undo: Option
     });
     // A declaration reaches clients only once the tool's risk agrees with it.
     if let Some(e) = tool.effect_in_force() {
-        listing["_meta"][kronborg_compiler::effect::META_KEY] = e.meta(undo.as_deref());
+        let mut meta = e.meta(undo.as_deref());
+        // A reviewer at the gateway named a class and perhaps an undo. A client is told that much and
+        // whose word it is, and nothing that only a definition could say.
+        if tool.declared.is_some() {
+            meta = json!({ "class": meta["class"], "declaredBy": "reviewer" });
+            if let Some(u) = e.meta(undo.as_deref()).get("undo") {
+                meta["undo"] = u.clone();
+            }
+        }
+        listing["_meta"][kronborg_compiler::effect::META_KEY] = meta;
     }
     let digest = kronborg_compiler::digest::stamp(&mut listing);
     let index = crate::search::Index::new(&tool);
