@@ -48,6 +48,8 @@ interface Route {
   provider_list: { id: string; slug: string; name: string; format: Format; models: string[] }[];
   endpoints: { openai: string | null; anthropic: string | null };
   attention: { subject: string; why: string }[];
+  /** Providers of the list that get no prompt: they have another address or key than the route let in. Only under two-person review. */
+  held_back?: { id: string; slug: string; name: string }[];
   providers_change?: {
     providers: { id: string; slug: string | null; name: string | null; base_url: string | null; format: Format | null; adds: boolean }[];
     by: string;
@@ -505,6 +507,23 @@ function ProviderChange({ p, me, reload }: { p: Provider; me: Me; reload: () => 
   );
 }
 
+/** Providers in a route's list that get no prompt, because they are not as a second person approved them for this route. */
+function RouteHoldsBack({ r }: { r: Route }) {
+  const held = r.held_back ?? [];
+  if (held.length === 0) return null;
+  return (
+    <div className="notice hold" role="status" data-route-holds-back>
+      <p>
+        <strong>
+          The route {r.name} sends no prompt to {held.map((p) => p.name).join(", ")}.
+        </strong>{" "}
+        {held.length === 1 ? "This provider has" : "These providers have"} another address or key than a second person approved for this route.
+        Store the route's providers again: what is there now then waits for a second person.
+      </p>
+    </div>
+  );
+}
+
 /** More providers for a route that wait for a second person, with the address each would send prompts to, and the decision. */
 function RouteChange({ r, me, reload }: { r: Route; me: Me; reload: () => Promise<unknown> }) {
   const act = useAction();
@@ -660,6 +679,9 @@ export function Models({ me, view }: { me: Me; view: "routes" | "providers" }) {
         <Panel title="Routes" note={<>What agents call. A route offers the models of its <a href="#/models/providers">providers</a> to the callers its rules name.</>}>
           {routes.data.map((r) => (
             <RouteChange key={r.id} r={r} me={me} reload={reload} />
+          ))}
+          {routes.data.map((r) => (
+            <RouteHoldsBack key={r.id} r={r} />
           ))}
           {routes.data.length === 0 ? (
             <p className="note pad">No route yet, so no agent can call a model. {admin ? "Add a route and say who may use it." : "An administrator adds one."}</p>

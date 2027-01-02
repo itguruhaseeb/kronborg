@@ -544,7 +544,7 @@ impl App {
             in_flight: DashMap::new(),
             refused: DashMap::new(),
             replica: new_id("rep"),
-            models: crate::models::Models::start(&db, &keys).await?,
+            models: crate::models::Models::start(&db, &keys, config.two_person_review).await?,
             decided: watch::Sender::new(Arc::default()),
             // Not a count that the database can have, so the first pass reads what was decided lately.
             decisions: std::sync::atomic::AtomicI64::new(-1),

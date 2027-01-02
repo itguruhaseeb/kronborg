@@ -866,6 +866,24 @@ async fn under_two_person_review_one_more_provider_for_a_route_is_applied_as_a_c
     let mut other = setup.providers["oa"].clone();
     (other.slug, other.base_url, other.secret) = ("elsewhere".into(), "http://localhost:1/v1".into(), "env:CARGO_MANIFEST_DIR".into());
     setup.providers.insert("elsewhere".into(), other);
+    // What the route has until the decision is said as it will be: taking a provider out is in effect at once.
+    let had = setup.routes["llm"].providers.clone();
+    for (wanted, until) in [
+        ([had.clone(), vec!["elsewhere".to_string()]].concat(), "until then the route sends where it does now".to_string()),
+        (
+            vec!["elsewhere".to_string(), had[0].clone()],
+            match had.len() {
+                1 => "until then the route sends where it does now".to_string(),
+                _ => format!("until then the route sends only to {}", had[0]),
+            },
+        ),
+    ] {
+        let beside = tempfile::tempdir().unwrap();
+        setup.routes.get_mut("llm").unwrap().providers = wanted;
+        setup.write(beside.path()).unwrap();
+        let text = files::plan_for(&at, beside.path(), allow()).await.unwrap().text();
+        assert!(text.contains(&until), "{text}");
+    }
     setup.routes.get_mut("llm").unwrap().providers = vec!["elsewhere".into()];
     setup.write(dir.path()).unwrap();
 
@@ -877,12 +895,22 @@ async fn under_two_person_review_one_more_provider_for_a_route_is_applied_as_a_c
         "{}",
         plan.text()
     );
-    assert!(plan.text().contains("elsewhere waits for a second person"), "{}", plan.text());
+    assert!(
+        plan.text().contains("elsewhere waits for a second person, and until then the route has no provider and answers no prompt"),
+        "{}",
+        plan.text()
+    );
     assert!(plan.text().ends_with("2 changes: 0 let more through at once, 1 waits for a person after apply.\n"), "{}", plan.text());
     assert!(files::apply(&mut at, dir.path(), allow(), None).await.unwrap().refused.is_some());
 
     let did = files::apply(&mut at, dir.path(), files::Allow { widening: true, ..allow() }, None).await.unwrap();
-    assert!(did.done.iter().any(|d| d.starts_with("model-routes/llm: changed. More providers for it wait for a second person")), "{did:?}");
+    assert!(
+        did.done
+            .iter()
+            .any(|d| d
+                == "model-routes/llm: changed. Its providers wait for a second person, and until then it has none and answers no prompt"),
+        "{did:?}"
+    );
     // The route sends to no address it did not send to before, and nothing was approved.
     let route = g.api("GET", "/model-routes/llm", Value::Null).await.ok();
     assert_eq!(

@@ -289,6 +289,9 @@ async fn approve_change(State(app): State<App>, op: Operator, Path(id): Path<Str
     })
     .await?;
     let p = changed.ok_or_else(|| missing("model provider"))??;
+    if !lapsed {
+        follow(&app, &p.id, &c.against, &p.setting()).await?;
+    }
     app.commit().await?;
     if lapsed {
         let mut detail = change_record(&c, &old, &b.note);
@@ -398,6 +401,9 @@ async fn put_provider(State(app): State<App>, op: Operator, Path(id): Path<Strin
     })
     .await?;
     let p = changed.ok_or_else(|| missing("model provider"))??;
+    if !app.config.two_person_review {
+        follow(&app, &p.id, &old.setting(), &p.setting()).await?;
+    }
     app.commit().await?;
     if provider_record(&p) != provider_record(&old) {
         log(&app, &op, "model_provider.update", &p.slug, provider_record(&p)).await?;
@@ -469,6 +475,9 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     })
     .await?;
     let p = changed.ok_or_else(|| missing("model provider"))??;
+    if !app.config.two_person_review {
+        follow(&app, &p.id, &old.setting(), &p.setting()).await?;
+    }
     app.commit().await?;
     let mut v = yours(provider_view(&app, &p, &store::routes(&app.db).await?), &p, &op);
     if let Some(c) = &proposed {
@@ -521,6 +530,19 @@ fn route_view(app: &App, r: &Route, providers: &[Provider]) -> Value {
             attention.push(json!({ "subject": rule.subject, "why": why }));
         }
     }
+    // Providers of the list that get no prompt, each with the reason.
+    // Only where there is one, and the stored settings not at all: a client that reads a route
+    // and stores it again meets no key it did not meet before.
+    if let Some(stored) = v.as_object_mut() {
+        stored.remove("let_in");
+    }
+    let held_back: Vec<Value> = match app.config.two_person_review {
+        true => of.iter().filter(|p| r.holds_back(p)).map(|p| json!({ "id": p.id, "slug": p.slug, "name": p.name })).collect(),
+        false => vec![],
+    };
+    if !held_back.is_empty() {
+        v["held_back"] = held_back.into();
+    }
     v["attention"] = attention.into();
     if let Some(c) = &r.providers_change {
         v["providers_change"] = json!({
@@ -554,8 +576,11 @@ fn split(
     waiting: Option<RouteWaits>,
     providers: &[Provider],
 ) -> (Vec<String>, Option<RouteWaits>) {
+    if !app.config.two_person_review {
+        return (wanted.to_vec(), None);
+    }
     let adds: Vec<&String> = wanted.iter().filter(|id| !has.contains(id)).collect();
-    if !app.config.two_person_review || adds.is_empty() {
+    if adds.is_empty() {
         return (wanted.to_vec(), None);
     }
     let settings: std::collections::BTreeMap<String, String> =
@@ -567,6 +592,32 @@ fn split(
         _ => RouteWaits { providers: wanted.to_vec(), settings, by: op.label.clone(), at: now(), mark: new_id("rpc") },
     };
     (now_in_effect, Some(change))
+}
+
+/// What each of these providers has now, for a route that takes them as they are.
+fn settings_of(ids: &[String], providers: &[Provider]) -> std::collections::BTreeMap<String, String> {
+    ids.iter().filter_map(|id| providers.iter().find(|p| p.id == *id)).map(|p| (p.id.clone(), p.setting())).collect()
+}
+
+/// A provider has another address, kind or credential, by a second person's approval or, without
+/// two-person review, at once. The routes that let it in with what it had before now let it in
+/// with what it has. Only from exactly the setting the change was made against: a route that let
+/// in something else is left as it is, and sends this provider nothing. A route that is not
+/// reached here, because the gateway stopped in between, does the same until it is stored again.
+async fn follow(app: &App, id: &str, before: &str, after: &str) -> Result<(), Fail> {
+    if before == after {
+        return Ok(());
+    }
+    for r in store::routes(&app.db).await?.iter().filter(|r| r.let_in.get(id).is_some_and(|was| was == before)) {
+        store::modify(&app.db, Docs::Routes, &r.id, |r: &mut Route| {
+            if let Some(was) = r.let_in.get_mut(id).filter(|was| **was == before) {
+                *was = after.to_string();
+            }
+            Ok::<_, Fail>(())
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 /// What a record keeps of a change of a route's providers that waits or waited.
@@ -611,6 +662,11 @@ async fn approve_providers(State(app): State<App>, op: Operator, Path(id): Path<
         r.providers_change = None;
         if !lapsed {
             r.providers = c.providers.clone();
+            // What the second person saw is what the route sends to, and nothing else: the addresses
+            // as they were stored with the change, not as they are read now. A provider that is moved
+            // in this moment has another setting than the route let in, and gets no prompt.
+            r.let_in.retain(|id, _| c.providers.contains(id));
+            r.let_in.extend(c.settings.clone());
         }
         Ok(())
     })
@@ -712,6 +768,7 @@ impl RouteInput {
             default_max_output,
             created_at: String::new(),
             providers_change: None,
+            let_in: Default::default(),
         })
     }
 }
@@ -739,6 +796,7 @@ async fn create_route(State(app): State<App>, op: Operator, Json(b): Json<RouteI
     // A new route sends nowhere before. Under two-person review its providers wait like any that are
     // added: a route that was removed and made again under its name would otherwise send elsewhere.
     (r.providers, r.providers_change) = split(&app, &op, &r.providers.clone(), &[], None, &providers);
+    r.let_in = settings_of(&r.providers, &providers);
     store::insert(&app.db, Docs::Routes, &r.id, &r.slug, &r.created_at, &r).await?;
     app.commit().await?;
     log(&app, &op, "model_route.create", &r.slug, json!(r)).await?;
@@ -756,9 +814,30 @@ async fn put_route(State(app): State<App>, op: Operator, Path(id): Path<String>,
     let mut replaced = None;
     let changed = store::modify(&app.db, Docs::Routes, &old.id, |r: &mut Route| {
         let waiting = r.providers_change.take();
-        let (in_effect, change) = split(&app, &op, &new.providers, &r.providers, waiting.clone(), &providers);
+        // A provider that the route holds back is not one it has: named again, it waits like one that is added.
+        let has: Vec<String> = match app.config.two_person_review {
+            true => {
+                r.providers.iter().filter(|id| providers.iter().find(|p| p.id == **id).is_none_or(|p| !r.holds_back(p))).cloned().collect()
+            }
+            false => r.providers.clone(),
+        };
+        let (in_effect, change) = split(&app, &op, &new.providers, &has, waiting.clone(), &providers);
         replaced = waiting.filter(|w| change.as_ref().is_none_or(|c| c.mark != w.mark));
-        *r = Route { id: r.id.clone(), created_at: r.created_at.clone(), providers: in_effect, providers_change: change, ..new.clone() };
+        // What was let in stays as it was let in. Without two-person review one person's word is
+        // enough, and every provider is taken as it is now.
+        let mut let_in = std::mem::take(&mut r.let_in);
+        let_in.retain(|id, _| in_effect.contains(id));
+        if !app.config.two_person_review {
+            let_in = settings_of(&in_effect, &providers);
+        }
+        *r = Route {
+            id: r.id.clone(),
+            created_at: r.created_at.clone(),
+            providers: in_effect,
+            providers_change: change,
+            let_in,
+            ..new.clone()
+        };
         Ok::<_, Fail>(())
     })
     .await?;

@@ -185,6 +185,22 @@ pub struct Route {
     /// where it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub providers_change: Option<RouteWaits>,
+    /// For a provider of this route: what it had when it was let into the route, as
+    /// `Provider::setting` names it. Under two-person review the route sends only to a provider
+    /// that still has exactly that. The route and the provider are two documents, and nothing ties
+    /// a write of the one to a write of the other: this does. A provider that was moved in the very
+    /// moment the route took it is in the route's list and gets no prompt. A provider with no entry
+    /// was in the route before entries were kept.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub let_in: std::collections::BTreeMap<String, String>,
+}
+
+impl Route {
+    /// Whether the route keeps a provider of its list from getting prompts: it was let in with
+    /// another address, kind or credential than it has now. Counts only under two-person review.
+    pub fn holds_back(&self, p: &Provider) -> bool {
+        self.let_in.get(&p.id).is_some_and(|was| *was != p.setting())
+    }
 }
 
 /// More providers for a route, stored and not yet in effect. With two-person review nobody alone
@@ -324,17 +340,20 @@ pub struct Models {
     pub running: DashMap<String, Arc<AtomicI64>>,
     /// The day that old usage was last cleared away on.
     pub swept: AtomicI64,
+    /// Whether two-person review is on: then a route sends only to providers as they were let in.
+    review: bool,
 }
 
 impl Models {
     /// Prepares the tables and reads what is stored.
-    pub async fn start(db: &Db, keys: &Keys) -> anyhow::Result<Self> {
+    pub async fn start(db: &Db, keys: &Keys, review: bool) -> anyhow::Result<Self> {
         store::prepare(db).await?;
         let m = Self {
             snapshot: ArcSwap::from_pointee(ModelSnapshot::default()),
             breakers: DashMap::new(),
             running: DashMap::new(),
             swept: AtomicI64::new(0),
+            review,
         };
         m.reload(db, keys).await?;
         Ok(m)
@@ -373,7 +392,13 @@ impl Models {
             .into_iter()
             .filter(|r| r.enabled)
             .map(|r| {
-                let providers = r.providers.iter().filter_map(|id| live.get(id).cloned()).collect();
+                let providers = r
+                    .providers
+                    .iter()
+                    .filter_map(|id| live.get(id))
+                    .filter(|p| !(self.review && r.holds_back(&p.provider)))
+                    .cloned()
+                    .collect();
                 (r.slug.clone(), Arc::new(LiveRoute { route: r, providers }))
             })
             .collect();
