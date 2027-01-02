@@ -220,6 +220,8 @@ export interface Service {
     at: string;
     mark: string;
     stored_by_you?: boolean;
+    /** The service has another setting than the one this was stored beside. It cannot be put in effect any more, only taken away. */
+    lapsed?: boolean;
   };
   breaker: string;
   revisions?: RevisionRow[];

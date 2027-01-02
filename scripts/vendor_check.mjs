@@ -14,7 +14,7 @@
 // At the end the server is started again with another sign-in server, as a vendor that moves its sign-in:
 // nobody new is signed in until a reviewer has decided. For that, MCP_PYTHON, MCP_PID and MCP_LOG name the
 // Python that runs the server, the file with its process id, and its log.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { openSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
@@ -58,6 +58,21 @@ async function form(address, fields) {
   return { status: r.status, json: await r.json().catch(() => null) };
 }
 const audit = async () => (await api("GET", "/audit?limit=1000")).json ?? [];
+// What a replica of an older version does when it rewrites a service, for example when an
+// administrator stores a credential through it during a way back: it writes what it knows, and
+// drops the setting for each caller's own identity, which it does not know.
+const OLDER_VERSION = `
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=10)
+(doc,) = db.execute("select doc from services where id = ?", (sys.argv[2],)).fetchone()
+doc = json.loads(doc)
+doc.pop("identity", None)
+doc["auth"] = json.loads(sys.argv[3])
+db.execute("update services set doc = ? where id = ?", (json.dumps(doc), sys.argv[2]))
+db.execute("update meta set value = value + 1 where name = 'epoch'")
+db.commit()
+`;
+const anOlderVersionWrites = (serviceId, auth) => execFileSync("python3", ["-c", OLDER_VERSION, process.env.GATEWAY_DB, serviceId, JSON.stringify(auth)]);
 const records = async (action) => (await audit()).filter((r) => r.action === action);
 /** What the MCP server wrote down: one line per tool call, with the account it saw. */
 const seenByTheServer = () =>
@@ -543,6 +558,67 @@ try {
     exchangeRecords[0]?.target === "orders" && exchangeRecords[1]?.target === "orders" && exchangeRecords[1].detail?.stored_by === exchangeRecords[0].actor && exchangeRecords[1].actor !== exchangeRecords[0].actor,
     JSON.stringify(exchangeRecords).slice(0, 600),
   );
+
+  // ---- A change that waits was stored beside the setting the service had then. An older version that writes the
+  // service during a way back drops that setting. The change is still there, and nobody can put it in effect.
+  if (process.env.GATEWAY_DB) {
+    const lapsedPut = { identity: exchangedAt(tokensAt), secret: "only-for-this-check-exchange" };
+    const lapsedStored = await asThePage(admin, "PUT", `/services/${orders.id}/credential`, lapsedPut);
+    check("one more change of the token address waits", lapsedStored.status === 202 && lapsedStored.json?.waits === true, JSON.stringify(lapsedStored));
+    anOlderVersionWrites(orders.id, { type: "none" });
+    await admin.reload();
+    const lapsedSays = admin.getByText("A change that waited for a second person can no longer be put in effect.");
+    await lapsedSays.waitFor();
+    const lapsedNotice = admin.locator("main .notice.hold").filter({ hasText: "can no longer be put in effect" });
+    const lapsedText = await lapsedNotice.innerText();
+    check(
+      "after an older version dropped the setting, the page says that the change cannot be put in effect, and why",
+      lapsedText.includes("You stored it") && lapsedText.includes("The service has another setting now") && lapsedText.includes("nobody can approve it"),
+      lapsedText.slice(0, 800),
+    );
+    check(
+      "it shows what the service holds now beside what the change was, and no secret",
+      (await lapsedNotice.locator("dd span", { hasText: "Held here" }).count()) > 0 && (await lapsedNotice.locator("dd span", { hasText: "The change" }).count()) > 0 &&
+        lapsedText.includes(tokensAt) && !lapsedText.includes("only-for-this-check-exchange"),
+      lapsedText.slice(0, 800),
+    );
+    check(
+      "it offers to take it away, and nothing to approve",
+      (await lapsedNotice.getByRole("button", { name: "Take it away" }).count()) === 1 && (await lapsedNotice.getByRole("button", { name: /Approve/ }).count()) === 0,
+    );
+    await shot(admin, "7-a-change-that-can-no-longer-be-put-in-effect");
+    check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "7-a-change-that-can-no-longer-be-put-in-effect"));
+    check("with larger text it is not wider either", await fitsAPhone(admin, "7-a-change-that-can-no-longer-be-put-in-effect", true));
+    await lapsedNotice.getByRole("textbox", { name: "Why, for the record" }).fill("Stored before the way back.");
+    await lapsedNotice.getByRole("button", { name: "Take it away" }).click();
+    await lapsedSays.waitFor({ state: "detached" });
+    const lapsedTaken = (await records("sign_in.rejected"))[0];
+    check(
+      "taken away in the page, it is gone, and the record says that it could not have been put in effect",
+      !(await must("GET", `/services/${orders.id}`)).sign_in_change && lapsedTaken?.target === "orders" && lapsedTaken.detail?.lapsed === true && lapsedTaken.detail?.note === "Stored before the way back.",
+      JSON.stringify(lapsedTaken).slice(0, 500),
+    );
+    // Once more, and this time somebody tries to approve it.
+    const lapsedAgain = await asThePage(admin, "PUT", `/services/${orders.id}/credential`, lapsedPut);
+    anOlderVersionWrites(orders.id, { type: "bearer" });
+    const lapsedMark = lapsedAgain.json?.sign_in_change?.mark;
+    const lapsedHers = await asThePage(admin, "POST", `/services/${orders.id}/approve-sign-in`, { mark: lapsedMark });
+    check(
+      "the one who stored it is told that nobody can approve it, not that somebody else has to",
+      lapsedAgain.status === 202 && lapsedHers.status === 409 && JSON.stringify(lapsedHers.json).includes("a setting that the service no longer has"),
+      JSON.stringify(lapsedHers),
+    );
+    const lapsedAfter = await must("GET", `/services/${orders.id}`);
+    const lapsedEnded = (await records("sign_in.ended"))[0];
+    check(
+      "that attempt ended it, nothing of it is in effect, and the record says why",
+      !lapsedAfter.sign_in_change && !lapsedAfter.identity && lapsedEnded?.target === "orders" && lapsedEnded.detail?.mark === lapsedMark &&
+        lapsedEnded.detail?.reason === "the service no longer has the setting it was stored against" && lapsedEnded.detail?.auth_now?.type === "bearer",
+      JSON.stringify([lapsedAfter.identity ?? null, lapsedEnded]).slice(0, 600),
+    );
+    const lapsedSecond = await api("POST", `/services/${orders.id}/approve-sign-in`, { body: { mark: lapsedMark } });
+    check("and a second person finds nothing left to approve", lapsedSecond.status === 409, JSON.stringify(lapsedSecond.json));
+  }
 
   // ---- The vendor moves its sign-in: the server now names another sign-in server than the one that was approved.
   await serverWith(company);

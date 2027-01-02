@@ -206,6 +206,17 @@ impl Desk {
     fn tokens_of(&self, account: &str) -> Vec<String> {
         self.knows.lock().unwrap().access.iter().filter(|(_, a)| *a == account).map(|(t, _)| t.clone()).collect()
     }
+    /// Whether the server holds no token of `account` any more. Handing tokens back goes on after
+    /// the request that ended a connection, and after the record of its end, so this waits for it.
+    async fn handed_back(&self, account: &str) -> bool {
+        for _ in 0..100 {
+            if self.tokens_of(account).is_empty() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
     /// The access token of `account` runs out at the server. The gateway is not told.
     fn run_out(&self, account: &str) {
         self.set(|k| k.access.retain(|_, a| a != account));
@@ -1386,7 +1397,7 @@ async fn another_sign_in_setting_on_a_live_service_waits_for_a_second_person() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(page["reading_account"].get("waits").is_none(), "{page}");
-    assert!(d.tokens_of("reader-2").is_empty(), "the tokens of the account that nobody confirmed were handed back");
+    assert!(d.handed_back("reader-2").await, "the tokens of the account that nobody confirmed were handed back");
     // The record says who stored what and who approved it. The one who stored it stays the one who set the credential.
     let proposed = records_of(&g, "sign_in.proposed").await;
     assert_eq!(proposed.len(), 2);
@@ -1467,7 +1478,8 @@ async fn an_approval_writes_the_change_it_names_or_nothing() {
         unless_live: false,
         waiting: kronborg::db::Waiting::Is(first_mark.as_str().unwrap()),
     };
-    assert!(!g.app.db.change_credential(&svc, &write).await.unwrap(), "the first change was written though the second waits");
+    let written = g.app.db.change_credential(&svc, &write).await.unwrap();
+    assert_eq!(written, kronborg::db::Written::Gone, "the first change was written though the second waits");
     g.app.commit().await.unwrap();
     let page = service(&g, &svc).await;
     assert_eq!(page["identity"], before["identity"], "{page}");
@@ -2296,7 +2308,7 @@ async fn another_sign_in_setting_takes_an_unconfirmed_reading_account_with_it() 
         (Some("operator:bootstrap"), Some("acct-reader-2"))
     );
     assert!(rejected[0]["detail"]["reason"].as_str().unwrap().contains("the way this service connects accounts was changed"));
-    assert!(d.tokens_of("reader-2").is_empty(), "handed back");
+    assert!(d.handed_back("reader-2").await, "handed back");
     let r = erin.change(&g, "POST", &format!("/api/services/{svc}/confirm-reading-account"), json!({ "mark": waits["mark"] })).await;
     assert_eq!(r.status, 409, "{}", r.body);
 }

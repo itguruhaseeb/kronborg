@@ -1270,6 +1270,7 @@ async fn every_part_of_the_setting_waits_and_a_new_secret_alone_does_not() {
     assert!(page["sign_in_change"].is_null(), "{page}");
     assert_eq!(page["identity"]["client_id"], CLIENT, "{page}");
     let rejected = newest(&g, "sign_in.rejected").await;
+    assert!(rejected["detail"].get("lapsed").is_none(), "a change that fitted is recorded as one that did not: {rejected}");
     assert_eq!(rejected["detail"]["identity"]["client_id"], "another-client", "{rejected}");
     assert_eq!(rejected["detail"]["kept"]["client_id"], CLIENT, "{rejected}");
     assert_eq!(seen_as(&g, &idp, "erin").await, "up-erin");
@@ -1333,6 +1334,165 @@ async fn a_live_service_changed_to_token_exchange_keeps_its_credential_until_a_s
     for request in seen.carried.lock().unwrap().iter().rev().take(1) {
         assert!(!request.contains(SHARED), "the shared credential went out with a caller's own token:\n{request}");
     }
+}
+
+/// Every record that says a waiting change ended without being decided, oldest first.
+async fn ended(g: &Gateway) -> Vec<Value> {
+    let mut all: Vec<Value> = g.audit("limit=1000").await.into_iter().filter(|r| r["action"] == "sign_in.ended").collect();
+    all.reverse();
+    all
+}
+
+/// A second person says yes to a change beside the setting the service had when it was stored.
+/// Replaced by an administrator, that setting is another one, so the change ends with it and a
+/// record says why. A new secret alone is no other setting, and the change stays.
+#[tokio::test]
+async fn a_waiting_change_ends_with_a_record_when_the_setting_under_it_is_replaced() {
+    const SHARED: &str = "one-for-all-5d2e91";
+    let idp = issuer().await;
+    let g = start_with(&["--oidc-issuers", &idp.url, "--two-person-review"]).await;
+    let (seen, base, at) = stand_ins().await;
+    let (svc, rae) = reviewed(&g, &base, json!({ "auth": { "type": "bearer" }, "secret": SHARED })).await;
+    let put = format!("/services/{svc}/credential");
+    let stored = g.api("PUT", &put, json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
+    assert_eq!((stored.status, &stored.body["waits"]), (202, &json!(true)), "{}", stored.body);
+    let mark = stored.body["sign_in_change"]["mark"].clone();
+
+    // A new secret of the same kind: the setting is the one the change was stored against.
+    g.api("PUT", &put, json!({ "auth": { "type": "bearer" }, "secret": "another-one-for-all-83c1" })).await.ok();
+    let page = shown(&g, &svc).await;
+    assert_eq!(page["sign_in_change"]["mark"], mark, "{page}");
+    assert!(page["sign_in_change"].get("lapsed").is_none(), "{page}");
+    assert!(ended(&g).await.is_empty());
+
+    // Another kind of shared credential is another setting. The change was about the one before.
+    g.api("PUT", &put, json!({ "auth": { "type": "header", "name": "X-Key" }, "secret": SHARED })).await.ok();
+    let page = shown(&g, &svc).await;
+    assert!(page.get("sign_in_change").is_none_or(Value::is_null), "{page}");
+    let records = ended(&g).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    let (record, detail) = (&records[0], &records[0]["detail"]);
+    assert_eq!(record["actor"], "operator:bootstrap", "{record}");
+    assert_eq!(
+        (&detail["mark"], detail["reason"].as_str(), detail["stored_by"].as_str(), detail["identity"]["mode"].as_str()),
+        (&mark, Some("the setting it was stored against was replaced"), Some("operator:bootstrap"), Some("token_exchange")),
+        "{record}"
+    );
+    assert!(!record.to_string().contains(SECRET) && !record.to_string().contains(SHARED), "{record}");
+    // Nobody puts it in effect afterwards, and no caller's token went anywhere.
+    let r = g.api_as(&rae, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    seen_as(&g, &idp, "erin").await;
+    assert_eq!(
+        seen.api.lock().unwrap().last().map(|(auth, _)| auth.clone()),
+        Some(String::new()),
+        "calls carry something else than the shared credential in its header"
+    );
+    assert!(seen.exchanges.lock().unwrap().is_empty());
+    assert_eq!(ended(&g).await.len(), 1);
+}
+
+/// The setting can become another one without this gateway writing it: an older version wrote
+/// the service during a way back, and dropped the setting it does not know. The change that
+/// waited is still there afterwards. The page says that it cannot be put in effect, whoever
+/// tries is refused, and the change ends with a record that says why.
+#[tokio::test]
+async fn a_change_stored_against_a_setting_that_an_older_version_dropped_cannot_be_put_in_effect() {
+    use kronborg::domain::{Service, UpstreamAuth};
+    let idp = issuer().await;
+    let g = start_with(&["--oidc-issuers", &idp.url, "--two-person-review"]).await;
+    let (seen, base, at) = stand_ins().await;
+    let (other, _, there) = stand_ins().await;
+    let (svc, rae) = reviewed(&g, &base, json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
+    let put = format!("/services/{svc}/credential");
+    let approve = format!("/services/{svc}/approve-sign-in");
+    // What a version does that knows no setting for each caller's own identity, when an
+    // administrator stores a credential through it: it writes the service without that setting.
+    let older_version_writes = |auth: UpstreamAuth| async {
+        let as_it_knows = move |s: &mut Service| {
+            s.identity = None;
+            s.auth = auth.clone();
+            true
+        };
+        g.app.db.modify(kronborg::db::Table::Services, &svc, as_it_knows).await.unwrap();
+        g.app.commit().await.unwrap();
+    };
+
+    let stored = g.api("PUT", &put, json!({ "identity": exchange_at(&there), "secret": SECRET })).await;
+    assert_eq!((stored.status, &stored.body["waits"]), (202, &json!(true)), "{}", stored.body);
+    let mark = stored.body["sign_in_change"]["mark"].clone();
+    assert!(stored.body["sign_in_change"].get("against").is_none(), "{}", stored.body);
+    older_version_writes(UpstreamAuth::Bearer).await;
+    // An approval that had read the service before that finds at the write that the change fits no more.
+    // Nothing is written.
+    let would: kronborg::domain::UpstreamIdentity = serde_json::from_value(stored.body["sign_in_change"]["identity"].clone()).unwrap();
+    let write = kronborg::db::CredentialWrite {
+        secret: Some(("http://127.0.0.1", "sealed-with-the-change")),
+        auth: &UpstreamAuth::None,
+        identity: Some(&would),
+        by: "operator:bootstrap",
+        unless_live: false,
+        waiting: kronborg::db::Waiting::Is(mark.as_str().unwrap()),
+    };
+    assert_eq!(g.app.db.change_credential(&svc, &write).await.unwrap(), kronborg::db::Written::Lapsed);
+
+    // The change still waits, as it was stored. The page says that it fits no more.
+    let page = shown(&g, &svc).await;
+    assert_eq!((&page["sign_in_change"]["mark"], &page["sign_in_change"]["lapsed"]), (&mark, &json!(true)), "{page}");
+    assert!(page.get("identity").is_none_or(Value::is_null), "{page}");
+    // The second person is refused, and that ends it.
+    let r = g.api_as(&rae, "POST", &approve, json!({ "mark": mark, "note": "as it was shown to me" })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("a setting that the service no longer has"), "{}", r.body);
+    let page = shown(&g, &svc).await;
+    assert!(page.get("sign_in_change").is_none_or(Value::is_null), "{page}");
+    assert!(page.get("identity").is_none_or(Value::is_null), "the change went in effect over a setting it was not stored against: {page}");
+    let records = ended(&g).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    let (record, detail) = (&records[0], &records[0]["detail"]);
+    assert_eq!(record["actor"], "operator:rae", "{record}");
+    assert_eq!(
+        (&detail["mark"], detail["reason"].as_str(), detail["stored_by"].as_str(), detail["note"].as_str()),
+        (
+            &mark,
+            Some("the service no longer has the setting it was stored against"),
+            Some("operator:bootstrap"),
+            Some("as it was shown to me")
+        ),
+        "{record}"
+    );
+    assert_eq!((&detail["auth_now"]["type"], &detail["identity_now"]), (&json!("bearer"), &Value::Null), "{record}");
+    assert_eq!(detail["identity"]["token_url"], format!("{there}/token"), "{record}");
+    assert!(g.audit("limit=1000").await.iter().all(|r| r["action"] != "sign_in.approved"));
+    // Deciding about it a second time finds nothing, and no second record.
+    let r = g.api_as(&rae, "POST", &approve, json!({ "mark": mark })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(ended(&g).await.len(), 1);
+
+    // Stored again, it is stored against the setting as it is now, and waits as any other.
+    let again = g.api("PUT", &put, json!({ "identity": exchange_at(&there), "secret": SECRET })).await;
+    assert_eq!((again.status, &again.body["waits"]), (202, &json!(true)), "{}", again.body);
+    let second = again.body["sign_in_change"]["mark"].clone();
+    assert!(shown(&g, &svc).await["sign_in_change"].get("lapsed").is_none());
+    // Dropped once more under it. The one who stored it is told the same, not that somebody else has to approve:
+    // nobody can.
+    older_version_writes(UpstreamAuth::None).await;
+    let r = g.api("POST", &approve, json!({ "mark": second })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("a setting that the service no longer has"), "{}", r.body);
+    assert_eq!(ended(&g).await.len(), 2);
+
+    // One that fits no more can be taken away like any other, and its record says what it was.
+    older_version_writes(UpstreamAuth::Bearer).await;
+    let third =
+        g.api("PUT", &put, json!({ "identity": exchange_at(&there), "secret": SECRET })).await.body["sign_in_change"]["mark"].clone();
+    older_version_writes(UpstreamAuth::None).await;
+    g.api_as(&rae, "POST", &format!("/services/{svc}/reject-sign-in"), json!({ "mark": third })).await.ok();
+    assert_eq!(newest(&g, "sign_in.rejected").await["detail"]["lapsed"], true);
+    assert_eq!(ended(&g).await.len(), 2);
+    // Through all of it no caller's token went to the address that waited.
+    assert!(other.exchanges.lock().unwrap().is_empty());
+    let _ = seen;
 }
 
 /// Without two-person review one administrator changes it, as everything else. The record says
