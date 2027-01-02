@@ -634,12 +634,66 @@ async fn hand_back(app: &App, held: &Held) -> Result<(), String> {
     if held.tokens.is_empty() { Err("there was no token to hand back".into()) } else { Ok(()) }
 }
 
-/// Hands the tokens of a connection that was replaced back, with the settings that are stored now.
-async fn revoke(app: &App, svc: &Service, row: &ConnectionRow) -> Result<(), String> {
-    match held(app, svc, row).await {
-        Some(Ok(held)) => hand_back(app, &held).await,
-        Some(Err(e)) => Err(e),
-        None => Err("the service names no address to hand tokens back to".into()),
+/// Why tokens stay at the API's authorization server though the connection they came with is
+/// gone here: something else here is still the same account there.
+///
+/// Many sign-in services keep one grant for an account and a client. Taking one sign-in's tokens
+/// back ends other sign-ins of that account as well: Keycloak 26.4 does so for two sign-ins from
+/// one browser that carry no offline token, and others do it for every sign-in of the account. A
+/// person who connects the same account again would lose the connection they just made. So tokens
+/// are handed back only while nothing else that the gateway holds is that account at that client:
+/// no connection at this service, none at another service with the same token address and client,
+/// and no sign-in for the reading account that waits to be confirmed.
+const SAME_ACCOUNT: &str =
+    "the same account is still connected here, and taking these tokens back could end that connection at the API too";
+const CANNOT_TELL: &str = "the tokens do not say which account they are for, so the gateway cannot tell whether the new sign-in is \
+                           the same account, and taking these tokens back could end it";
+
+async fn still_in_use(app: &App, row: &ConnectionRow, at: &Provider) -> Option<&'static str> {
+    if row.account_key.is_empty() {
+        return None;
+    }
+    let unread = "the gateway could not read whether the same account is still connected here";
+    let (Ok(same), Ok(services)) =
+        (app.db.services_with_account(&row.account_key, &row.id).await, app.db.list::<Service>(Table::Services).await)
+    else {
+        tracing::error!("cannot read which connections are the same account");
+        return Some(unread);
+    };
+    // A grant is for an account and a client at one authorization server: this service, and every
+    // other one that signs people in there as the same client. The same id at another
+    // authorization server, or for another client, is another grant.
+    let one_client = |s: &Service| {
+        s.id == row.service
+            || settings(s.identity.as_ref())
+                .is_some_and(|set| same_address(set.token_url, &at.token_endpoint) && set.client_id == at.client_id)
+    };
+    for svc in services.iter().filter(|s| one_client(s)) {
+        if same.contains(&svc.id) {
+            return Some(SAME_ACCOUNT);
+        }
+        match app.db.watch(&svc.id).await {
+            Ok(watch) if watch.reader_waits.as_ref().is_some_and(|w| w.id != row.id && w.account_key == row.account_key) => {
+                return Some(SAME_ACCOUNT);
+            }
+            Ok(_) => {}
+            Err(_) => return Some(unread),
+        }
+    }
+    None
+}
+
+/// A connection that a new sign-in of the same owner took the place of. Its tokens are handed
+/// back where the two are known to be different accounts, and nothing else here is the old one.
+/// Where a token does not say which account it is for, the new sign-in may be the same account:
+/// then the old tokens are left, since taking them back could end the new ones.
+async fn replaced(app: &App, svc: &Service, old: &ConnectionRow, new_account: &str, by: &str) {
+    match held(app, svc, old).await {
+        None => {}
+        Some(Ok(_)) if old.account_key.is_empty() || new_account.is_empty() => {
+            noted(app, old, by, &svc.slug, Returned::Kept(CANNOT_TELL)).await;
+        }
+        Some(back) => returned(app, old, by, &svc.slug, back).await,
     }
 }
 
@@ -692,17 +746,43 @@ async fn remove(app: &App, row: &ConnectionRow, by: &str, why: &str, slug: &str)
 /// after the connection is gone here: whatever the authorization server answers, the gateway no
 /// longer has the tokens.
 async fn returned(app: &App, row: &ConnectionRow, by: &str, slug: &str, back: Result<Held, String>) {
-    let outcome = match back {
-        Ok(held) => hand_back(app, &held).await,
-        Err(e) => Err(e),
+    let what = match back {
+        Ok(held) => match still_in_use(app, row, &held.provider).await {
+            Some(why) => Returned::Kept(why),
+            None => match hand_back(app, &held).await {
+                Ok(()) => Returned::Taken,
+                Err(e) => Returned::Failed(e),
+            },
+        },
+        Err(e) => Returned::Failed(e),
+    };
+    noted(app, row, by, slug, what).await;
+}
+
+/// What became of a connection's tokens at the API's authorization server.
+enum Returned {
+    /// The server took them back.
+    Taken,
+    /// It did not, or it could not be asked.
+    Failed(String),
+    /// They were left on purpose, and why.
+    Kept(&'static str),
+}
+
+/// Records what became of the tokens of a connection that is gone here.
+async fn noted(app: &App, row: &ConnectionRow, by: &str, slug: &str, what: Returned) {
+    let (outcome, reason) = match what {
+        Returned::Taken => ("ok", None),
+        Returned::Failed(e) => ("failed", Some(e)),
+        Returned::Kept(why) => ("kept", Some(why.to_string())),
     };
     let e = Event {
         kind: "admin",
         actor: by.into(),
         action: "connection.revoke".into(),
         target: slug.into(),
-        outcome: if outcome.is_ok() { "ok" } else { "failed" }.into(),
-        detail: json!({ "connection": row.id, "owner": shown(app, &row.owner), "reason": outcome.err() }),
+        outcome: outcome.into(),
+        detail: json!({ "connection": row.id, "owner": shown(app, &row.owner), "reason": reason }),
     };
     if let Err(e) = app.audit.record(e).await {
         tracing::error!(error = %e, "cannot write the audit record of a revocation");
@@ -1240,15 +1320,14 @@ async fn callback(
         tracing::error!("the audit log takes no record, so no account was connected");
         return back(&safe, &from, "unreachable");
     };
+    let account = row.account_key.clone();
     let stored = slot.fill_with(connected, Together::Connection(Box::new(row)));
     if !matches!(tokio::time::timeout(Duration::from_secs(10), stored).await, Ok(Ok(Stored::Yes))) {
         tracing::error!("cannot store a connection with its audit record, so no account was connected");
         return back(&safe, &from, "unreachable");
     }
-    if let Some(old) = before.filter(|_| !set.revocation_url.is_empty())
-        && let Err(e) = revoke(&app, &svc, &old).await
-    {
-        tracing::warn!(reason = e, "the tokens of a replaced connection were not handed back");
+    if let Some(old) = before {
+        replaced(&app, &svc, &old, &account, &who.label).await;
     }
     back(&safe, &from, "connected")
 }
@@ -1299,8 +1378,10 @@ async fn hold(app: &App, svc: &Service, row: ConnectionRow, by: &str) -> anyhow:
             })
             .await?;
         if undone {
-            if let Some(Ok(held)) = held(app, svc, &as_connection(&waits, &svc.id)).await {
-                let _ = hand_back(app, &held).await;
+            // Its tokens go back, unless what waits again, or the reading account itself, is that account.
+            let row = as_connection(&waits, &svc.id);
+            if let Some(back) = held(app, svc, &row).await {
+                returned(app, &row, by, &svc.slug, back).await;
             }
         } else if let Some(old) = replaced {
             // Somebody signed in meanwhile, which let go of this one. The one before it is gone too.
@@ -1418,10 +1499,8 @@ async fn confirm_reader(State(app): State<App>, op: Operator, Path(id): Path<Str
             "The audit log takes no record, so the reading account was not connected. Try again.".into(),
         ));
     }
-    if let Some(old) = before.filter(|old| old.id != w.id && !set.revocation_url.is_empty())
-        && let Err(e) = revoke(&app, &svc, &old).await
-    {
-        tracing::warn!(reason = e, "the tokens of the reading account that was replaced were not handed back");
+    if let Some(old) = before.filter(|old| old.id != w.id) {
+        replaced(&app, &svc, &old, &w.account_key, &op.label).await;
     }
     // The first reading of the server's tools, which a reviewer then looks at.
     let read = match crate::registry::first_read(&app, &svc, &op.label).await {

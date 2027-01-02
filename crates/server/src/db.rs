@@ -1731,6 +1731,19 @@ impl Db {
         sqlx::query(q).bind(owner).fetch_all(&self.pool).await?.iter().map(connection_row).collect()
     }
 
+    /// The services at which a connection other than `except` has the account key `key`: where
+    /// else the gateway is connected as the same account. A key of nothing names no account, and
+    /// finds nothing. Asked when tokens are about to be handed back, which is seldom: the table
+    /// is read through, and needs no index for it.
+    pub async fn services_with_account(&self, key: &str, except: &str) -> anyhow::Result<Vec<String>> {
+        if key.is_empty() {
+            return Ok(vec![]);
+        }
+        let q = "SELECT DISTINCT service FROM connections WHERE account_key = $1 AND id <> $2";
+        let rows = sqlx::query(q).bind(key).bind(except).fetch_all(&self.pool).await?;
+        rows.iter().map(|r| Ok(r.try_get("service")?)).collect()
+    }
+
     /// The connections at one service, or all of them, the newest first. At most 1,000.
     pub async fn connections(&self, service: Option<&str>) -> anyhow::Result<Vec<ConnectionRow>> {
         let rows = match service {

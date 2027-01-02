@@ -100,8 +100,8 @@ async fn a_tool_call_is_exported_as_one_span_in_the_callers_trace_without_its_ar
     assert_eq!(got["result"]["isError"], false, "{got}");
 
     let spans = collector.wait(2).await;
-    let first = spans.iter().find(|s| s["name"] == "tools/call shop_listOrders").expect("the first call");
-    let second = spans.iter().find(|s| s["name"] == "tools/call shop_getCustomer").expect("the second call");
+    let named = |name: &str| spans.iter().find(|s| s["name"] == name).unwrap_or_else(|| panic!("no span {name} among {spans:?}"));
+    let (first, second) = (named("tools/call shop_listOrders"), named("tools/call shop_getCustomer"));
 
     // The first started a trace of its own, so it has no parent. The second sits under the agent's span.
     assert!(first.get("parentSpanId").is_none() && first["traceId"].as_str().unwrap().len() == 32, "{first}");
@@ -238,11 +238,9 @@ async fn a_request_to_a_model_is_exported_with_its_tokens_and_without_what_was_s
 
 #[tokio::test]
 async fn a_collector_that_is_away_or_refuses_costs_a_caller_nothing() {
-    // An address where nothing listens.
-    let gone = {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        format!("http://{}", l.local_addr().unwrap())
-    };
+    // An address where nothing listens. This gateway goes on sending there while the other tests
+    // run, so it must be one that no collector of theirs can be given.
+    let gone = format!("http://{NOWHERE}");
     let g = start_with(&["--otlp-endpoint", &gone]).await;
     let (_, key) = g.ready(json!({})).await;
     let started = std::time::Instant::now();

@@ -259,6 +259,26 @@ try {
   check("after the API's token ran out her call still works: the gateway renewed it", later.structuredContent?.account === "erin.ledger", JSON.stringify(later).slice(0, 300));
   check("and the agent's too", (await call(key)).structuredContent?.account === "svc-bot");
 
+  // ---- She connects the same account once more. Her browser is signed in at Ledger, and Keycloak ends a
+  // browser's whole session there when one of its tokens is handed back: the connection she just made would
+  // end with the one it replaced. The gateway leaves the old tokens where they are, and says so.
+  const herConnection = async () => (await must("GET", "/connections")).connections.find((c) => !c.agent && c.account_name === "erin.ledger")?.id;
+  const before = await herConnection();
+  await page.reload();
+  await page.getByRole("button", { name: "Connect again" }).click();
+  let now = before;
+  for (let i = 0; i < 100 && now === before; i++) {
+    await new Promise((r) => setTimeout(r, 150));
+    now = await herConnection();
+  }
+  check("connecting the same account once more makes a new connection in place of the old one", !!before && !!now && now !== before, `${before} ${now}`);
+  await page.getByRole("button", { name: "Disconnect" }).waitFor();
+  const again = await call(await own("erin"));
+  check("and her call still reaches the API as her account: the new connection did not end with the old one", again.structuredContent?.account === "erin.ledger", JSON.stringify(again).slice(0, 300));
+  const kept = await records("connection.revoke");
+  check("the old tokens were left at the API, and the record says why", kept.length === 1 && kept[0].outcome === "kept" && String(kept[0].detail?.reason).startsWith("the same account is still connected here"), JSON.stringify(kept).slice(0, 300));
+  check("the agent's account was not touched by it", (await call(key)).structuredContent?.account === "svc-bot");
+
   // ---- She disconnects. The tokens are handed back, and the API stops taking them.
   const hadToken = last.get("erin.ledger");
   check("the token the API got for her was good until now", (await whose(hadToken)) === "erin.ledger");
@@ -271,7 +291,7 @@ try {
   check("her next call says where to connect again", after.structuredContent?.status === "connection_needed", JSON.stringify(after).slice(0, 200));
   check("the API no longer takes the token it had for her", (await whose(hadToken)) === null);
   const handed = await records("connection.revoke");
-  check("handing the tokens back is on record, and it worked", handed.length === 1 && handed[0].outcome === "ok", JSON.stringify(handed).slice(0, 300));
+  check("handing the tokens back is on record, and it worked", handed.length === 2 && handed.filter((r) => r.outcome === "ok").length === 1, JSON.stringify(handed).slice(0, 300));
   check("the agent's account was not touched", (await call(key)).structuredContent?.account === "svc-bot");
   const ended = await records("connection.end");
   check("the end is on record under her name", ended.length === 1 && ended[0].actor.startsWith("user:") && ended[0].detail.owner === ended[0].actor, JSON.stringify(ended).slice(0, 300));

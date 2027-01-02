@@ -162,6 +162,11 @@ struct DeskKnows {
     carried: Vec<String>,
     /// Everything that arrived at the other place.
     elsewhere: Vec<String>,
+    /// One grant for an account and this client, as many sign-in services keep it: a token that
+    /// is handed back takes every other token of its account with it.
+    one_grant: bool,
+    /// The tokens say nothing about the account: a word of chance.
+    opaque: bool,
 }
 
 #[derive(Clone)]
@@ -266,7 +271,7 @@ async fn desk_token(State(d): State<Desk>, headers: HeaderMap, Form(mut f): Form
         _ => return no("unsupported_grant_type"),
     };
     k.issued += 1;
-    let access = desk_access(&account, k.issued);
+    let access = if k.opaque { fresh("da") } else { desk_access(&account, k.issued) };
     k.access.insert(access.clone(), account.clone());
     let next = fresh(&format!("dr-{account}"));
     k.refresh.insert(next.clone(), account);
@@ -280,8 +285,11 @@ async fn desk_revoke(State(d): State<Desk>, headers: HeaderMap, Form(f): Form<Ha
     }
     let token = f.get("token").cloned().unwrap_or_default();
     let mut k = d.knows.lock().unwrap();
-    k.access.remove(&token);
-    k.refresh.remove(&token);
+    let account = k.access.remove(&token).or(k.refresh.remove(&token));
+    if let Some(account) = account.filter(|_| k.one_grant) {
+        k.access.retain(|_, a| *a != account);
+        k.refresh.retain(|_, a| *a != account);
+    }
     k.revoked.push(token);
     Json(json!({})).into_response()
 }
@@ -1894,6 +1902,112 @@ async fn an_account_that_is_not_the_reading_account_is_turned_down() {
     let made = records_of(&g, "connection.create").await;
     assert_eq!(made.iter().filter(|r| r["detail"]["owner"] == "the reading account").count(), 1, "{made:?}");
     assert!(!d.tokens_of("reader-1").is_empty());
+}
+
+// Many sign-in services keep one grant for an account and a client: a token that is handed back
+// takes the account's other tokens with it. Whatever becomes of one more sign-in to the account
+// that reads, the reading account keeps its tokens. They go back when another account reads.
+#[tokio::test]
+async fn signing_in_to_the_reading_account_once_more_does_not_end_the_one_that_reads() {
+    let (c, d) = (company().await, desk().await);
+    d.set(|k| k.one_grant = true);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _, mut erin) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let again = json!({ "service": "desk", "reader": true });
+    let reject_at = format!("/services/{svc}/reject-reading-account");
+    // The reading account reads, with a token that it has to renew first.
+    let reads_as = |account: &'static str| {
+        let (g, d, svc) = (&g, &d, &svc);
+        async move {
+            d.run_out(account);
+            let said = g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+            assert_eq!(said["result"], "unchanged", "{said}");
+            assert_eq!(d.knows.lock().unwrap().listed.last().map(String::as_str), Some(account));
+        }
+    };
+    let newest =
+        |records: Vec<Value>| (records.len(), records[0]["outcome"].as_str().map(String::from), records[0]["detail"]["reason"].clone());
+    let same = "the same account is still connected here, and taking these tokens back could end that connection at the API too";
+    assert!(records_of(&g, "connection.revoke").await.is_empty());
+
+    // Erin signs in to it once more and an administrator turns that down.
+    erin.connect_with(&g, &d, again.clone(), "reader-1").await;
+    let waits = waiting_account(&g, &svc).await;
+    assert_eq!(waits["account"], "acct-reader-1", "{waits}");
+    g.api("POST", &reject_at, json!({ "mark": waits["mark"] })).await.ok();
+    assert_eq!(newest(records_of(&g, "connection.revoke").await), (1, Some("kept".into()), json!(same)));
+    assert!(d.knows.lock().unwrap().revoked.is_empty());
+    reads_as("reader-1").await;
+
+    // Once more, and then again before the first was confirmed: the first gives way, and is kept.
+    erin.connect_with(&g, &d, again.clone(), "reader-1").await;
+    erin.connect_with(&g, &d, again.clone(), "reader-1").await;
+    assert_eq!(newest(records_of(&g, "connection.revoke").await), (2, Some("kept".into()), json!(same)));
+    // Nobody confirms the second within the hour.
+    let an_hour_ago = |w: &mut kronborg::domain::Watch| {
+        w.reader_waits.as_mut().unwrap().at -= 3601;
+        true
+    };
+    g.app.db.modify_watch(&svc, an_hour_ago).await.unwrap();
+    kronborg::connections::sweep(&g.app).await;
+    assert!(g.app.db.watch(&svc).await.unwrap().reader_waits.is_none());
+    assert_eq!(newest(records_of(&g, "connection.revoke").await), (3, Some("kept".into()), json!(same)));
+    assert!(d.knows.lock().unwrap().revoked.is_empty());
+    reads_as("reader-1").await;
+
+    // Once more, and she confirms it. It takes the place of the connection that read, whose tokens are kept.
+    erin.connect_with(&g, &d, again.clone(), "reader-1").await;
+    assert_eq!(confirm(&mut erin, &g, &svc).await.status, 200);
+    assert_eq!(newest(records_of(&g, "connection.revoke").await), (4, Some("kept".into()), json!(same)));
+    assert!(d.knows.lock().unwrap().revoked.is_empty());
+    reads_as("reader-1").await;
+
+    // Another account signs in and is turned down. That one is handed back, and the reading account is not touched.
+    erin.connect_with(&g, &d, again.clone(), "reader-2").await;
+    let waits = waiting_account(&g, &svc).await;
+    g.api("POST", &reject_at, json!({ "mark": waits["mark"] })).await.ok();
+    assert_eq!(newest(records_of(&g, "connection.revoke").await), (5, Some("ok".into()), Value::Null));
+    assert!(d.tokens_of("reader-2").is_empty() && !d.tokens_of("reader-1").is_empty());
+    reads_as("reader-1").await;
+
+    // It signs in twice. The first gives way to the second, which is the same account and all that is: kept.
+    erin.connect_with(&g, &d, again.clone(), "reader-2").await;
+    erin.connect_with(&g, &d, again, "reader-2").await;
+    assert_eq!(newest(records_of(&g, "connection.revoke").await), (6, Some("kept".into()), json!(same)));
+    assert!(!d.tokens_of("reader-2").is_empty(), "the sign-in that waits lost its tokens to the one it replaced");
+
+    // She confirms it as the reading account. Nothing here is the first one any more: it goes back, whole.
+    assert_eq!(confirm(&mut erin, &g, &svc).await.status, 200);
+    assert_eq!(newest(records_of(&g, "connection.revoke").await), (7, Some("ok".into()), Value::Null));
+    let left = {
+        let k = d.knows.lock().unwrap();
+        k.access.values().chain(k.refresh.values()).filter(|a| *a == "reader-1").count()
+    };
+    assert_eq!(left, 0, "the server still takes a token of an account that nothing here reads with");
+    reads_as("reader-2").await;
+}
+
+// Where the server's tokens name no account, nothing is taken for the same account: not two
+// sign-ins that both name none. A connection that ends is handed back as ever.
+#[tokio::test]
+async fn tokens_that_name_no_account_are_not_taken_for_one_account() {
+    let (c, d) = (company().await, desk().await);
+    d.set(|k| (k.one_grant, k.opaque) = (true, true));
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _, mut erin) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    // A sign-in for the reading account waits, and a person connects their own account.
+    erin.connect_with(&g, &d, json!({ "service": "desk", "reader": true }), "reader-2").await;
+    assert!(!waiting_account(&g, &svc).await.is_null());
+    let mut alice = connected(&g, &c, &d, "alice", "a-1").await;
+    let r = alice.change(&g, "POST", "/api/connections/end", json!({ "service": "desk" })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let handed = records_of(&g, "connection.revoke").await;
+    assert_eq!(
+        (handed.len(), handed[0]["outcome"].as_str(), handed[0]["detail"]["owner"].as_str()),
+        (1, Some("ok"), Some("user:alice")),
+        "{handed:?}"
+    );
+    assert!(d.tokens_of("a-1").is_empty() && !d.tokens_of("reader-1").is_empty() && !d.tokens_of("reader-2").is_empty());
 }
 
 // A sign-in that waits was made with the setting as it was. Another setting takes it along, as it
