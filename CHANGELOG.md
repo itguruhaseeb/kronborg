@@ -48,6 +48,7 @@ This project follows [semantic versioning](https://semver.org). Before 1.0, a mi
 - An undo that the gateway refuses because the vendor's tool changed, or because the vendor's tools could not be read, is in the audit log as `undo.refused`. The gateway waits at most 10 seconds for the vendor before it says so.
 - Where people stand beside the gateway's own labels in one column (the actor of an audit record, the caller of a run, the busiest callers, the owner of a connection, the subject of a rule), the console shows the label first and the name after it, "operator:bootstrap (Dana Example)". A name that was made to look like a label cannot be read as another actor there.
 - A pass over the audit records for their age says when it came to its end, also when nothing was old enough to go: the metric `kronborg_audit_retention_passes_total` and a log line. The check on the test cluster reads it from every replica, so that it can tell a pass that found nothing from one that never ran.
+- The upgrade check in CI now also has the released version write a service during the way back. The release does not know that service's sign-in setting and drops it, so the change that waited beside it has nothing left to fit: after the way forward again it says so, is refused with 409, and is taken away with one record.
 
 ## 0.2.1, 2027-01-02
 
