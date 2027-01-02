@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { type AuditRow, type OperatorRow, type Role, api } from "./api";
-import { Badge, Confirm, Field, Modal, Page, Panel, Problem, Secret, num, useAction, useApi, when, named } from "./ui";
+import { Badge, Confirm, Field, Modal, Page, Panel, Problem, Secret, num, useAction, useApi, when, labelled } from "./ui";
 
 const ROLES: [Role, string][] = [
   ["admin", "Does everything, including servers, access and operators"],
@@ -206,7 +206,7 @@ export function Audit({ search = "" }: { search?: string }) {
                 return [
                   <tr key={id}>
                     <td className="nowrap">{new Date(a.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })}</td>
-                    <td>{named(a.actor)}</td>
+                    <td>{labelled(a.actor)}</td>
                     <td>
                       <button type="button" className="link mono" aria-expanded={open === id} onClick={() => setOpen(open === id ? "" : id)}>
                         {a.action}

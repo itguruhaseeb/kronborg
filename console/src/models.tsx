@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { may } from "./agents";
 import { type Me, api } from "./api";
-import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, list, num, slugify, useAction, useApi, when, named } from "./ui";
+import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, list, num, slugify, useAction, useApi, when, named, labelled } from "./ui";
 
 type Format = "openai" | "anthropic";
 interface Price {
@@ -775,7 +775,7 @@ export function Models({ me, view }: { me: Me; view: "routes" | "providers" }) {
                   {budgets.data.others.map((o) => (
                     <tr key={o.subject}>
                       <td>
-                        <span className="mono">{named(o.subject)}</span>
+                        <span className="mono">{labelled(o.subject)}</span>
                         <small>signs in, has no key here</small>
                       </td>
                       <td>{usedOf(o.used)}</td>
