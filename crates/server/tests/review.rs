@@ -1685,10 +1685,10 @@ async fn one_publisher_does_not_replace_the_credential_of_tools_in_use() {
     // whoever stores it. Until then the calls carry what they carried.
     let r = g.api_as(&ada, "PUT", &path, json!({ "auth": { "type": "none" } })).await;
     assert_eq!((r.status, &r.body["waits"]), (202, &json!(true)), "{}", r.body);
-    let mark = r.body["sign_in_change"]["mark"].clone();
+    let mark = r.body["credential_change"]["mark"].clone();
     g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await;
     assert_eq!(last_key(&g), "another-key");
-    let decide = format!("/services/{svc}/approve-sign-in");
+    let decide = format!("/services/{svc}/approve-credential-change");
     let own = g.api_as(&ada, "POST", &decide, json!({ "mark": mark })).await;
     assert_eq!(own.status, 403, "{}", own.body);
     assert!(own.body.to_string().contains("without a credential"), "the refusal says what it would do: {}", own.body);
@@ -1734,10 +1734,10 @@ async fn a_publisher_does_not_store_the_first_credential_of_tools_in_use() {
     let ada = operator(&g, "ada", &["admin"]).await;
     let r = g.api_as(&ada, "PUT", &path, header_key(demo::API_KEY)).await;
     assert_eq!((r.status, &r.body["waits"]), (202, &json!(true)), "{}", r.body);
-    let mark = r.body["sign_in_change"]["mark"].clone();
+    let mark = r.body["credential_change"]["mark"].clone();
     assert_eq!(g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"], true);
     assert_eq!(last_key(&g), "");
-    let decide = format!("/services/{svc}/approve-sign-in");
+    let decide = format!("/services/{svc}/approve-credential-change");
     let own = g.api_as(&ada, "POST", &decide, json!({ "mark": mark })).await;
     assert_eq!(own.status, 403, "{}", own.body);
     assert!(own.body.to_string().contains("would carry the credential"), "the refusal says what it would do: {}", own.body);
@@ -1746,7 +1746,7 @@ async fn a_publisher_does_not_store_the_first_credential_of_tools_in_use() {
     assert_eq!(last_key(&g), demo::API_KEY);
     // On record as a first credential, with who stored it and who said yes, and without the secret.
     let all = g.audit("limit=1000").await;
-    let approved = all.iter().find(|a| a["action"] == "sign_in.approved").unwrap_or_else(|| panic!("{all:?}"));
+    let approved = all.iter().find(|a| a["action"] == "service.credential.approved").unwrap_or_else(|| panic!("{all:?}"));
     let d = &approved["detail"];
     assert_eq!(
         (&d["auth_before"]["type"], &d["origin_before"], &d["auth"]["type"], d["stored_by"].as_str(), approved["actor"].as_str()),
@@ -1778,7 +1778,7 @@ async fn every_other_way_to_reach_the_api_waits_for_a_second_person() {
     g.api_as(&pat, "PUT", &path, header_key(demo::API_KEY)).await.ok();
     assert_eq!(approve_as(&g, &rae, &rev).await, 200);
     let key = served(&g, &svc).await;
-    let (approve, reject) = (format!("/services/{svc}/approve-sign-in"), format!("/services/{svc}/reject-sign-in"));
+    let (approve, reject) = (format!("/services/{svc}/approve-credential-change"), format!("/services/{svc}/reject-credential-change"));
     let works = || async { g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await["isError"] == false };
     let bearer = || g.demo.with(|d| d.seen.last().and_then(|(_, h)| h.get("authorization")).map(|v| v.to_str().unwrap().to_string()));
     let records = |action: &'static str| {
@@ -1813,13 +1813,13 @@ async fn every_other_way_to_reach_the_api_waits_for_a_second_person() {
     for (what, body, host) in &others {
         let r = g.api_as(&ada, "PUT", &path, body.clone()).await;
         assert_eq!((r.status, &r.body["waits"]), (202, &json!(true)), "{what}: {}", r.body);
-        let mark = r.body["sign_in_change"]["mark"].clone();
+        let mark = r.body["credential_change"]["mark"].clone();
         // Nothing of it is in effect. The page shows it beside what the service holds, never the secret.
         assert!(works().await, "{what}");
         assert_eq!(last_key(&g), demo::API_KEY, "{what}");
         let page = shown(&g, &svc).await;
         assert_eq!((&page["auth"]["name"], &page["credential_origin"]), (&json!("X-Api-Key"), &home), "{what}: {page}");
-        let c = &page["sign_in_change"];
+        let c = &page["credential_change"];
         assert_eq!(
             (&c["mark"], &c["auth"], &c["origin"], c["by"].as_str()),
             (&mark, &body["auth"], host, Some("operator:ada")),
@@ -1833,7 +1833,7 @@ async fn every_other_way_to_reach_the_api_waits_for_a_second_person() {
         assert!(own.body.to_string().contains("someone other than the person who stored"), "{what}: {}", own.body);
         assert_eq!(g.api_as(&pat, "POST", &approve, json!({ "mark": mark })).await.status, 403, "{what}");
         // Its record names what the service holds and what it would hold, and the change it took the place of.
-        let proposed = records("sign_in.proposed").await;
+        let proposed = records("service.credential.proposed").await;
         let d = &proposed.last().unwrap_or_else(|| panic!("{what}: no record"))["detail"];
         assert_eq!(
             (&d["mark"], &d["auth"], &d["origin"], &d["auth_before"]["name"], &d["origin_before"], &d["replaces"]),
@@ -1842,7 +1842,7 @@ async fn every_other_way_to_reach_the_api_waits_for_a_second_person() {
         );
         before = mark;
     }
-    assert!(records("sign_in.ended").await.is_empty() && records("sign_in.approved").await.is_empty());
+    assert!(records("service.credential.ended").await.is_empty() && records("service.credential.approved").await.is_empty());
 
     // A new secret of the same kind for the same host does not wait, and leaves what waits.
     let r = g.api_as(&ada, "PUT", &path, header_key("a-newer-key")).await;
@@ -1851,7 +1851,7 @@ async fn every_other_way_to_reach_the_api_waits_for_a_second_person() {
     assert_eq!(last_key(&g), "a-newer-key");
     g.api_as(&ada, "PUT", &path, header_key(demo::API_KEY)).await.ok();
     assert!(works().await);
-    assert_eq!(shown(&g, &svc).await["sign_in_change"]["mark"], before);
+    assert_eq!(shown(&g, &svc).await["credential_change"]["mark"], before);
     // Naming the live revision's host is the same host.
     let mut named = header_key(demo::API_KEY);
     named["revision"] = json!(rev);
@@ -1871,7 +1871,7 @@ async fn every_other_way_to_reach_the_api_waits_for_a_second_person() {
     let refused = g.rpc(&key, "tools/call", json!({ "name": "shop_getOrder", "arguments": { "id": 1001 } })).await.body;
     assert!(refused["result"].is_null() || refused["result"]["isError"] == true, "{refused}");
     assert_eq!(g.demo.with(|d| d.seen.len()), reached, "a call reached the API after the service was taken off its server");
-    assert_eq!(shown(&g, &svc).await["sign_in_change"]["mark"], before, "what waits is not touched by the stop");
+    assert_eq!(shown(&g, &svc).await["credential_change"]["mark"], before, "what waits is not touched by the stop");
     ops["members"] = members;
     g.api_as(&ada, "PUT", &format!("/servers/{id}"), ops).await.ok();
     assert!(works().await);
@@ -1879,7 +1879,7 @@ async fn every_other_way_to_reach_the_api_waits_for_a_second_person() {
 
     // A second person turns the last one down: the service keeps what it has, and the record says what that is.
     g.api_as(&rae, "POST", &reject, json!({ "mark": before, "note": "it needs its key" })).await.ok();
-    let rejected = records("sign_in.rejected").await;
+    let rejected = records("service.credential.rejected").await;
     let d = &rejected[0]["detail"];
     assert_eq!(
         (&d["auth"]["type"], &d["origin"], &d["auth_kept"]["name"], &d["origin_kept"], d["stored_by"].as_str(), d["note"].as_str()),
@@ -1887,7 +1887,7 @@ async fn every_other_way_to_reach_the_api_waits_for_a_second_person() {
         "{rejected:?}"
     );
     assert!(d.get("lapsed").is_none(), "{d}");
-    assert!(shown(&g, &svc).await.get("sign_in_change").is_none());
+    assert!(shown(&g, &svc).await.get("credential_change").is_none());
     assert!(works().await);
 
     // Approved by a second person, another host is in effect: the secret is bound to it. A call
@@ -1895,13 +1895,13 @@ async fn every_other_way_to_reach_the_api_waits_for_a_second_person() {
     let (_, to_other, _) = &others[2];
     let r = g.api_as(&ada, "PUT", &path, to_other.clone()).await;
     assert_eq!(r.status, 202, "{}", r.body);
-    g.api_as(&rae, "POST", &approve, json!({ "mark": r.body["sign_in_change"]["mark"] })).await.ok();
+    g.api_as(&rae, "POST", &approve, json!({ "mark": r.body["credential_change"]["mark"] })).await.ok();
     let page = shown(&g, &svc).await;
     assert_eq!((&page["credential_origin"], page["credential_changed"]["by"].as_str()), (&json!(other), Some("operator:ada")), "{page}");
     let reached = g.demo.with(|d| d.seen.len());
     assert!(!works().await);
     assert_eq!(g.demo.with(|d| d.seen.len()), reached, "a call went out although the secret is for another host");
-    let approved = records("sign_in.approved").await;
+    let approved = records("service.credential.approved").await;
     let d = &approved[0]["detail"];
     assert_eq!(
         (&d["origin"], &d["origin_before"], d["stored_by"].as_str(), approved[0]["actor"].as_str()),
@@ -1920,7 +1920,7 @@ async fn every_other_way_to_reach_the_api_waits_for_a_second_person() {
     let (_, kind, _) = &others[0];
     let r = g.api_as(&ada, "PUT", &path, kind.clone()).await;
     assert_eq!(r.status, 202, "{}", r.body);
-    g.api_as(&rae, "POST", &approve, json!({ "mark": r.body["sign_in_change"]["mark"] })).await.ok();
+    g.api_as(&rae, "POST", &approve, json!({ "mark": r.body["credential_change"]["mark"] })).await.ok();
     works().await;
     assert_eq!((last_key(&g), bearer()), (String::new(), Some(format!("Bearer {OTHER_KIND}"))));
     let page = shown(&g, &svc).await;
@@ -1999,7 +1999,7 @@ async fn a_new_secret_at_the_moment_of_an_approval_never_undoes_it() {
     let v = g.api_as(&pat, "POST", "/services", new).await.ok();
     let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
     assert_eq!(approve_as(&g, &rae, &rev).await, 200);
-    let (path, decide) = (format!("/services/{svc}/credential"), format!("/services/{svc}/approve-sign-in"));
+    let (path, decide) = (format!("/services/{svc}/credential"), format!("/services/{svc}/approve-credential-change"));
     let approve = async |mark: &Value| g.api_as(&rae, "POST", &decide, json!({ "mark": mark })).await;
     let slip_in = async || g.api_as(&ada, "PUT", &path, header_key("slipped-in")).await;
     // The service with its key in a header, live, and a bearer token for it that waits for a
@@ -2008,19 +2008,19 @@ async fn a_new_secret_at_the_moment_of_an_approval_never_undoes_it() {
         if shown(&g, &svc).await["auth"]["type"] == "bearer" {
             let back = g.api_as(&ada, "PUT", &path, header_key("the-first")).await;
             assert_eq!(back.status, 202, "{}", back.body);
-            assert_eq!(approve(&back.body["sign_in_change"]["mark"]).await.status, 200);
+            assert_eq!(approve(&back.body["credential_change"]["mark"]).await.status, 200);
         }
         let r = g.api_as(&ada, "PUT", &path, json!({ "auth": { "type": "bearer" }, "secret": OTHER_KIND })).await;
         assert_eq!(r.status, 202, "{}", r.body);
-        r.body["sign_in_change"]["mark"].clone()
+        r.body["credential_change"]["mark"].clone()
     };
     // What has to hold whatever the order, and what each answer of the new secret says about it.
     let holds = async |secret: u16, round: &str| {
         let page = shown(&g, &svc).await;
         assert_eq!(page["auth"]["type"], "bearer", "{round}: a new secret that answered {secret} put the old kind back: {page}");
         match secret {
-            200 | 409 => assert!(page.get("sign_in_change").is_none(), "{round}: {page}"),
-            202 => assert_eq!(page["sign_in_change"]["auth"]["type"], "header", "{round}: {page}"),
+            200 | 409 => assert!(page.get("credential_change").is_none(), "{round}: {page}"),
+            202 => assert_eq!(page["credential_change"]["auth"]["type"], "header", "{round}: {page}"),
             other => panic!("{round}: the new secret answered {other}"),
         }
     };
@@ -2106,7 +2106,7 @@ async fn without_two_person_review_one_person_changes_the_credential_and_the_rec
         assert_eq!((r.status, r.body.get("waits")), (200, None), "{what}: {}", r.body);
         let record = newest().await;
         assert_eq!(record["detail"].get("decided_by_one_person"), decided.then_some(&json!(true)), "{what}: {record}");
-        assert!(shown(&g, &svc).await.get("sign_in_change").is_none(), "{what}");
+        assert!(shown(&g, &svc).await.get("credential_change").is_none(), "{what}");
     }
 }
 

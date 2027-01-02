@@ -812,8 +812,8 @@ async fn the_mode_is_part_of_what_a_reviewer_approves() {
     assert_eq!((back.status, &back.body["waits"]), (202, &json!(true)), "{}", back.body);
     let kept = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
     assert_eq!(kept["identity"]["scope"], "things.read things.write", "{kept}");
-    let yes = json!({ "mark": back.body["sign_in_change"]["mark"] });
-    g.api_as(&reviewer, "POST", &format!("/services/{svc}/approve-sign-in"), yes).await.ok();
+    let yes = json!({ "mark": back.body["credential_change"]["mark"] });
+    g.api_as(&reviewer, "POST", &format!("/services/{svc}/approve-credential-change"), yes).await.ok();
     let shared = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
     assert!(shared.get("identity").is_none(), "{shared}");
 }
@@ -1175,11 +1175,11 @@ async fn another_token_address_on_a_live_service_waits_for_a_second_person() {
     let r = g.api("PUT", &put, json!({ "identity": exchange_at(&there), "secret": SECRET })).await;
     assert_eq!(r.status, 202, "{}", r.body);
     assert_eq!(r.body["waits"], true, "{}", r.body);
-    let mark = r.body["sign_in_change"]["mark"].as_str().unwrap().to_string();
+    let mark = r.body["credential_change"]["mark"].as_str().unwrap().to_string();
     let page = shown(&g, &svc).await;
     assert_eq!(page["identity"]["token_url"], format!("{at}/token"), "{page}");
-    assert_eq!(page["sign_in_change"]["identity"]["token_url"], format!("{there}/token"), "{page}");
-    assert_eq!(page["sign_in_change"]["stored_by_you"], true, "{page}");
+    assert_eq!(page["credential_change"]["identity"]["token_url"], format!("{there}/token"), "{page}");
+    assert_eq!(page["credential_change"]["stored_by_you"], true, "{page}");
     assert!(!page.to_string().contains(SECRET), "the page shows the client secret");
     for who in ["erin", "frank"] {
         assert_eq!(seen_as(&g, &idp, who).await, format!("up-{who}"));
@@ -1189,18 +1189,18 @@ async fn another_token_address_on_a_live_service_waits_for_a_second_person() {
 
     // The one who stored it cannot approve it. A publisher decides nothing, and stores nothing.
     let decide = json!({ "mark": mark, "note": "the provider moved" });
-    let approve = format!("/services/{svc}/approve-sign-in");
+    let approve = format!("/services/{svc}/approve-credential-change");
     let r = g.api("POST", &approve, decide.clone()).await;
     assert_eq!(r.status, 403, "{}", r.body);
     assert!(r.body.to_string().contains("Every caller's sign-in token is sent to the address it names"), "{}", r.body);
     let pat = g.operator("pat", &["publisher"]).await;
     for what in ["approve", "reject"] {
-        let r = g.api_as(&pat, "POST", &format!("/services/{svc}/{what}-sign-in"), decide.clone()).await;
+        let r = g.api_as(&pat, "POST", &format!("/services/{svc}/{what}-credential-change"), decide.clone()).await;
         assert_eq!(r.status, 403, "{}", r.body);
     }
     let r = g.api_as(&pat, "PUT", &put, json!({ "identity": exchange_at(&there), "secret": SECRET })).await;
     assert_eq!(r.status, 403, "{}", r.body);
-    assert_eq!(shown(&g, &svc).await["sign_in_change"]["mark"], mark, "the change that waits is the administrator's");
+    assert_eq!(shown(&g, &svc).await["credential_change"]["mark"], mark, "the change that waits is the administrator's");
     assert_eq!(seen_as(&g, &idp, "erin").await, "up-erin");
     assert!(other.exchanges.lock().unwrap().is_empty());
 
@@ -1208,7 +1208,7 @@ async fn another_token_address_on_a_live_service_waits_for_a_second_person() {
     g.api_as(&rae, "POST", &approve, decide.clone()).await.ok();
     let page = shown(&g, &svc).await;
     assert_eq!(page["identity"]["token_url"], format!("{there}/token"), "{page}");
-    assert!(page["sign_in_change"].is_null(), "{page}");
+    assert!(page["credential_change"].is_null(), "{page}");
     let before = seen.exchanges.lock().unwrap().len();
     assert_eq!(seen_as(&g, &idp, "gina").await, "up-gina");
     assert_eq!(other.exchanges.lock().unwrap().len(), 1);
@@ -1218,11 +1218,11 @@ async fn another_token_address_on_a_live_service_waits_for_a_second_person() {
     assert_eq!(r.status, 409, "{}", r.body);
 
     // On record: who stored it, what it was and would be, and who approved. No secret and no token.
-    let proposed = newest(&g, "sign_in.proposed").await;
+    let proposed = newest(&g, "service.credential.proposed").await;
     assert_eq!(proposed["detail"]["identity"]["token_url"], format!("{there}/token"), "{proposed}");
     assert_eq!(proposed["detail"]["identity_before"]["token_url"], format!("{at}/token"), "{proposed}");
     assert_eq!(proposed["detail"]["mark"], mark);
-    let approved = newest(&g, "sign_in.approved").await;
+    let approved = newest(&g, "service.credential.approved").await;
     assert_eq!(approved["actor"], "operator:rae", "{approved}");
     assert_eq!(approved["detail"]["stored_by"], proposed["actor"], "{approved}");
     assert_eq!(approved["detail"]["note"], "the provider moved");
@@ -1249,11 +1249,11 @@ async fn every_part_of_the_setting_waits_and_a_new_secret_alone_does_not() {
         assert_eq!((r.status, &r.body["waits"]), (202, &json!(true)), "another {part}: {}", r.body);
         let page = shown(&g, &svc).await;
         assert_eq!(page["identity"][part], exchange_at(&at)[part], "another {part} is in effect: {page}");
-        assert_eq!(page["sign_in_change"]["identity"][part], value, "{page}");
+        assert_eq!(page["credential_change"]["identity"][part], value, "{page}");
         // One waits at a time: the later one took the earlier one's place, and the record says which.
-        let proposed = newest(&g, "sign_in.proposed").await;
+        let proposed = newest(&g, "service.credential.proposed").await;
         assert_eq!(proposed["detail"]["replaces"], json!(marks.last()), "{proposed}");
-        marks.push(page["sign_in_change"]["mark"].as_str().unwrap().to_string());
+        marks.push(page["credential_change"]["mark"].as_str().unwrap().to_string());
     }
     // Calls are still asked for as approved: the audience, the scope and the client.
     assert_eq!(seen_as(&g, &idp, "erin").await, "up-erin");
@@ -1265,17 +1265,17 @@ async fn every_part_of_the_setting_waits_and_a_new_secret_alone_does_not() {
     let r = g.api("PUT", &put, json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.body.get("waits").is_none(), "{}", r.body);
-    assert_eq!(shown(&g, &svc).await["sign_in_change"]["mark"], marks[2]);
+    assert_eq!(shown(&g, &svc).await["credential_change"]["mark"], marks[2]);
 
     // A reviewer turns it down. The service keeps what it has, and an earlier mark decides nothing.
-    let reject = format!("/services/{svc}/reject-sign-in");
+    let reject = format!("/services/{svc}/reject-credential-change");
     let r = g.api_as(&rae, "POST", &reject, json!({ "mark": marks[1] })).await;
     assert_eq!(r.status, 409, "{}", r.body);
     g.api_as(&rae, "POST", &reject, json!({ "mark": marks[2], "note": "not our client" })).await.ok();
     let page = shown(&g, &svc).await;
-    assert!(page["sign_in_change"].is_null(), "{page}");
+    assert!(page["credential_change"].is_null(), "{page}");
     assert_eq!(page["identity"]["client_id"], CLIENT, "{page}");
-    let rejected = newest(&g, "sign_in.rejected").await;
+    let rejected = newest(&g, "service.credential.rejected").await;
     assert!(rejected["detail"].get("lapsed").is_none(), "a change that fitted is recorded as one that did not: {rejected}");
     assert_eq!(rejected["detail"]["identity"]["client_id"], "another-client", "{rejected}");
     assert_eq!(rejected["detail"]["kept"]["client_id"], CLIENT, "{rejected}");
@@ -1302,8 +1302,8 @@ async fn another_issuer_on_a_live_service_waits_for_a_second_person() {
     assert!(seen_as(&g, &two, "mallory").await.is_null());
     assert_eq!(seen.exchanges.lock().unwrap().len(), 1, "a token of the issuer that waits was sent to the token address");
 
-    let mark = r.body["sign_in_change"]["mark"].clone();
-    g.api_as(&rae, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await.ok();
+    let mark = r.body["credential_change"]["mark"].clone();
+    g.api_as(&rae, "POST", &format!("/services/{svc}/approve-credential-change"), json!({ "mark": mark })).await.ok();
     assert_eq!(seen_as(&g, &two, "frank").await, "up-frank");
     assert!(seen_as(&g, &one, "erin").await.is_null(), "a sign-in of the issuer that was replaced is still exchanged");
     assert_eq!(seen.exchanges.lock().unwrap().len(), 2);
@@ -1327,13 +1327,13 @@ async fn a_live_service_changed_to_token_exchange_keeps_its_credential_until_a_s
     assert_eq!((r.status, &r.body["waits"]), (202, &json!(true)), "{}", r.body);
     let page = shown(&g, &svc).await;
     assert!(page.get("identity").is_none_or(Value::is_null), "{page}");
-    assert_eq!(page["sign_in_change"]["identity"]["mode"], "token_exchange", "{page}");
+    assert_eq!(page["credential_change"]["identity"]["mode"], "token_exchange", "{page}");
     seen_as(&g, &idp, "erin").await;
     assert_eq!(sent(), format!("Bearer {SHARED}"), "the credential that was approved is no longer sent");
     assert!(seen.exchanges.lock().unwrap().is_empty(), "a caller's token went to an address that nobody approved");
 
-    let mark = page["sign_in_change"]["mark"].clone();
-    g.api_as(&rae, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await.ok();
+    let mark = page["credential_change"]["mark"].clone();
+    g.api_as(&rae, "POST", &format!("/services/{svc}/approve-credential-change"), json!({ "mark": mark })).await.ok();
     assert_eq!(seen_as(&g, &idp, "erin").await, "up-erin");
     assert_eq!(seen.exchanges.lock().unwrap().len(), 1);
     assert!(sent().ends_with(".made-by-the-stand-in"), "{}", sent());
@@ -1344,7 +1344,7 @@ async fn a_live_service_changed_to_token_exchange_keeps_its_credential_until_a_s
 
 /// Every record that says a waiting change ended without being decided, oldest first.
 async fn ended(g: &Gateway) -> Vec<Value> {
-    let mut all: Vec<Value> = g.audit("limit=1000").await.into_iter().filter(|r| r["action"] == "sign_in.ended").collect();
+    let mut all: Vec<Value> = g.audit("limit=1000").await.into_iter().filter(|r| r["action"] == "service.credential.ended").collect();
     all.reverse();
     all
 }
@@ -1364,7 +1364,7 @@ async fn a_new_secret_leaves_a_waiting_change_and_the_next_change_takes_its_plac
     let put = format!("/services/{svc}/credential");
     let stored = g.api("PUT", &put, json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
     assert_eq!((stored.status, &stored.body["waits"]), (202, &json!(true)), "{}", stored.body);
-    let mark = stored.body["sign_in_change"]["mark"].clone();
+    let mark = stored.body["credential_change"]["mark"].clone();
     let carried = || seen.api.lock().unwrap().last().map(|(auth, _)| auth.clone());
 
     // A new secret of the same kind for the same host: in effect at once, by one administrator.
@@ -1373,8 +1373,8 @@ async fn a_new_secret_leaves_a_waiting_change_and_the_next_change_takes_its_plac
     seen_as(&g, &idp, "erin").await;
     assert_eq!(carried(), Some(format!("Bearer {NEWER}")));
     let page = shown(&g, &svc).await;
-    assert_eq!(page["sign_in_change"]["mark"], mark, "{page}");
-    assert!(page["sign_in_change"].get("lapsed").is_none(), "{page}");
+    assert_eq!(page["credential_change"]["mark"], mark, "{page}");
+    assert!(page["credential_change"].get("lapsed").is_none(), "{page}");
     assert!(ended(&g).await.is_empty());
     let record = newest(&g, "service.credential").await;
     assert!(record["detail"].get("decided_by_one_person").is_none(), "a new secret alone is no decision about the setting: {record}");
@@ -1382,17 +1382,17 @@ async fn a_new_secret_leaves_a_waiting_change_and_the_next_change_takes_its_plac
     // Another kind of shared credential is another setting. It waits too, in place of the first.
     let other = g.api("PUT", &put, json!({ "auth": { "type": "header", "name": "X-Key" }, "secret": SHARED })).await;
     assert_eq!((other.status, &other.body["waits"]), (202, &json!(true)), "{}", other.body);
-    let second = other.body["sign_in_change"]["mark"].clone();
+    let second = other.body["credential_change"]["mark"].clone();
     assert_ne!(second, mark);
     let page = shown(&g, &svc).await;
-    assert_eq!((&page["sign_in_change"]["mark"], &page["sign_in_change"]["auth"]["name"]), (&second, &json!("X-Key")), "{page}");
-    assert!(page["sign_in_change"].get("identity").is_none(), "{page}");
+    assert_eq!((&page["credential_change"]["mark"], &page["credential_change"]["auth"]["name"]), (&second, &json!("X-Key")), "{page}");
+    assert!(page["credential_change"].get("identity").is_none(), "{page}");
     assert_eq!(page["auth"]["type"], "bearer", "{page}");
-    let proposed = newest(&g, "sign_in.proposed").await;
+    let proposed = newest(&g, "service.credential.proposed").await;
     assert_eq!((&proposed["detail"]["replaces"], &proposed["detail"]["auth_before"]["type"]), (&mark, &json!("bearer")), "{proposed}");
     assert!(ended(&g).await.is_empty(), "the first was replaced, which the record of the second says");
     // Nobody puts the first in effect afterwards, no caller's token went anywhere, and the calls carry what they carried.
-    let r = g.api_as(&rae, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await;
+    let r = g.api_as(&rae, "POST", &format!("/services/{svc}/approve-credential-change"), json!({ "mark": mark })).await;
     assert_eq!(r.status, 409, "{}", r.body);
     seen_as(&g, &idp, "erin").await;
     assert_eq!(carried(), Some(format!("Bearer {NEWER}")));
@@ -1407,7 +1407,7 @@ async fn a_new_secret_leaves_a_waiting_change_and_the_next_change_takes_its_plac
 /// setting before: it ends with that replacement, and a record says why.
 #[tokio::test]
 async fn without_two_person_review_a_replaced_setting_ends_a_change_that_waited() {
-    use kronborg::domain::{SignInChange, UpstreamAuth, Watch, setting_mark};
+    use kronborg::domain::{CredentialWaits, UpstreamAuth, Watch, setting_mark};
     const SHARED: &str = "one-for-all-5d2e91";
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url]).await;
@@ -1417,7 +1417,7 @@ async fn without_two_person_review_a_replaced_setting_ends_a_change_that_waited(
     // What a gateway with two-person review left behind: a change that waits, stored beside the setting as it is.
     let bound = shown(&g, &svc).await["credential_origin"].as_str().expect("the host the secret is bound to").to_string();
     let identity: kronborg::domain::UpstreamIdentity = serde_json::from_value(exchange_at(&at)).unwrap();
-    let left = SignInChange {
+    let left = CredentialWaits {
         auth: UpstreamAuth::None,
         identity: Some(identity),
         origin: None,
@@ -1428,14 +1428,14 @@ async fn without_two_person_review_a_replaced_setting_ends_a_change_that_waited(
         against: setting_mark(&UpstreamAuth::Bearer, None, Some(bound.as_str())),
     };
     let plant = |w: &mut Watch| {
-        w.sign_in_change = Some(left.clone());
+        w.credential_change = Some(left.clone());
         true
     };
     g.app.db.modify_watch(&svc, plant).await.unwrap();
     g.app.commit().await.unwrap();
     let page = shown(&g, &svc).await;
-    assert_eq!(page["sign_in_change"]["mark"], "left-from-before", "{page}");
-    assert!(page["sign_in_change"].get("lapsed").is_none(), "it was stored beside the setting the service has: {page}");
+    assert_eq!(page["credential_change"]["mark"], "left-from-before", "{page}");
+    assert!(page["credential_change"].get("lapsed").is_none(), "it was stored beside the setting the service has: {page}");
 
     // Another kind of shared credential, stored by one person: in effect at once, and marked so.
     let r = g.api("PUT", &put, json!({ "auth": { "type": "header", "name": "X-Key" }, "secret": SHARED })).await;
@@ -1443,7 +1443,7 @@ async fn without_two_person_review_a_replaced_setting_ends_a_change_that_waited(
     let record = newest(&g, "service.credential").await;
     assert_eq!(record["detail"]["decided_by_one_person"], true, "{record}");
     let page = shown(&g, &svc).await;
-    assert!(page.get("sign_in_change").is_none_or(Value::is_null), "{page}");
+    assert!(page.get("credential_change").is_none_or(Value::is_null), "{page}");
     let records = ended(&g).await;
     assert_eq!(records.len(), 1, "{records:?}");
     let (record, detail) = (&records[0], &records[0]["detail"]);
@@ -1460,7 +1460,7 @@ async fn without_two_person_review_a_replaced_setting_ends_a_change_that_waited(
     );
     assert!(!record.to_string().contains(SHARED), "{record}");
     // Nobody puts it in effect afterwards, and no caller's token went anywhere.
-    let r = g.api_as(&rae, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": "left-from-before" })).await;
+    let r = g.api_as(&rae, "POST", &format!("/services/{svc}/approve-credential-change"), json!({ "mark": "left-from-before" })).await;
     assert_eq!(r.status, 409, "{}", r.body);
     seen_as(&g, &idp, "erin").await;
     assert_eq!(
@@ -1485,7 +1485,7 @@ async fn a_change_stored_against_a_setting_that_an_older_version_dropped_cannot_
     let (other, _, there) = stand_ins().await;
     let (svc, rae) = reviewed(&g, &base, json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
     let put = format!("/services/{svc}/credential");
-    let approve = format!("/services/{svc}/approve-sign-in");
+    let approve = format!("/services/{svc}/approve-credential-change");
     // What a version does that knows no setting for each caller's own identity, when an
     // administrator stores a credential through it: it writes the service without that setting.
     let older_version_writes = |auth: UpstreamAuth| async {
@@ -1500,12 +1500,12 @@ async fn a_change_stored_against_a_setting_that_an_older_version_dropped_cannot_
 
     let stored = g.api("PUT", &put, json!({ "identity": exchange_at(&there), "secret": SECRET })).await;
     assert_eq!((stored.status, &stored.body["waits"]), (202, &json!(true)), "{}", stored.body);
-    let mark = stored.body["sign_in_change"]["mark"].clone();
-    assert!(stored.body["sign_in_change"].get("against").is_none(), "{}", stored.body);
+    let mark = stored.body["credential_change"]["mark"].clone();
+    assert!(stored.body["credential_change"].get("against").is_none(), "{}", stored.body);
     older_version_writes(UpstreamAuth::Bearer).await;
     // An approval that had read the service before that finds at the write that the change fits no more.
     // Nothing is written.
-    let would: kronborg::domain::UpstreamIdentity = serde_json::from_value(stored.body["sign_in_change"]["identity"].clone()).unwrap();
+    let would: kronborg::domain::UpstreamIdentity = serde_json::from_value(stored.body["credential_change"]["identity"].clone()).unwrap();
     let write = kronborg::db::CredentialWrite {
         secret: Some(("http://127.0.0.1", "sealed-with-the-change")),
         auth: &UpstreamAuth::None,
@@ -1519,14 +1519,14 @@ async fn a_change_stored_against_a_setting_that_an_older_version_dropped_cannot_
 
     // The change still waits, as it was stored. The page says that it fits no more.
     let page = shown(&g, &svc).await;
-    assert_eq!((&page["sign_in_change"]["mark"], &page["sign_in_change"]["lapsed"]), (&mark, &json!(true)), "{page}");
+    assert_eq!((&page["credential_change"]["mark"], &page["credential_change"]["lapsed"]), (&mark, &json!(true)), "{page}");
     assert!(page.get("identity").is_none_or(Value::is_null), "{page}");
     // The second person is refused, and that ends it.
     let r = g.api_as(&rae, "POST", &approve, json!({ "mark": mark, "note": "as it was shown to me" })).await;
     assert_eq!(r.status, 409, "{}", r.body);
     assert!(r.body["error"].as_str().unwrap().contains("a setting that the service no longer has"), "{}", r.body);
     let page = shown(&g, &svc).await;
-    assert!(page.get("sign_in_change").is_none_or(Value::is_null), "{page}");
+    assert!(page.get("credential_change").is_none_or(Value::is_null), "{page}");
     assert!(page.get("identity").is_none_or(Value::is_null), "the change went in effect over a setting it was not stored against: {page}");
     let records = ended(&g).await;
     assert_eq!(records.len(), 1, "{records:?}");
@@ -1544,7 +1544,7 @@ async fn a_change_stored_against_a_setting_that_an_older_version_dropped_cannot_
     );
     assert_eq!((&detail["auth_now"]["type"], &detail["identity_now"]), (&json!("bearer"), &Value::Null), "{record}");
     assert_eq!(detail["identity"]["token_url"], format!("{there}/token"), "{record}");
-    assert!(g.audit("limit=1000").await.iter().all(|r| r["action"] != "sign_in.approved"));
+    assert!(g.audit("limit=1000").await.iter().all(|r| r["action"] != "service.credential.approved"));
     // Deciding about it a second time finds nothing, and no second record.
     let r = g.api_as(&rae, "POST", &approve, json!({ "mark": mark })).await;
     assert_eq!(r.status, 409, "{}", r.body);
@@ -1553,8 +1553,8 @@ async fn a_change_stored_against_a_setting_that_an_older_version_dropped_cannot_
     // Stored again, it is stored against the setting as it is now, and waits as any other.
     let again = g.api("PUT", &put, json!({ "identity": exchange_at(&there), "secret": SECRET })).await;
     assert_eq!((again.status, &again.body["waits"]), (202, &json!(true)), "{}", again.body);
-    let second = again.body["sign_in_change"]["mark"].clone();
-    assert!(shown(&g, &svc).await["sign_in_change"].get("lapsed").is_none());
+    let second = again.body["credential_change"]["mark"].clone();
+    assert!(shown(&g, &svc).await["credential_change"].get("lapsed").is_none());
     // Dropped once more under it. The one who stored it is told the same, not that somebody else has to approve:
     // nobody can.
     older_version_writes(UpstreamAuth::None).await;
@@ -1566,10 +1566,10 @@ async fn a_change_stored_against_a_setting_that_an_older_version_dropped_cannot_
     // One that fits no more can be taken away like any other, and its record says what it was.
     older_version_writes(UpstreamAuth::Bearer).await;
     let third =
-        g.api("PUT", &put, json!({ "identity": exchange_at(&there), "secret": SECRET })).await.body["sign_in_change"]["mark"].clone();
+        g.api("PUT", &put, json!({ "identity": exchange_at(&there), "secret": SECRET })).await.body["credential_change"]["mark"].clone();
     older_version_writes(UpstreamAuth::None).await;
-    g.api_as(&rae, "POST", &format!("/services/{svc}/reject-sign-in"), json!({ "mark": third })).await.ok();
-    assert_eq!(newest(&g, "sign_in.rejected").await["detail"]["lapsed"], true);
+    g.api_as(&rae, "POST", &format!("/services/{svc}/reject-credential-change"), json!({ "mark": third })).await.ok();
+    assert_eq!(newest(&g, "service.credential.rejected").await["detail"]["lapsed"], true);
     assert_eq!(ended(&g).await.len(), 2);
     // Through all of it no caller's token went to the address that waited.
     assert!(other.exchanges.lock().unwrap().is_empty());
