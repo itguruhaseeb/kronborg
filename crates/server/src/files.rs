@@ -746,10 +746,12 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
             );
         }
         // How calls sign in. All of it is one change at the gateway: the setting, the secret, who stored it.
-        // On a live service with two-person review it needs the admin role, and a change of how each
-        // caller is seen waits for a second person even then.
+        // On a live service with two-person review it needs the admin role, and another setting waits
+        // for a second person even then: how a shared credential is sent, how each caller is seen, a
+        // first credential or none at all. A new secret alone is no other setting, and does not wait.
         let held = review.on && !g.definition.reviewed.is_empty();
-        let sign_in = if held && f.identity != g.identity { When::Waits } else { When::AtOnce };
+        let other = f.auth != g.auth || f.identity != g.identity || f.secret.is_empty() != g.secret.is_empty();
+        let sign_in = if held && other { When::Waits } else { When::AtOnce };
         let role = if held && !review.admin {
             ". Two-person review is on and the service is live, so this needs the admin role, which this token does not have: the gateway will refuse it"
         } else {

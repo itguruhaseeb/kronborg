@@ -447,6 +447,20 @@ async fn apply_is_held_to_the_role_of_its_token_and_to_two_person_review() {
     assert_eq!(stored["detail"]["apply"], json!(did.run), "{stored}");
     assert!(!json!(g.audit("limit=1000").await).to_string().contains(env!("CARGO_MANIFEST_DIR")));
 
+    // Another way to send the credential is another setting under tools that are in use: it waits for a
+    // second person even when an administrator applies it, the plan says so before, and the service
+    // keeps what it had. While it waits, the plan notes it and apply sends nothing more.
+    edit(dir.path(), "services/shop.yaml", "name: X-Api-Key", "name: X-Key");
+    let plan = files::plan_for(&admin, dir.path(), allow()).await.unwrap();
+    assert_eq!(lines(&plan), ["change services/shop auth Waits", "change services/shop secret Waits"], "{}", plan.text());
+    let did = files::apply(&mut admin, dir.path(), allow(), None).await.unwrap();
+    assert_eq!(did.done, ["services/shop: how calls sign in was stored and waits for a second person"]);
+    assert_eq!(g.api("GET", "/services", Value::Null).await.ok()[0]["auth"]["name"], "X-Api-Key");
+    let plan = files::plan_for(&admin, dir.path(), allow()).await.unwrap();
+    assert_eq!((lines(&plan), plan.exit_code()), (vec!["change services/shop auth Note".to_string()], 0), "{}", plan.text());
+    assert!(files::apply(&mut admin, dir.path(), allow(), None).await.unwrap().done.is_empty());
+    edit(dir.path(), "services/shop.yaml", "name: X-Key", "name: X-Api-Key");
+
     // The same definition at another address: read at once, and nothing waits because nothing differs.
     edit(dir.path(), "services/shop.yaml", "env:CARGO_MANIFEST_DIR", "env:SHOP_SECRET");
     edit(dir.path(), "services/shop.yaml", "/openapi.json", "/openapi.json?again=1");
