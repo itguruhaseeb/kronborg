@@ -1156,6 +1156,13 @@ async fn when_the_server_names_other_sign_in_addresses_new_sign_ins_wait() {
     assert_eq!(service(&g, &svc).await["sign_in_moved"]["since"], moved["since"]);
     assert_eq!(records_of(&g, "sign_in.moved").await.len(), 1);
 
+    // A new client secret alone lifts nothing: the finding stays as it is, nobody new is signed in, and nobody's connection ends.
+    let same = json!({ "identity": page["identity"], "secret": SECRET });
+    g.api("PUT", &format!("/services/{svc}/credential"), same.clone()).await.ok();
+    assert_eq!(service(&g, &svc).await["sign_in_moved"], moved);
+    assert_eq!(bob.go_to_desk(&g, &d, json!({ "service": "desk" }), "x-1").await.expect_err("held").status, 409);
+    assert!(records_of(&g, "connection.end").await.is_empty());
+
     // A reviewer decides that the approved addresses stay. It is a reviewer's decision, about exactly these addresses.
     let (pat, rita) = (g.operator("pat", &["publisher"]).await, g.operator("rita", &["reviewer"]).await);
     let keep = format!("/services/{svc}/keep-sign-in");
@@ -1168,6 +1175,9 @@ async fn when_the_server_names_other_sign_in_addresses_new_sign_ins_wait() {
     assert_eq!(kept["sign_in_moved"]["kept_by"], "operator:rita", "{kept}");
     assert_eq!(g.api_as(&rita, "POST", &keep, json!({ "mark": moved["mark"] })).await.status, 409, "decided once");
     assert_eq!(records_of(&g, "sign_in.keep").await[0]["actor"], "operator:rita");
+    // Storing the client secret again does not undo that decision either.
+    g.api("PUT", &format!("/services/{svc}/credential"), same).await.ok();
+    assert_eq!(service(&g, &svc).await["sign_in_moved"]["kept_by"], "operator:rita");
     // New sign-ins go on, at the approved addresses.
     let done = bob.connect_with(&g, &d, json!({ "service": "desk" }), "b-2").await;
     assert_eq!(done.location, "/#/connections?service=desk&result=connected", "{}", done.body);

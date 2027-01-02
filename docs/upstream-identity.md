@@ -283,7 +283,7 @@ The gateway reads the server once more. If it names other addresses now than the
 
 ### The reading account
 
-The gateway needs one account at the vendor to list the tools with. An administrator connects it: `POST /api/connections/start` with `{"service": "desk", "reader": true}`, signed in to the console with their company account, and then the vendor's own sign-in in the browser. Use an account that sees what your people are to be offered, such as a service account, and not a person's own.
+The gateway needs one account at the vendor to list the tools with. An administrator connects it: `POST /api/connections/start` with `{"service": "desk", "reader": true}`, signed in to the console with their company account, and then the vendor's own sign-in in the browser. Use an account that sees what your people are to be offered, such as a service account, and not a person's own. Whoever connects the reading account is the first person who is sent to the sign-in address, and no reviewer has looked at it yet: read `identity.authorization_url` on the service before you sign in there.
 
 - **What the reading account lists becomes the first revision**, right after it is connected (recorded as `service.read`), and a reviewer decides about it like about any other. The [checks for changes](governance.md#when-a-source-changes) read with it from then on.
 - **Its token is never sent with a call.** No caller is the reading account, and a call that would go out with it is stopped in the gateway. A person who has not connected is told where to connect, also while the reading account is connected.
@@ -313,7 +313,7 @@ Then somebody decides:
 - **The addresses the service holds stay.** A reviewer sends `POST /api/services/{id}/keep-sign-in` with `{"mark": "<the mark shown>", "note": "..."}`. New sign-ins go on at the addresses the service holds, `sign_in_moved` stays on the service with `kept_by`, and the record `sign_in.keep` names the reviewer. Should the server name yet other addresses later, it is asked again.
 - **The new addresses are taken.** An administrator stores the sign-in setting again (`PUT /api/services/{id}/credential` with `identity` and the client secret). As with every change of that setting, every connection ends, each person connects again at the new addresses, and the reading account is connected again.
 
-Where the server goes back to naming the addresses the service holds, the hold ends by itself (`sign_in.back`). A check that could not read the documents changes nothing in either direction.
+Storing the client secret again, with the addresses as they are, changes nothing about this: the hold stays, and so does a reviewer's decision. Where the server goes back to naming the addresses the service holds, the hold ends by itself (`sign_in.back`). A check that could not read the documents changes nothing in either direction.
 
 ### Limits at an upstream MCP server
 

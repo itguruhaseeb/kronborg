@@ -1240,8 +1240,16 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         ));
     }
     s.auth = b.auth;
-    // What a check found about the sign-in addresses was about the setting that is replaced now.
-    app.db.modify_watch(&s.id, |w| w.sign_in.take().is_some()).await?;
+    // What a check found about the sign-in addresses was about the addresses the setting held. It
+    // goes when they change, and stays when they do not: a new client secret alone lifts no hold,
+    // and undoes no reviewer's decision to keep the addresses.
+    let read_ones = |i: Option<&UpstreamIdentity>| {
+        crate::connections::settings(i).filter(|set| set.for_mcp() && !set.found_at.is_empty()).map(|set| set.addresses_mark())
+    };
+    let before_and_after = (read_ones(s.identity.as_ref()), read_ones(identity.as_ref()));
+    if before_and_after.0.is_none() || before_and_after.0 != before_and_after.1 {
+        app.db.modify_watch(&s.id, |w| w.sign_in.take().is_some()).await?;
+    }
     // The change told the other replicas already. This one loads it before it answers.
     app.refresh().await?;
     // The connections that were read before the change end here, and everybody connects again.
