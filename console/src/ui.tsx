@@ -392,6 +392,16 @@ export const named = (label: string | null | undefined, shown?: string) => {
 };
 
 /**
+ * The same for a column where people stand beside the gateway's own labels, such as the actor of
+ * an audit record: the label first and the name after it. A name that was made to look like a label
+ * then cannot be read as another actor, whatever characters it uses.
+ */
+export const labelled = (label: string | null | undefined, shown?: string) => {
+  const was = shown ?? label ?? "";
+  const name = names[label ?? ""];
+  return name && name !== was ? `${was} (${name})` : was;
+};
+/**
  * A reviewer as a page shows them: what the gateway knows them by, without the word that says how they
  * signed in, and before it the name they signed in with where one is kept. The gateway's own sentences
  * never hold the name, so a forgotten name is gone from every page at once.
