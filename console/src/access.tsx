@@ -130,7 +130,14 @@ export function Audit({ search = "" }: { search?: string }) {
   const [open, setOpen] = useState("");
   const [limit, setLimit] = useState(100);
   const { data, error, reload } = useApi<AuditRow[]>(`/audit?kind=${kind}&outcome=${outcomes.join(",")}&q=${encodeURIComponent(q)}&limit=${limit}`);
-  const [report, setReport] = useState<{ ok: boolean; records: number; chains: { chain: string; problem: string | null }[] } | null>(null);
+  const [report, setReport] = useState<{
+    ok: boolean;
+    records: number;
+    removed?: number;
+    chains: { chain: string; problem: string | null; removed_through?: string | null }[];
+  } | null>(null);
+  // Records removed for their age: how many, and the time of the youngest of them.
+  const removedThrough = report?.chains.map((c) => c.removed_through || "").sort().pop();
   const act = useAction();
   return (
     <Page
@@ -146,7 +153,10 @@ export function Audit({ search = "" }: { search?: string }) {
       {report && (
         <p className={`notice ${report.ok ? "good" : "bad"}`} role="status">
           {report.ok
-            ? `Intact. ${num(report.records)} records in ${report.chains.length} ${report.chains.length === 1 ? "chain" : "chains"} match their signatures.`
+            ? `Intact. ${num(report.records)} records in ${report.chains.length} ${report.chains.length === 1 ? "chain" : "chains"} match their signatures.` +
+              (report.removed && removedThrough
+                ? ` ${num(report.removed)} older records were removed for their age, the last of them from ${new Date(removedThrough).toLocaleString()}, and the chains were checked from the signed checkpoints left in their place.`
+                : "")
             : `Tampering or loss detected: ${report.chains.filter((c) => c.problem).map((c) => c.problem).join("; ")}.`}
         </p>
       )}

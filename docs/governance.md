@@ -329,7 +329,18 @@ Each record's signature covers the record before it, keyed by the master key. Ed
 
 A call starts only when the log has room for its record. With `KRONBORG_AUDIT_SYNC=true`, its result is also held back until the record is committed.
 
-The gateway never deletes audit records. Plan for the growth, and archive before deleting, since a gap shows as a broken chain.
+### How long records are kept
+
+Unless you say otherwise the gateway keeps every record, and the table grows. With `KRONBORG_AUDIT_RETENTION_DAYS` set, records older than that many days are removed, about once an hour, by one replica at a time.
+
+- **What goes.** Always the oldest part of a chain, up to the first record that is not yet old enough. Nothing is taken out of the middle.
+- **What stands in its place.** A checkpoint: how many records the chain had up to there, the signature of the last one, which the next record is chained to, and its time, signed with the same key. **Verify the chains** starts from the checkpoint, and says for each chain how many records were removed, through which time and when. A record changed or removed after the checkpoint is found as before. A checkpoint that was changed is found by its signature, one that was taken away by the records that then have nothing before them, and an earlier one put back in its place by the records that are missing after it.
+- **Checked before it goes.** The part to be removed is verified first. If a record in it was changed, nothing of that chain is removed: a checkpoint would sign the change away. The chain then stays whole, **Verify the chains** reports the record, the process log has an error line, and `kronborg_audit_removals_total{result="refused"}` counts it. `result="removed"` counts the records that went.
+- **On record.** Each removal is a record itself, `audit.remove` by `gateway`: the chain, the number of the last record removed, its signature and time, how many went, and the limit that applied. Nothing else is in it. While that record is kept, it also gives away a checkpoint of a chain that has no records left.
+- **What holds it back.** Some records are still read. Removal stops before the records of a call that an approver can still [take back](#undo), of a request that still waits in the [inbox](#approvals-inbox), and of the issue of an agent's key from before 0.2, which does not itself say who issued it: two-person review reads that from the log. Once the undo's time is over, the request is decided or the key is replaced, they go with the rest.
+- **What goes with the records.** [Runs](#runs), who approved a call and what was undone are read from the log. A run older than the limit is gone from the console too.
+- **If you need them longer.** Nothing is exported before it is removed. The process log carries every record, so keep that log for as long as you need the records. How long that is for you is not something this document can say.
+- **What it does not change.** Someone who can write to the database can still cut off the end of the newest chains: what a replica wrote after the last start of another one. And every replica has to run a version that knows checkpoints. An earlier one reports the removed records as missing.
 
 ## The Overview
 

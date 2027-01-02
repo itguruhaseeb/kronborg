@@ -87,6 +87,18 @@ pub struct AuditRow {
     pub hash: String,
 }
 
+/// What is left of the oldest records of a chain after they were removed: the number of the last
+/// one, its hash, which the next record is chained to, and its time.
+#[derive(Debug, Clone, Serialize)]
+pub struct Checkpoint {
+    pub chain: String,
+    pub seq: i64,
+    pub hash: String,
+    pub through: String,
+    pub made: String,
+    pub mac: String,
+}
+
 /// A call that can be taken back, or could.
 #[derive(Debug, Clone)]
 pub struct UndoRow {
@@ -308,6 +320,10 @@ impl Db {
              upstream_subject TEXT NOT NULL, account_name TEXT NOT NULL, account_key TEXT NOT NULL, created_at BIGINT NOT NULL, \
              used_at BIGINT NOT NULL, renewing_until BIGINT NOT NULL)",
             "CREATE UNIQUE INDEX IF NOT EXISTS connections_owner ON connections (service, owner)",
+            // What stands in place of the oldest records of a chain once they were removed for their age:
+            // how many there were, the hash of the last of them and when it was written, signed with the key.
+            "CREATE TABLE IF NOT EXISTS audit_checkpoints (chain TEXT PRIMARY KEY, seq BIGINT NOT NULL, hash TEXT NOT NULL, \
+             through TEXT NOT NULL, made TEXT NOT NULL, mac TEXT NOT NULL)",
             // 1 while operator tokens are refused, except an emergency token.
             "INSERT INTO meta (name, value) VALUES ('tokens_off', 0) ON CONFLICT (name) DO NOTHING",
         ])
@@ -895,6 +911,34 @@ impl Db {
             crate::audit::Together::ConnectionEnd { id } => {
                 sqlx::query("DELETE FROM connections WHERE id = $1").bind(id).execute(&mut *tx).await?.rows_affected() == 1
             }
+            crate::audit::Together::Removal { from, checkpoint: c } => {
+                // One replica at a time. Every statement here writes, so that SQLite takes its turn
+                // from the first one, and each says by its count whether the chain is still as the
+                // replica that asks found it: exactly these records there, and the checkpoint where it was.
+                if !self.sqlite {
+                    sqlx::query("SELECT pg_advisory_xact_lock(4120340028001)::text").execute(&mut *tx).await?;
+                }
+                let gone = sqlx::query("DELETE FROM audit WHERE chain = $1 AND seq > $2 AND seq <= $3")
+                    .bind(&c.chain)
+                    .bind(from)
+                    .bind(c.seq)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                let moved = if gone != (c.seq - from).max(0) as u64 || c.seq <= *from {
+                    0
+                } else if *from == 0 {
+                    let q = "INSERT INTO audit_checkpoints (chain, seq, hash, through, made, mac) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (chain) DO NOTHING";
+                    let q = sqlx::query(q).bind(&c.chain).bind(c.seq).bind(&c.hash).bind(&c.through).bind(&c.made).bind(&c.mac);
+                    q.execute(&mut *tx).await?.rows_affected()
+                } else {
+                    let q =
+                        "UPDATE audit_checkpoints SET seq = $1, hash = $2, through = $3, made = $4, mac = $5 WHERE chain = $6 AND seq = $7";
+                    let q = sqlx::query(q).bind(c.seq).bind(&c.hash).bind(&c.through).bind(&c.made).bind(&c.mac).bind(&c.chain);
+                    q.bind(from).execute(&mut *tx).await?.rows_affected()
+                };
+                moved == 1
+            }
         };
         if !applied {
             tx.rollback().await?;
@@ -1268,9 +1312,39 @@ impl Db {
         rows.iter().map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).collect()
     }
 
+    /// Every chain, oldest first: those with records and those of which only a checkpoint is left.
     pub async fn audit_chains(&self) -> anyhow::Result<Vec<String>> {
-        let rows = sqlx::query("SELECT DISTINCT chain FROM audit ORDER BY chain").fetch_all(&self.pool).await?;
+        let rows =
+            sqlx::query("SELECT chain FROM audit UNION SELECT chain FROM audit_checkpoints ORDER BY 1").fetch_all(&self.pool).await?;
         rows.iter().map(|r| Ok(r.try_get(0)?)).collect()
+    }
+
+    pub async fn audit_checkpoints(&self) -> anyhow::Result<Vec<Checkpoint>> {
+        let rows =
+            sqlx::query("SELECT chain, seq, hash, through, made, mac FROM audit_checkpoints ORDER BY chain").fetch_all(&self.pool).await?;
+        rows.iter().map(checkpoint).collect()
+    }
+
+    pub async fn audit_checkpoint(&self, chain: &str) -> anyhow::Result<Option<Checkpoint>> {
+        let q = "SELECT chain, seq, hash, through, made, mac FROM audit_checkpoints WHERE chain = $1";
+        sqlx::query(q).bind(chain).fetch_optional(&self.pool).await?.as_ref().map(checkpoint).transpose()
+    }
+
+    /// The hash of one record, if it is there.
+    pub async fn audit_hash(&self, chain: &str, seq: i64) -> anyhow::Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT hash FROM audit WHERE chain = $1 AND seq = $2")
+            .bind(chain)
+            .bind(seq)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// When the oldest call was made that an approver can still take back, or that still waits
+    /// for an approver or for its approved run: the log's records about it are still read.
+    pub async fn audit_needed_since(&self, now: i64) -> anyhow::Result<Option<i64>> {
+        let q = "SELECT MIN(t) FROM (SELECT MIN(created_at) AS t FROM undoables WHERE sealed <> '' AND expires_at >= $1 \
+                 UNION ALL SELECT MIN(created_at) AS t FROM approvals WHERE status IN ('waiting', 'approved') AND expires_at >= $2) x";
+        Ok(sqlx::query_scalar::<_, Option<i64>>(q).bind(now).bind(now).fetch_one(&self.pool).await?)
     }
 
     pub async fn audit_page(&self, chain: &str, after: i64) -> anyhow::Result<Vec<AuditRow>> {
@@ -1282,11 +1356,14 @@ impl Db {
         rows.iter().map(audit_row).collect()
     }
 
-    /// The last record of every chain.
+    /// The last record of every chain. Of a chain whose records were all removed for their age,
+    /// the last one that it had, as its checkpoint says.
     pub async fn audit_heads(&self) -> anyhow::Result<Vec<(String, i64, String)>> {
         let rows = sqlx::query(
             "SELECT a.chain, a.seq, a.hash FROM audit a JOIN (SELECT chain, MAX(seq) AS seq FROM audit GROUP BY chain) m \
-             ON a.chain = m.chain AND a.seq = m.seq ORDER BY a.chain DESC LIMIT 200",
+             ON a.chain = m.chain AND a.seq = m.seq \
+             UNION ALL SELECT c.chain, c.seq, c.hash FROM audit_checkpoints c WHERE NOT EXISTS (SELECT 1 FROM audit a WHERE a.chain = c.chain) \
+             ORDER BY 1 DESC LIMIT 200",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1313,6 +1390,24 @@ impl Db {
         let row = sqlx::query("SELECT * FROM audit WHERE chain = $1 AND seq = 1").bind(chain).fetch_optional(&self.pool).await?;
         row.as_ref().map(audit_row).transpose()
     }
+
+    /// The newest chain and its checkpoint, on a database that may be of a version without checkpoints.
+    pub async fn audit_newest(&self) -> anyhow::Result<Option<(String, Option<Checkpoint>)>> {
+        let with: Option<String> = sqlx::query_scalar("SELECT MAX(chain) FROM audit").fetch_one(&self.pool).await?;
+        let q = "SELECT chain, seq, hash, through, made, mac FROM audit_checkpoints ORDER BY chain DESC LIMIT 1";
+        // No such table: nothing was ever removed here.
+        let left = sqlx::query(q).fetch_optional(&self.pool).await.ok().flatten().as_ref().map(checkpoint).transpose()?;
+        Ok(match (with, left) {
+            (Some(w), Some(c)) if c.chain >= w => Some((c.chain.clone(), Some(c))),
+            (Some(w), _) => {
+                let q = "SELECT chain, seq, hash, through, made, mac FROM audit_checkpoints WHERE chain = $1";
+                let c = sqlx::query(q).bind(&w).fetch_optional(&self.pool).await.ok().flatten().as_ref().map(checkpoint).transpose()?;
+                Some((w, c))
+            }
+            (None, Some(c)) => Some((c.chain.clone(), Some(c))),
+            (None, None) => None,
+        })
+    }
 }
 
 /// Writes one record. Safe to repeat: a chain has one writer, so a conflict means the record is already there.
@@ -1335,6 +1430,17 @@ async fn insert_audit_row(tx: &mut sqlx::AnyConnection, r: &AuditRow) -> anyhow:
     .execute(tx)
     .await?;
     Ok(())
+}
+
+fn checkpoint(r: &AnyRow) -> anyhow::Result<Checkpoint> {
+    Ok(Checkpoint {
+        chain: r.try_get("chain")?,
+        seq: r.try_get("seq")?,
+        hash: r.try_get("hash")?,
+        through: r.try_get("through")?,
+        made: r.try_get("made")?,
+        mac: r.try_get("mac")?,
+    })
 }
 
 fn audit_row(r: &AnyRow) -> anyhow::Result<AuditRow> {

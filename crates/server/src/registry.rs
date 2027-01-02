@@ -850,6 +850,10 @@ pub async fn background(app: App) {
         if n == 1 || n.is_multiple_of(3600) {
             crate::connections::sweep(&app).await;
         }
+        // Audit records past their time go, two minutes after the start and every hour from then.
+        if n % 3600 == 120 {
+            crate::retention::pass(&app, now).await;
+        }
         if n.is_multiple_of(60) {
             let _ = app.db.forget_replicas(now - 300).await;
             app.limiter.sweep(now);

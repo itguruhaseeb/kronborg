@@ -6,9 +6,15 @@
 //! opens by recording the heads of the chains before it, which exposes later
 //! truncation of those. Truncating the newest chain can only be caught by
 //! comparing with the copy in the process log.
+//!
+//! Records can be removed for their age, the oldest part of a chain at a time. What is left in
+//! their place is a checkpoint: how many records there were, the hash of the last one, which the
+//! next record is chained to, and its time, signed with the same key. Verification starts there.
+//! Each removal is also a record, so a checkpoint that is taken away or put back is seen for as
+//! long as that record is kept.
 
 use crate::crypto::Keys;
-use crate::db::{AuditRow, Db};
+use crate::db::{AuditRow, Checkpoint, Db};
 use crate::domain::now;
 use kronborg_compiler::canonical;
 use serde::Serialize;
@@ -49,6 +55,10 @@ pub enum Together {
     Connection(Box<crate::db::ConnectionRow>),
     /// The end of a connection: its tokens leave the database with the record of why. It applies to the one that ends it.
     ConnectionEnd { id: String },
+    /// The oldest records of a chain are removed, after `from` and through the checkpoint's number,
+    /// and the checkpoint takes their place. It applies only while the chain is as it was found:
+    /// those records all there, and its checkpoint at `from`.
+    Removal { from: i64, checkpoint: Box<Checkpoint> },
 }
 
 /// What became of a change that was to be stored with its record.
@@ -264,33 +274,72 @@ async fn write_loop(db: Db, keys: Keys, chain: String, mut rx: mpsc::Receiver<It
     }
 }
 
-/// Whether the audit log in this database was written with this key, judged by the first record
-/// of its newest chain. `None` when there is no record yet. Reads one record and changes nothing.
+/// The signature of a checkpoint. It begins with a word that no record's signature begins with:
+/// a record is signed after the hash before it, or after nothing.
+fn checkpoint_mac(mac: &dyn Fn(&str, &str) -> String, c: &Checkpoint) -> String {
+    mac("checkpoint", &canonical(&json!({ "chain": c.chain, "seq": c.seq, "hash": c.hash, "through": c.through, "made": c.made })))
+}
+
+/// Whether the audit log in this database was written with this key, judged by the first thing of
+/// its newest chain that is still there. `None` when there is no record yet. Changes nothing.
 pub async fn key_fits(db: &Db, keys: &Keys) -> anyhow::Result<Option<bool>> {
-    let Some(chain) = db.audit_chains().await?.pop() else { return Ok(None) };
-    Ok(db.audit_first(&chain).await?.map(|r| keys.audit_mac("", &body(&r)) == r.hash))
+    let mac = |prev: &str, body: &str| keys.audit_mac(prev, body);
+    Ok(match db.audit_newest().await? {
+        None => None,
+        Some((_, Some(c))) => Some(checkpoint_mac(&mac, &c) == c.mac),
+        Some((chain, None)) => db.audit_first(&chain).await?.map(|r| mac("", &body(&r)) == r.hash),
+    })
 }
 
-#[derive(Debug, Serialize)]
-pub struct ChainReport {
-    pub chain: String,
+/// Whether the first thing of a chain that is still there verifies under `mac`: its checkpoint
+/// where it has one, otherwise its first record. `mac` takes the hash before and the body, as
+/// `Keys::audit_mac` does. For telling which key a chain was written with.
+pub async fn chain_fits(db: &Db, chain: &str, mac: &dyn Fn(&str, &str) -> String) -> anyhow::Result<bool> {
+    if let Some(c) = db.audit_checkpoint(chain).await? {
+        return Ok(checkpoint_mac(mac, &c) == c.mac);
+    }
+    Ok(db.audit_first(chain).await?.is_some_and(|r| mac("", &body(&r)) == r.hash))
+}
+
+/// What a pass that removes old records did.
+#[derive(Debug, Default)]
+pub struct Removed {
     pub records: i64,
-    pub ok: bool,
-    pub problem: Option<String>,
-    pub head: String,
+    /// Chains that were left whole because their oldest part does not verify, and why.
+    pub refused: Vec<(String, String)>,
 }
 
-pub async fn verify(db: &Db, keys: &Keys) -> anyhow::Result<Vec<ChainReport>> {
-    let mut reports = vec![];
-    // (chain, seq) -> (hash, chain that vouches for it)
-    let mut anchors: HashMap<(String, i64), (String, String)> = HashMap::new();
-    let mut seen: HashMap<(String, i64), String> = HashMap::new();
-    let mut chains = db.audit_chains().await?;
-    // Later chains vouch for earlier ones, and chain ids sort by time.
-    chains.sort_unstable_by(|a, b| b.cmp(a));
-    for chain in chains {
-        let (mut prev, mut seq) = (String::new(), 0i64);
-        let mut problem = None;
+/// How many records one removal takes. Each is one short transaction in the writer's own order,
+/// so records of calls are written between two of them.
+const STEP: i64 = 20_000;
+
+/// Removes from every chain its records from before `before`, the oldest part and nothing after
+/// the first record that is younger, and leaves a checkpoint in their place.
+///
+/// The part to be removed is verified first, all of it. A checkpoint vouches for what it replaces,
+/// so one made over a record that was changed would sign the change away. Such a chain is left
+/// whole and named in the answer.
+pub async fn remove_before(db: &Db, keys: &Keys, audit: &Audit, before: &str) -> anyhow::Result<Removed> {
+    remove_in_steps(db, keys, audit, before, STEP).await
+}
+
+/// As `remove_before`, with at most `step` records to a removal.
+pub async fn remove_in_steps(db: &Db, keys: &Keys, audit: &Audit, before: &str, step: i64) -> anyhow::Result<Removed> {
+    let mac = |prev: &str, body: &str| keys.audit_mac(prev, body);
+    let mut out = Removed::default();
+    for chain in db.audit_chains().await? {
+        let at = db.audit_checkpoint(&chain).await?;
+        if let Some(c) = &at
+            && checkpoint_mac(&mac, c) != c.mac
+        {
+            out.refused.push((chain, "its checkpoint was altered".into()));
+            continue;
+        }
+        let (mut prev, mut seq) = at.map(|c| (c.hash, c.seq)).unwrap_or_default();
+        let mut from = seq;
+        // Where each removal ends: the record's number, hash and time.
+        let mut ends: Vec<(i64, String, String)> = vec![];
+        let (mut last, mut problem) = (None, None);
         'pages: loop {
             let page = db.audit_page(&chain, seq).await?;
             if page.is_empty() {
@@ -301,35 +350,206 @@ pub async fn verify(db: &Db, keys: &Keys) -> anyhow::Result<Vec<ChainReport>> {
                     problem = Some(format!("records {} to {} are missing", seq + 1, r.seq - 1));
                     break 'pages;
                 }
-                if keys.audit_mac(&prev, &body(&r)) != r.hash {
+                if mac(&prev, &body(&r)) != r.hash {
                     problem = Some(format!("record {} was altered", r.seq));
                     break 'pages;
                 }
-                if r.action == "chain.open" {
-                    for p in r.detail["previous"].as_array().into_iter().flatten() {
-                        if let (Some(c), Some(s), Some(h)) = (p["chain"].as_str(), p["seq"].as_i64(), p["hash"].as_str()) {
-                            anchors.insert((c.into(), s), (h.into(), chain.clone()));
-                        }
-                    }
+                // The time is read after the signature was found good: it is part of what is signed.
+                if r.at.as_str() >= before {
+                    break 'pages;
                 }
-                let key = (chain.clone(), r.seq);
-                if anchors.contains_key(&key) {
-                    seen.insert(key, r.hash.clone());
+                (prev, seq) = (r.hash.clone(), r.seq);
+                if (seq - from) % step.max(1) == 0 {
+                    ends.push((r.seq, r.hash, r.at));
+                    last = None;
+                } else {
+                    last = Some((r.seq, r.hash, r.at));
                 }
-                (prev, seq) = (r.hash, r.seq);
             }
         }
-        reports.push(ChainReport { chain, records: seq, ok: problem.is_none(), problem, head: prev });
-    }
-    for ((chain, seq), (hash, by)) in &anchors {
-        if seen.get(&(chain.clone(), *seq)) == Some(hash) {
+        if let Some(problem) = problem {
+            // Another replica may have removed records while this one read them. Then the
+            // checkpoint has moved, nothing is wrong, and that replica goes on with this chain.
+            if db.audit_checkpoint(&chain).await?.map_or(0, |c| c.seq) == from {
+                out.refused.push((chain, problem));
+            }
             continue;
         }
-        let msg = format!("record {seq} existed when chain {by} opened, but is gone or different now");
+        ends.extend(last);
+        for (seq, hash, through) in ends {
+            let mut c = Checkpoint { chain: chain.clone(), seq, hash, through, made: now(), mac: String::new() };
+            c.mac = checkpoint_mac(&mac, &c);
+            let event = Event {
+                kind: "system",
+                actor: "gateway".into(),
+                action: "audit.remove".into(),
+                target: chain.clone(),
+                outcome: "ok".into(),
+                detail: json!({ "chain": c.chain, "seq": c.seq, "hash": c.hash, "through": c.through, "removed": seq - from, "before": before }),
+            };
+            let change = Together::Removal { from, checkpoint: Box::new(c) };
+            match audit.reserve().await?.fill_with(event, change).await {
+                Ok(Stored::Yes) => {
+                    out.records += seq - from;
+                    from = seq;
+                }
+                // Another replica was there first, or the database did not take it. The next pass goes on.
+                _ => break,
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChainReport {
+    pub chain: String,
+    /// The records that are there.
+    pub records: i64,
+    pub ok: bool,
+    pub problem: Option<String>,
+    pub head: String,
+    /// How many of the chain's oldest records were removed for their age. Verification started after them.
+    pub removed: i64,
+    /// The time of the last removed record, and when it was removed.
+    pub removed_through: Option<String>,
+    pub removed_at: Option<String>,
+}
+
+/// What a verified record says about another chain.
+struct Anchor {
+    hash: String,
+    by: String,
+    /// The record says that the chain's records through this one were removed. Otherwise: that this
+    /// record was the chain's last when the other chain opened.
+    removed: bool,
+}
+
+pub async fn verify(db: &Db, keys: &Keys) -> anyhow::Result<Vec<ChainReport>> {
+    let mac = |prev: &str, body: &str| keys.audit_mac(prev, body);
+    let mut reports = vec![];
+    let mut anchors: HashMap<(String, i64), Anchor> = HashMap::new();
+    let mut seen: HashMap<(String, i64), String> = HashMap::new();
+    let mut checkpoints: HashMap<String, Checkpoint> = db.audit_checkpoints().await?.into_iter().map(|c| (c.chain.clone(), c)).collect();
+    let mut chains = db.audit_chains().await?;
+    // Later chains vouch for earlier ones, and chain ids sort by time.
+    chains.sort_unstable_by(|a, b| b.cmp(a));
+    for chain in chains {
+        // Records can be removed while they are read here. Then the checkpoint has moved, and the
+        // chain is read again from where it is now.
+        let (at, from, seq, prev, problem) = loop {
+            let at = checkpoints.get(&chain).cloned();
+            let (mut prev, mut seq) = at.as_ref().map(|c| (c.hash.clone(), c.seq)).unwrap_or_default();
+            let from = seq;
+            let mut problem = at.as_ref().filter(|c| checkpoint_mac(&mac, c) != c.mac).map(|_| "its checkpoint was altered".to_string());
+            'pages: while problem.is_none() {
+                let page = db.audit_page(&chain, seq).await?;
+                if page.is_empty() {
+                    break;
+                }
+                for r in page {
+                    if r.seq != seq + 1 {
+                        problem = Some(format!("records {} to {} are missing", seq + 1, r.seq - 1));
+                        break 'pages;
+                    }
+                    if mac(&prev, &body(&r)) != r.hash {
+                        problem = Some(format!("record {} was altered", r.seq));
+                        break 'pages;
+                    }
+                    let said: Vec<&Value> = match r.action.as_str() {
+                        "chain.open" => r.detail["previous"].as_array().into_iter().flatten().collect(),
+                        "audit.remove" => vec![&r.detail],
+                        _ => vec![],
+                    };
+                    for p in said {
+                        if let (Some(c), Some(s), Some(h)) = (p["chain"].as_str(), p["seq"].as_i64(), p["hash"].as_str()) {
+                            // What says that records were removed stays, whatever else is said of the same record.
+                            let removed = r.action == "audit.remove";
+                            if removed || !anchors.get(&(c.to_string(), s)).is_some_and(|a| a.removed) {
+                                anchors.insert((c.into(), s), Anchor { hash: h.into(), by: chain.clone(), removed });
+                            }
+                        }
+                    }
+                    let key = (chain.clone(), r.seq);
+                    if anchors.contains_key(&key) {
+                        seen.insert(key, r.hash.clone());
+                    }
+                    (prev, seq) = (r.hash, r.seq);
+                }
+            }
+            if problem.is_some()
+                && let Some(now) = db.audit_checkpoint(&chain).await?
+                && now.seq != from
+            {
+                checkpoints.insert(chain.clone(), now);
+                continue;
+            }
+            break (at, from, seq, prev, problem);
+        };
+        reports.push(ChainReport {
+            chain,
+            records: seq - from,
+            ok: problem.is_none(),
+            problem,
+            head: prev,
+            removed: from,
+            removed_through: at.as_ref().map(|c| c.through.clone()),
+            removed_at: at.map(|c| c.made),
+        });
+    }
+    // A removal that was recorded after the checkpoints were read: they are read once more for what does not fit.
+    let mut fresh: Option<HashMap<String, Checkpoint>> = None;
+    let doubtful: Vec<(String, i64)> = anchors.keys().cloned().collect();
+    for (chain, seq) in &doubtful {
+        let a = &anchors[&(chain.clone(), *seq)];
+        let fits = |at: Option<&Checkpoint>| match at {
+            Some(c) if c.seq > *seq => Some(true),
+            Some(c) if c.seq == *seq => Some(c.hash == a.hash),
+            _ => None,
+        };
+        let mut by_checkpoint = fits(checkpoints.get(chain));
+        if by_checkpoint != Some(true) {
+            if fresh.is_none() {
+                fresh = Some(db.audit_checkpoints().await?.into_iter().map(|c| (c.chain.clone(), c)).collect());
+            }
+            by_checkpoint = fits(fresh.as_ref().and_then(|f| f.get(chain)));
+        }
+        let msg = if a.removed {
+            // The checkpoint is where the record says, or further on.
+            if by_checkpoint == Some(true) {
+                continue;
+            }
+            format!(
+                "chain {} recorded that records through {seq} were removed, but the checkpoint that says so is gone or different now",
+                a.by
+            )
+        } else {
+            let there = match by_checkpoint {
+                Some(there) => there,
+                None => match seen.get(&(chain.clone(), *seq)) {
+                    Some(hash) => *hash == a.hash,
+                    // Not read yet when the record that names it was: a chain that is younger than the one that speaks of it.
+                    None => db.audit_hash(chain, *seq).await?.is_some_and(|hash| hash == a.hash),
+                },
+            };
+            if there {
+                continue;
+            }
+            format!("record {seq} existed when chain {} opened, but is gone or different now", a.by)
+        };
         match reports.iter_mut().find(|r| r.chain == *chain) {
             Some(r) if r.ok => (r.ok, r.problem) = (false, Some(msg)),
             Some(_) => {}
-            None => reports.push(ChainReport { chain: chain.clone(), records: 0, ok: false, problem: Some(msg), head: String::new() }),
+            None => reports.push(ChainReport {
+                chain: chain.clone(),
+                records: 0,
+                ok: false,
+                problem: Some(msg),
+                head: String::new(),
+                removed: 0,
+                removed_through: None,
+                removed_at: None,
+            }),
         }
     }
     Ok(reports)

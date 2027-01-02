@@ -2531,5 +2531,6 @@ async fn read_audit(State(app): State<App>, op: Operator, Query(q): Query<AuditQ
 async fn verify_audit(State(app): State<App>, op: Operator) -> Api {
     need(&op, Role::Auditor)?;
     let chains = audit::verify(&app.db, &app.keys).await?;
-    Ok(Json(json!({ "ok": chains.iter().all(|c| c.ok), "records": chains.iter().map(|c| c.records).sum::<i64>(), "chains": chains })))
+    let (records, removed) = chains.iter().fold((0, 0), |(n, gone), c| (n + c.records, gone + c.removed));
+    Ok(Json(json!({ "ok": chains.iter().all(|c| c.ok), "records": records, "removed": removed, "chains": chains })))
 }
