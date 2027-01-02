@@ -129,8 +129,9 @@ jobs:
       # built above over it, then back. The end-to-end test runs at each of the three, by the version
       # that serves, and it reads the whole audit log for its signatures. After the way back the
       # released version serves a database that this version has created its tables and records in, and
-      # that holds a service only this version could make (deploy/helm/ci/newer.py).
-      - name: The released version is installed, upgraded to this one and rolled back
+      # that holds services only this version could make (deploy/helm/ci/newer.py). Then forward again,
+      # where what this version left must still be there.
+      - name: The released version is installed, upgraded to this one, rolled back, and upgraded again
         run: |
           set -euo pipefail
           was="$(git ls-remote --tags origin 'v*' | sed 's|.*refs/tags/v||' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
@@ -173,8 +174,14 @@ jobs:
           helm upgrade kronborg deploy/helm/kronborg -f deploy/helm/ci/values.yaml --set 'oidc.issuers={https://sign-in.invalid/realms/ci}' --wait --timeout 180s
           serves kronborg:ci
           e2e .
-          # The test above leaves only what the release also knows. This leaves a service that it does not.
-          deploy/helm/ci/newer.py make --url http://127.0.0.1:8080 --token "$TOKEN" --api http://demo-api:9100 --token-url http://postgres:5432/token
+          # The test above leaves only what the release also knows. This leaves two services that it does not,
+          # one of them with a change of its sign-in setting that waits for a second person. A change waits only
+          # under two-person review, which the end-to-end test cannot run under, so that is switched on here.
+          newer=(--set 'oidc.issuers={https://sign-in.invalid/realms/ci}' --set oidc.console.clientId=kronborg-console --set twoPersonReview=true)
+          helm upgrade kronborg deploy/helm/kronborg -f deploy/helm/ci/values.yaml "${newer[@]}" --wait --timeout 180s
+          serves kronborg:ci
+          deploy/helm/ci/newer.py make --url http://127.0.0.1:8080 --token "$TOKEN" --api http://demo-api:9100 \
+            --token-url http://postgres:5432/token --sign-in http://postgres:5432 --state "$RUNNER_TEMP/newer-state.json"
           echo "::endgroup::"
 
           echo "::group::Rolled back to the released version"
@@ -182,6 +189,14 @@ jobs:
           serves "$released"
           deploy/helm/ci/newer.py check --url http://127.0.0.1:8080 --token "$TOKEN"
           e2e "$RUNNER_TEMP/was"
+          echo "::endgroup::"
+
+          echo "::group::Forward again to this version"
+          # What this version left before the way back must still be there and still work: the change still
+          # waits, a second person puts it in effect, and the audit log verifies across the whole trip.
+          helm upgrade kronborg deploy/helm/kronborg -f deploy/helm/ci/values.yaml "${newer[@]}" --wait --timeout 180s
+          serves kronborg:ci
+          deploy/helm/ci/newer.py again --url http://127.0.0.1:8080 --token "$TOKEN" --state "$RUNNER_TEMP/newer-state.json"
           echo "::endgroup::"
       - name: What the cluster says, when that failed
         if: failure()
