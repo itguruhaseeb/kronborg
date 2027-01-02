@@ -21,6 +21,8 @@ The gateway acts as an OAuth resource server. It publishes [protected resource m
 
 The user's groups come from the `groups` claim (`KRONBORG_OIDC_GROUPS_CLAIM`), for rules such as `group:support`.
 
+A token that the identity provider gave without a sign-in, for an identity assertion from the company's provider, is taken in the same way: [Enterprise-Managed Authorization](claude-connector.md) says what was run and lists Claude's connector requirements one by one.
+
 By default the API behind a tool does not learn who the person is: every caller shares the service's credential. A service can exchange the person's token for one of their own at the API instead, or let each person connect the account they have at the API. [Each caller as themselves at your API](upstream-identity.md) has the settings.
 
 The issuer's signing keys are kept for an hour. They are read again when a token names a key that is not among them, at most every 30 seconds for each issuer. While an issuer does not answer, the keys it gave last stay valid, and nobody who signs in elsewhere waits for it.

@@ -1,5 +1,5 @@
 # Shortcuts. Each target is one or two plain commands you can also run by hand.
-.PHONY: help build console test standards e2e story console-check dark-check signin-check exchange-check connect-check vendor-check screenshots brand demo lint site
+.PHONY: help build console test standards e2e story console-check dark-check signin-check exchange-check idjag-check connect-check vendor-check screenshots brand demo lint site
 
 help:
 	@echo "make demo        run the gateway with a sample API and sample data, and print how to sign in"
@@ -9,6 +9,7 @@ help:
 	@echo "make dark-check      measure the contrast of every text in the console, in light and in dark"
 	@echo "make signin-check    sign in to the console through Keycloak in a browser (needs Docker)"
 	@echo "make exchange-check  two Keycloak users call one tool and the API sees each as themselves (needs Docker)"
+	@echo "make idjag-check     Keycloak 26.7 gives a token for an identity assertion (ID-JAG) and the gateway takes it (needs Docker)"
 	@echo "make connect-check   a person connects their own account at an API through Keycloak, in a browser (needs Docker)"
 	@echo "make vendor-check    each person signs in at an MCP server built with the official SDK, with Keycloak as its sign-in (needs Docker)"
 	@echo "make test        run the unit and integration tests"
@@ -53,6 +54,10 @@ signin-check:
 # Token exchange against a real identity provider: Keycloak with the example realm, in Docker.
 exchange-check:
 	scripts/exchange_check.sh
+
+# Enterprise-Managed Authorization: an identity provider's assertion becomes an access token at Keycloak 26.7, and the gateway takes it.
+idjag-check:
+	scripts/idjag_check.sh
 
 # A person connects their own account at an API: Keycloak as the company's provider and as the API's sign-in, in a browser.
 connect-check:

@@ -31,6 +31,9 @@ oidc:
     sessionHours: 12  # a session ends after this long, whatever the provider says
 egressAllow: []  # private networks the gateway may call, such as 10.20.0.0/16
 twoPersonReview: true
+# Days that audit records are kept. Older ones are removed and a signed checkpoint stands in their place.
+# Empty keeps every record.
+auditRetentionDays: ""
 # Seconds for which a replica serves agents without having read the database. After that it reports not
 # ready, because a pause or a stop may not have reached it. 0 serves through an outage of any length.
 maxConfigAge: 60

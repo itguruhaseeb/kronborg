@@ -73,6 +73,11 @@ jobs:
       - name: Token exchange with Keycloak, so that an API sees two Keycloak users as themselves
         run: scripts/exchange_check.sh
         env: { BIN: target/debug/kronborg }
+      # Nobody signs in: an identity provider's signed assertion (an ID-JAG) becomes an access token at Keycloak 26.7,
+      # where that is experimental, and the gateway is given the token as it is.
+      - name: A token that Keycloak gave for an identity assertion works at the gateway, and one for another resource does not
+        run: scripts/idjag_check.sh
+        env: { BIN: target/debug/kronborg }
       - name: A person connects their own account at an API, with Keycloak as the API's sign-in, in a browser
         run: NODE_PATH="$RUNNER_TEMP/browser/node_modules" scripts/connect_check.sh
         env: { BIN: target/debug/kronborg }

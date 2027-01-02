@@ -24,6 +24,7 @@ Every setting is an environment variable and a flag of `kronborg serve`. For exa
 | `KRONBORG_SESSION_HOURS` | `12` | Hours after which a console session from your provider ends, whatever the provider says. 1 to 168 |
 | `KRONBORG_CONNECTION_IDLE_DAYS` | `90` | Days after which an [account that a person connected](upstream-identity.md#when-a-connection-ends) at an API ends when no call used it. 0 keeps it until somebody ends it. 0 to 3650 |
 | `KRONBORG_TWO_PERSON_REVIEW` | `false` (`true` in the Helm chart) | Refuse approval by a revision's own authors |
+| `KRONBORG_AUDIT_RETENTION_DAYS` | none (`auditRetentionDays` in the Helm chart) | Days that audit records are kept. Older ones are removed and a signed checkpoint stands in their place, see [how long records are kept](governance.md#how-long-records-are-kept). Not set, every record is kept. At least 1 |
 | `KRONBORG_ALLOWED_ORIGINS` | none | Browser origins whose pages may call MCP endpoints, besides the gateway's own. They get the answers a browser asks for first (CORS) |
 | `KRONBORG_EGRESS_ALLOW` | none | Private networks the gateway may call, as CIDRs |
 | `KRONBORG_EGRESS_PROXY` | none | Forward proxy for outbound requests. The proxy must then block private addresses itself |

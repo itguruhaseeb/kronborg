@@ -39,6 +39,10 @@ spec:
               value: {{ join "," .Values.egressAllow | quote }}
             - name: KRONBORG_TWO_PERSON_REVIEW
               value: {{ .Values.twoPersonReview | quote }}
+            {{- if .Values.auditRetentionDays }}
+            - name: KRONBORG_AUDIT_RETENTION_DAYS
+              value: {{ .Values.auditRetentionDays | quote }}
+            {{- end }}
             - name: KRONBORG_MAX_CONFIG_AGE
               value: {{ .Values.maxConfigAge | quote }}
             - name: KRONBORG_APPROVAL_EXPIRY

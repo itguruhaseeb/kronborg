@@ -52,7 +52,8 @@ Version 0.2 does not have:
 - MCP resources, prompts, completion, logging and progress. Requests from an upstream MCP server to the client, such as elicitation, are not relayed.
 - GraphQL, gRPC and multipart uploads.
 - OpenTelemetry metrics and logs, and traces over gRPC. Spans go out as OTLP over HTTP, see [deployment](deployment.md#traces). Metrics are Prometheus.
-- Master key rotation, and retention for the audit log.
+- Master key rotation.
+- An export of audit records before they are removed. [Retention](governance.md#how-long-records-are-kept) removes records past a limit you set and leaves a signed checkpoint, and the process log is the copy to keep.
 - Automatic pausing. An agent is paused by a person. Nothing pauses one because of what it does.
 - Routing of approvals. There is one [inbox](governance.md#approvals-inbox): any approver decides any request, one yes is enough, and notices go to one webhook. The gateway knows who issued an agent's key and not who holds it now, so it cannot stop an approver who was handed a key from approving that agent's calls.
 - Undo for everything. An approver can [take a call back](governance.md#undo) only where the API declares an undo, a reviewer accepted it, and the server was set to keep arguments before the call. Those arguments are then in the database, encrypted with the master key, for up to 30 days: whoever has the database and the master key can read them, and an approver can read them in the console.

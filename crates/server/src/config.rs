@@ -65,6 +65,11 @@ pub struct Config {
     #[arg(long, env = "KRONBORG_TWO_PERSON_REVIEW", default_value_t = false)]
     pub two_person_review: bool,
 
+    /// Days that audit records are kept. Older ones are removed, the oldest part of each chain,
+    /// and a signed checkpoint stands in their place. Not set: every record is kept.
+    #[arg(long, env = "KRONBORG_AUDIT_RETENTION_DAYS", value_parser = clap::value_parser!(i64).range(1..))]
+    pub audit_retention_days: Option<i64>,
+
     /// Browser origins allowed to call the gateway, besides its own.
     #[arg(long, env = "KRONBORG_ALLOWED_ORIGINS", value_delimiter = ',')]
     pub allowed_origins: Vec<String>,
