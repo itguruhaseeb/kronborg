@@ -29,6 +29,7 @@ fn caller_of(c: &Consumer) -> Caller {
         subjects: vec![format!("agent:{}", c.id), format!("consumer:{}", c.id), "authenticated".into(), "public".into()],
         daily_quota: c.daily_quota,
         key: None,
+        person: None,
     }
 }
 

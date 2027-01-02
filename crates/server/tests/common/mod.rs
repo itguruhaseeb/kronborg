@@ -252,6 +252,8 @@ pub struct Issuer {
     /// How often the keys were asked for, and how long the issuer takes to answer, in milliseconds.
     pub asked: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub slow: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The discovery document, which a test may add to before the gateway first reads it.
+    pub published: std::sync::Arc<std::sync::Mutex<Value>>,
 }
 
 /// An OpenID Connect issuer with a key made for this test run.
@@ -262,7 +264,8 @@ pub async fn issuer() -> Issuer {
     jwk.common.key_id = Some("k1".into());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
-    let meta = Arc::new(json!({ "issuer": url, "jwks_uri": format!("{url}/keys") }));
+    let meta = Arc::new(std::sync::Mutex::new(json!({ "issuer": url, "jwks_uri": format!("{url}/keys") })));
+    let published = meta.clone();
     let (asked, slow) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let (a, w) = (asked.clone(), slow.clone());
     let keys = move || async move {
@@ -271,10 +274,10 @@ pub async fn issuer() -> Issuer {
         Json(json!({ "keys": [jwk] }))
     };
     let r = Router::new()
-        .route("/.well-known/openid-configuration", get(move || async move { Json((*meta).clone()) }))
+        .route("/.well-known/openid-configuration", get(move || async move { Json(meta.lock().unwrap().clone()) }))
         .route("/keys", get(keys));
     tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
-    Issuer { url, key, asked, slow }
+    Issuer { url, key, asked, slow, published }
 }
 
 impl Issuer {

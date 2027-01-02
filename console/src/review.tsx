@@ -63,7 +63,47 @@ function CredentialPanel({ r }: { r: Revision }) {
   const calls = <span className="mono">{hostOf(r.base_url)}</span>;
   let says: ReactNode;
   let warns: ReactNode = null;
-  if (c.sent) {
+  const i = c.identity;
+  if (i && i.mode === "token_exchange") {
+    const to = c.tokens_sent_to;
+    const address = to?.address ?? i.token_url;
+    says = (
+      <>
+        The API sees each caller as themselves. Every caller's sign-in token is sent to{" "}
+        {address ? <span className="mono">{address}</span> : <>the token address that the issuer publishes, which could not be read just now</>}
+        {to?.published && address && <> (the token address that the issuer publishes; none is written here)</>}
+        {to?.encrypted === false && (
+          <>
+            {" "}
+            <strong>not encrypted</strong>
+          </>
+        )}
+        , where the gateway exchanges it as the client <span className="mono">{i.client_id}</span>
+        {i.audience && (
+          <>
+            , for the audience <span className="mono">{i.audience}</span>
+          </>
+        )}
+        {i.scope && (
+          <>
+            , with the scope <span className="mono">{i.scope}</span>
+          </>
+        )}
+        . Only sign-ins from <span className="mono">{i.issuer}</span> are exchanged, and a call with an agent's key is refused. Set{who}.
+      </>
+    );
+    if (!c.stored) warns = <>The client secret is not stored, so no call can be made yet.</>;
+    else if (to?.encrypted === false)
+      warns = (
+        <>
+          The way to the token address is plain http. The gateway takes that only inside the networks it was opened for, and whoever can read
+          that network can read every caller's sign-in token and the client secret.
+        </>
+      );
+  } else if (i) {
+    says = <>The API is to see each caller as themselves, in a way that this version of the gateway does not know ({i.mode}).</>;
+    warns = <>This version does not call a service with that setting. A newer version wrote it.</>;
+  } else if (c.sent) {
     says = (
       <>
         Calls carry a secret {sentAs(c.auth)}, only to {host}. Stored{who}.

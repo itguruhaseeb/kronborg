@@ -272,7 +272,7 @@ fn display_name(claims: &Value) -> String {
 }
 
 /// Zero-width characters, direction marks and direction overrides.
-fn unseen(c: char) -> bool {
+pub(crate) fn unseen(c: char) -> bool {
     matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{061c}')
 }
 
