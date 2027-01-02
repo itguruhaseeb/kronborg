@@ -6,8 +6,11 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
 
-static PATTERNS: LazyLock<Vec<(DataClass, Regex)>> = LazyLock::new(|| {
+/// What is looked for in text, in this order. `None` stands for the rule for payment card
+/// numbers, which is no single pattern (`card_numbers`).
+static PATTERNS: LazyLock<Vec<(DataClass, Option<Regex>)>> = LazyLock::new(|| {
     use DataClass::*;
+    const CARD_NUMBERS: &str = "";
     [
         (Credential, r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
         (Credential, r"\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{50,}\b"),
@@ -16,14 +19,18 @@ static PATTERNS: LazyLock<Vec<(DataClass, Regex)>> = LazyLock::new(|| {
         (Credential, r"\bkb[ok]_[A-Za-z0-9_-]{43}\b"),
         (Credential, r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
         (Credential, r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"),
-        (Financial, r"\b(?:\d[ -]?){12,18}\d\b"),
+        (Financial, CARD_NUMBERS),
         (Personal, r"\b\d{3}-\d{2}-\d{4}\b"),
         (Personal, r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
     ]
     .into_iter()
-    .map(|(c, p)| (c, Regex::new(p).expect("static pattern")))
+    .map(|(c, p)| (c, (!p.is_empty()).then(|| Regex::new(p).expect("static pattern"))))
     .collect()
 });
+
+/// Digits with single spaces or dashes between them, as long as they go: a card number is
+/// written as one such stretch or as a part of one.
+static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d(?:[ -]?\d)*\b").expect("static pattern"));
 
 /// An identifier in the form that RFC 9562 gives: 32 hexadecimal digits in five groups.
 static UUID: LazyLock<Regex> =
@@ -66,8 +73,114 @@ fn luhn(s: &str) -> bool {
 /// One in ten of them has a valid check digit by chance, so the first digits must also be ones that
 /// card networks issue: 3, 4, 5 or 6, or 2221 to 2720.
 fn card_number(digits: &str) -> bool {
-    let issued = matches!(digits.as_bytes().first(), Some(b'3'..=b'6')) || digits.get(..4).is_some_and(|p| ("2221"..="2720").contains(&p));
-    (15..=19).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) && issued && luhn(digits)
+    (15..=19).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) && issued(digits) && luhn(digits)
+}
+
+/// Whether a number begins as the numbers of the large card networks do: with 3, 4, 5 or 6, or with 2221 to 2720.
+fn issued(digits: &str) -> bool {
+    matches!(digits.as_bytes().first(), Some(b'3'..=b'6')) || digits.get(..4).is_some_and(|p| ("2221"..="2720").contains(&p))
+}
+
+/// The fewest and the most digits of a card number in text.
+const CARD_DIGITS: std::ops::RangeInclusive<usize> = 13..=19;
+
+/// The payment card numbers in a text, as the parts of it to mask, in order and apart.
+///
+/// A card number is written in groups of digits with single spaces or dashes between them, or in
+/// one piece, and it has a check digit. Other digits can stand in front of it in the same way: a
+/// date, a quantity, an order number. So a stretch of digits is read group by group, and two
+/// kinds of part of it count when their check digit holds:
+///
+/// - the part that begins where the stretch begins and is as long as a card number can be, and
+///   after it the next such part, whatever digits it begins with and however it is grouped;
+/// - any part of 13 to 19 digits that begins at a group with the first digits of a card network
+///   and is written as card numbers are written (`written_as_a_card`).
+///
+/// The second kind is held to those writings because it is tried at every group. Without that,
+/// a list of plain numbers loses a part to the mask about twice as often (17 of 100 lists of
+/// random numbers against 8), for writings that a card number does not come in.
+///
+/// Where two parts that count overlap, everything from the first digit of the one to the last of
+/// the other is masked, so that no end of a card number stays beside a mask. Digits that lie
+/// wholly inside a UUID are part of an identifier and never count.
+fn card_numbers(text: &str) -> Vec<std::ops::Range<usize>> {
+    /// Whether groups of these lengths are a way in which a card number is written: in one
+    /// piece, in fours with a shorter group or a fourth four at the end, or as 4-6-5 and 4-6-4,
+    /// which is how cards of fifteen and fourteen digits are printed.
+    fn written_as_a_card(groups: &[std::ops::Range<usize>]) -> bool {
+        let lengths: Vec<usize> = groups.iter().map(|group| group.len()).collect();
+        match lengths.as_slice() {
+            [] => false,
+            [_] | [4, 6, 5] | [4, 6, 4] => true,
+            [fours @ .., last] => fours.iter().all(|length| *length == 4) && (1..=4).contains(last),
+        }
+    }
+
+    let bytes = text.as_bytes();
+    // Its groups are the length of a card number's, and one UUID in some ten thousand has digits
+    // there that pass the check digit. Without this a user's id is masked now and then.
+    let ids: Vec<std::ops::Range<usize>> = UUID.find_iter(text).map(|m| m.range()).collect();
+    let in_an_id = |part: &std::ops::Range<usize>| {
+        // The identifiers are in order and apart, so the only one that can hold the part is the last that begins at or before it.
+        let after = ids.partition_point(|id| id.start <= part.start);
+        after > 0 && part.end <= ids[after - 1].end
+    };
+    let mut found: Vec<std::ops::Range<usize>> = vec![];
+    for stretch in DIGITS.find_iter(text) {
+        let mut groups: Vec<std::ops::Range<usize>> = vec![];
+        let mut begun = None;
+        for at in stretch.range() {
+            match (bytes[at].is_ascii_digit(), begun) {
+                (true, None) => begun = Some(at),
+                (false, Some(from)) => {
+                    groups.push(from..at);
+                    begun = None;
+                }
+                _ => {}
+            }
+        }
+        groups.extend(begun.map(|from| from..stretch.end()));
+        let mut counts: Vec<std::ops::Range<usize>> = vec![];
+        // The group at which the next part begins that counts whatever its first digits are.
+        let mut next_whole = 0;
+        for first in 0..groups.len() {
+            let mut digits = String::with_capacity(*CARD_DIGITS.end());
+            let mut last = first;
+            while last < groups.len() && digits.len() + groups[last].len() <= *CARD_DIGITS.end() {
+                digits.push_str(&text[groups[last].clone()]);
+                last += 1;
+            }
+            // `digits` are the groups from `first` up to and without `last`: the longest part from here.
+            let whole = first == next_whole && CARD_DIGITS.contains(&digits.len());
+            if first == next_whole {
+                next_whole = if whole { last } else { first + 1 };
+            }
+            let begins_as_a_card = issued(&digits);
+            if !whole && !begins_as_a_card {
+                continue;
+            }
+            // The longest part first, then each shorter one that ends with a group.
+            let mut end = last;
+            while end > first && CARD_DIGITS.contains(&digits.len()) {
+                let part = groups[first].start..groups[end - 1].end;
+                let as_a_card = begins_as_a_card && written_as_a_card(&groups[first..end]);
+                if (as_a_card || (whole && end == last)) && luhn(&digits) && !in_an_id(&part) {
+                    counts.push(part);
+                }
+                digits.truncate(digits.len() - groups[end - 1].len());
+                end -= 1;
+            }
+        }
+        // They come ordered by where they begin. Those that overlap become one.
+        counts.sort_by_key(|part| (part.start, part.end));
+        for part in counts {
+            match found.last_mut() {
+                Some(before) if part.start < before.end => before.end = before.end.max(part.end),
+                _ => found.push(part),
+            }
+        }
+    }
+    found
 }
 
 /// The digits of a bare number that is a whole number, however it is written.
@@ -151,17 +264,24 @@ impl<'a> Redactor<'a> {
         let mut out = std::borrow::Cow::Borrowed(s);
         for (class, re) in PATTERNS.iter().filter(|(c, _)| self.classes.contains(c)) {
             let hits = &mut self.hits;
-            // Digits inside a UUID are part of an identifier. Its groups are the length of a card
-            // number's, and one UUID in some ten thousand has digits there that pass the check
-            // digit, so without this a user's id is masked now and then, and never the same one.
-            let ids: Vec<std::ops::Range<usize>> =
-                if *class == DataClass::Financial { UUID.find_iter(&out).map(|m| m.range()).collect() } else { vec![] };
-            let next = re.replace_all(&out, |m: &regex::Captures| {
-                let at = m.get(0).expect("the whole match").range();
-                let in_an_id = ids.iter().any(|id| id.start <= at.start && at.end <= id.end);
-                if *class == DataClass::Financial && (in_an_id || !luhn(&m[0])) {
-                    return m[0].to_string();
+            let Some(re) = re else {
+                let parts = card_numbers(&out);
+                if parts.is_empty() {
+                    continue;
                 }
+                let mut masked = String::with_capacity(out.len());
+                let mut from = 0;
+                for part in parts {
+                    masked.push_str(&out[from..part.start]);
+                    masked.push_str(&mask(*class));
+                    hits.push(*class);
+                    from = part.end;
+                }
+                masked.push_str(&out[from..]);
+                out = masked.into();
+                continue;
+            };
+            let next = re.replace_all(&out, |_: &regex::Captures| {
                 hits.push(*class);
                 mask(*class)
             });
@@ -296,6 +416,160 @@ mod tests {
         assert_eq!(r.text(&format!("{id} 4111-1111-1111-1111")), format!("{id} [redacted:financial]"));
         // Another class is masked inside an identifier as before: only the card number rule reads digits like this.
         assert_eq!(r.text("a@b.co 31217312-2597-4037-b4de-b27d86936432"), format!("[redacted:personal] {id}"));
+    }
+
+    /// A card number is found where other digits stand in front of it or behind it.
+    #[test]
+    fn card_numbers_in_a_stretch_of_digits() {
+        let mut r = Redactor::new(&[DataClass::Financial]);
+        let m = "[redacted:financial]";
+        for (text, masked) in [
+            // An order number, a date and a quantity in front.
+            ("order 1234 4111 1111 1111 1111", format!("order 1234 {m}")),
+            ("2027-01-02 4111 1111 1111 1111", format!("2027-01-02 {m}")),
+            ("qty 2 4111111111111111", format!("qty 2 {m}")),
+            ("paid 2027-01-02 with 12 4111-1111-1111-1111.", format!("paid 2027-01-02 with 12 {m}.")),
+            // Behind an identifier whose last group is digits only.
+            ("0b8f1e5a-7c3d-4e2f-9a1b-123456789012 4111 1111 1111 1111", format!("0b8f1e5a-7c3d-4e2f-9a1b-123456789012 {m}")),
+            // In groups of other sizes, with digits in front.
+            ("7 3782 822463 10005", format!("7 {m}")),
+            ("ref 99 5555555555554444 ok", format!("ref 99 {m} ok")),
+            ("2 2223 0000 4840 0011", format!("2 {m}")),
+            // Digits behind it, and on both sides.
+            ("4111 1111 1111 1111 2027", format!("{m} 2027")),
+            ("4111 1111 1111 1111 12", format!("{m} 12")),
+            ("ref 20270102 4111111111111111", format!("ref 20270102 {m}")),
+            ("17 4111 1111 1111 1111 2027-01-02", format!("17 {m} 2027-01-02")),
+            // Two card numbers in one stretch are two.
+            ("4111 1111 1111 1111 5555 5555 5555 4444", format!("{m} {m}")),
+            ("1 4111111111111111 5555555555554444 2", format!("1 {m} {m} 2")),
+        ] {
+            assert_eq!(r.text(text), masked, "{text}");
+        }
+        // The digits in front in those rows do not make a part of their own that passes the check digit.
+        for digits in ["1234411111111111", "2027010241111111", "24111111111111111", "1234567890124111", "73782822463", "0102411111111111"] {
+            assert!(!luhn(digits) || digits.len() < 13, "{digits} would be masked as a part of its own");
+        }
+        // Where a part that begins in front of a card number passes the check digit too, both are one mask:
+        // no end of the card number stays beside it.
+        assert!(luhn("3034411111111111") && luhn("4111111111111111"));
+        assert_eq!(r.text("lot 3034 4111 1111 1111 1111"), format!("lot {m}"));
+        // No card number: a wrong check digit, too few digits, and numbers that only look alike.
+        for text in [
+            "order 1234 4111 1111 1111 1112",
+            "2027-01-02 4111 1111 1111",
+            "ids 1001 1002 1003 1004 1005 1006",
+            "from 2027-01-02 to 2027-03-04, 12 items, 3 left",
+            "tel 0049 30 1234 5678 90",
+            "1798777742424 1798777742425",
+            // Sixteen digits in fours with a valid check digit, behind other digits, that begin as no card number does.
+            "12 1000 0000 0000 0008",
+        ] {
+            assert_eq!(r.text(text), text);
+        }
+        assert!(luhn("1000000000000008") && !luhn("121000000000000008"));
+        // Not found: a card number with a letter or an underscore right in front of it, and one that
+        // stands behind other digits and is grouped as no card number is written.
+        for text in ["id_4111111111111111", "12 41 11 11 11 11 11 11 11", "12 411111 1111111111", "12 4111-11111111-1111"] {
+            assert_eq!(r.text(text), text);
+        }
+        // Where a stretch begins with it and ends with it, the grouping does not matter.
+        for text in ["41 11 11 11 11 11 11 11", "411111 1111111111", "4111-11111111-1111"] {
+            assert_eq!(r.text(text), m, "{text}");
+        }
+    }
+
+    /// The rule as it was before a stretch of digits was read group by group: the longest stretch
+    /// of 13 to 19 digits from where it begins, its check digit, and nothing inside a UUID.
+    fn masked_before(text: &str) -> Vec<std::ops::Range<usize>> {
+        static STRETCH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:\d[ -]?){12,18}\d\b").unwrap());
+        let ids: Vec<std::ops::Range<usize>> = UUID.find_iter(text).map(|m| m.range()).collect();
+        STRETCH
+            .find_iter(text)
+            .filter(|m| luhn(m.as_str()) && !ids.iter().any(|id| id.start <= m.start() && m.end() <= id.end))
+            .map(|m| m.range())
+            .collect()
+    }
+
+    /// Whatever was masked before is masked now, in texts made of digits, card numbers,
+    /// identifiers and what stands between them.
+    #[test]
+    fn nothing_that_was_masked_before_is_left_out() {
+        // A small generator of its own, so that a failure names a text that can be tried again.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let cards = ["4111111111111111", "5555555555554444", "378282246310005", "2223000048400011", "6011111111111117", "30569309025904"];
+        let between = [" ", " ", "-", "-", "", "  ", ", ", " x", "_", ". ", "\n", " é "];
+        let (mut differ, mut masked) = (0, 0);
+        for _ in 0..50_000 {
+            let mut text = String::new();
+            for _ in 0..next(7) + 1 {
+                match next(10) {
+                    // A card number, whole or in groups of four with a space or a dash.
+                    0 | 1 => {
+                        let card = cards[next(cards.len() as u64) as usize];
+                        let with = ["", " ", "-"][next(3) as usize];
+                        let groups: Vec<&str> = card.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap()).collect();
+                        text.push_str(&groups.join(with));
+                    }
+                    2 => text.push_str("31217312-2597-4037-b4de-b27d86936432"),
+                    3 => text.push_str("0b8f1e5a-7c3d-4e2f-9a1b-123456789012"),
+                    // A group of digits of any length up to 20.
+                    _ => {
+                        let most = if next(8) == 0 { 20 } else { 6 };
+                        for _ in 0..next(most) + 1 {
+                            text.push(char::from(b'0' + next(10) as u8));
+                        }
+                    }
+                }
+                text.push_str(between[next(between.len() as u64) as usize]);
+            }
+            let (before, now) = (masked_before(&text), card_numbers(&text));
+            for was in &before {
+                assert!(now.iter().any(|is| is.start <= was.start && was.end <= is.end), "{text:?}: {was:?} was masked, and now {now:?}");
+            }
+            assert!(now.windows(2).all(|w| w[0].end < w[1].start), "{text:?}: the parts {now:?} are not in order and apart");
+            masked += usize::from(!now.is_empty());
+            differ += usize::from(before != now);
+        }
+        // The texts must be ones where the rules have something to find, and where they differ, or this says nothing.
+        assert!(masked > 20_000 && differ > 5_000, "{masked} texts with a card number, {differ} where the two rules differ");
+    }
+
+    /// A list of numbers that has no group of four digits and no long one in it is read as before:
+    /// reading at every group is for the writings of a card number only.
+    #[test]
+    fn a_list_of_other_numbers_is_read_as_before() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let lengths = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut masked = 0;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for group in 0..next(7) + 2 {
+                if group > 0 {
+                    text.push([' ', '-'][next(2) as usize]);
+                }
+                for _ in 0..lengths[next(lengths.len() as u64) as usize] {
+                    text.push(char::from(b'0' + next(10) as u8));
+                }
+            }
+            let (before, now) = (masked_before(&text), card_numbers(&text));
+            assert_eq!(before, now, "{text:?}");
+            masked += usize::from(!now.is_empty());
+        }
+        // One text in ten or so has a part that passes the check digit by chance. Without any, this says nothing.
+        assert!(masked > 1_000, "{masked} of the lists have a part that is masked");
     }
 
     /// A whole number is the same number however it is written.
