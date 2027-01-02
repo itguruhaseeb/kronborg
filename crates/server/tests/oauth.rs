@@ -45,9 +45,18 @@ async fn tokens_are_checked_and_mapped_to_groups() {
     let m: Value = g.http.get(meta_url).send().await.unwrap().json().await.unwrap();
     assert_eq!(m["resource"], aud);
     assert_eq!(m["authorization_servers"], json!([idp.url]));
+    // The address without a path is for a client that finds its way by trying: it names the gateway, not one endpoint.
+    let whole: Value = g.http.get(format!("{}/.well-known/oauth-protected-resource", g.url)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(
+        (&whole["resource"], &whole["authorization_servers"], &whole["scopes_supported"]),
+        (&json!(g.url), &json!([idp.url]), &json!(["mcp:tools"])),
+        "{whole}"
+    );
+    assert_eq!(g.http.post(format!("{}/.well-known/oauth-protected-resource", g.url)).send().await.unwrap().status(), 405);
 
     for (name, change, want) in [
         ("valid", json!({ "aud": aud }), 200),
+        ("the gateway as audience, as the document without a path names it", json!({ "aud": g.url }), 200),
         ("audience list", json!({ "aud": ["x", aud] }), 200),
         ("another audience", json!({ "aud": "https://other.test" }), 401),
         ("the management audience", json!({ "aud": format!("{}/api", g.url) }), 401),
