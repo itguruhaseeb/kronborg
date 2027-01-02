@@ -3,7 +3,7 @@
 use crate::audit::{self, Event};
 use crate::auth::{self, Operator};
 use crate::crypto::{new_token, token_hash};
-use crate::db::{Table, Waiting, is_unique_violation};
+use crate::db::{Table, Waiting, Written, is_unique_violation};
 use crate::domain::*;
 use crate::egress::origin;
 use crate::registry;
@@ -400,6 +400,10 @@ fn with_watch(s: &Service, watch: &Watch) -> Value {
         if !value.is_null() {
             v[key] = value;
         }
+    }
+    // A change that waits and cannot be put in effect any more: the page says so, and offers only to take it away.
+    if watch.sign_in_change.as_ref().is_some_and(|c| !c.fits(s)) {
+        v["sign_in_change"]["lapsed"] = json!(true);
     }
     v
 }
@@ -990,7 +994,7 @@ async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog,
 /// remove what is stored.
 ///
 /// `how` is first whether nothing changes if the service has a live revision at the moment of the
-/// write, in which case the answer is `false`, and then what becomes of a sign-in change that waits.
+/// write, and then what becomes of a sign-in change that waits. The answer says what came of it.
 async fn write_credential(
     app: &App,
     op: &Operator,
@@ -999,7 +1003,7 @@ async fn write_credential(
     identity: Option<&UpstreamIdentity>,
     secret: Option<(&str, &str)>,
     how: (bool, Waiting<'_>),
-) -> Result<bool, ApiError> {
+) -> Result<Written, ApiError> {
     let sealed = secret.map(|(base, secret)| sealed_for(app, service_id, base, secret)).transpose()?;
     let secret = sealed.as_ref().map(|(o, s)| (o.as_str(), s.as_str()));
     let (unless_live, waiting) = how;
@@ -1237,15 +1241,21 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     // Asked again in the transaction that writes, so that an approval at the same moment cannot
     // slip between this question and the change.
     let unless_live = app.config.two_person_review && (!admin || callers_otherwise);
-    // A change that waited was about the setting as it was. It goes where this one replaces that.
-    let waiting = if json!(s.identity) != json!(identity) { Waiting::Goes } else { Waiting::Stays };
-    let changed = if unless_live && live {
-        false
+    // A change that waited was stored against the setting as it was. It goes where this one
+    // replaces that setting, and stays over a new secret alone.
+    let replaces_setting = setting_mark(&s.auth, s.identity.as_ref()) != setting_mark(&b.auth, identity.as_ref());
+    let waiting = if replaces_setting { Waiting::Goes } else { Waiting::Stays };
+    let written = if unless_live && live {
+        Written::Live
     } else {
         // The secret, how it is sent and who changed it are one change. A reviewer never reads a
         // credential of which only a part is written yet.
         let secret = keeps_secret.then_some((address.as_str(), b.secret.as_str()));
         write_credential(&app, &op, &s.id, &b.auth, identity.as_ref(), secret, (unless_live, waiting)).await?
+    };
+    let (changed, went) = match written {
+        Written::Done(went) => (true, went),
+        _ => (false, None),
     };
     if !changed && admin && callers_otherwise {
         let identity = identity.expect("a setting for each caller's own identity");
@@ -1297,6 +1307,12 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         detail["token_address_same_machine"] = same;
     }
     log(&app, &op, "service.credential", &s.slug, detail).await?;
+    // A change that waited for a second person was about the setting that is replaced now.
+    // Nobody can put it in effect any more, and its end is a record of its own.
+    if let Some(c) = went {
+        let detail = json!({ "identity": c.identity, "mark": c.mark, "stored_by": c.by, "stored_at": c.at, "reason": ENDED_REPLACED });
+        log(&app, &op, "sign_in.ended", &s.slug, detail).await?;
+    }
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
@@ -1331,7 +1347,8 @@ async fn propose_sign_in(app: &App, op: &Operator, s: &Service, identity: Upstre
     let at = now();
     // The mark names the setting, who stored it and when: a second change is never taken for the first.
     let mark = token_hash(&json!([identity, op.label, at]).to_string())[..16].to_string();
-    let change = SignInChange { identity, origin: bound, sealed, by: op.label.clone(), at, mark };
+    let against = setting_mark(&s.auth, s.identity.as_ref());
+    let change = SignInChange { identity, origin: bound, sealed, by: op.label.clone(), at, mark, against };
     let mut replaced = None;
     let put = |w: &mut Watch| {
         replaced = w.sign_in_change.replace(change.clone()).map(|c| c.mark);
@@ -1360,6 +1377,40 @@ struct DecideSignIn {
 
 const NO_SUCH_CHANGE: &str = "There is no such change of the sign-in setting to decide about. Somebody may have decided, or stored another one; load the service again.";
 
+/// Why a waiting change ended when somebody replaced the setting it was about.
+const ENDED_REPLACED: &str = "the setting it was stored against was replaced";
+/// Why a waiting change ended when it was to be put in effect over another setting.
+const ENDED_NO_FIT: &str = "the service no longer has the setting it was stored against";
+
+/// Ends a waiting change that was stored against a setting the service has no more, with a record
+/// that says why, and gives the refusal for whoever tried to put it in effect.
+///
+/// The setting can be another one without this gateway having written it: an older version
+/// wrote the service during a way back and dropped what it does not know. Whoever decides was
+/// shown the change beside the setting it was stored against, so over another one it would be
+/// a change that nobody looked at.
+async fn end_unfitting(app: &App, op: &Operator, service_id: &str, c: &SignInChange, note: &str) -> Result<ApiError, ApiError> {
+    let mut gone = false;
+    let drop = |w: &mut Watch| {
+        gone = w.sign_in_change.take_if(|w| w.mark == c.mark).is_some();
+        gone
+    };
+    app.db.modify_watch(service_id, drop).await?;
+    if !gone {
+        return Ok(conflict(NO_SUCH_CHANGE));
+    }
+    app.commit().await?;
+    // Read now: the setting in the record is the one it did not fit.
+    let s = find_service(app, service_id).await?;
+    let detail = json!({ "identity": c.identity, "mark": c.mark, "stored_by": c.by, "stored_at": c.at, "reason": ENDED_NO_FIT,
+        "auth_now": s.auth, "identity_now": s.identity, "note": note });
+    log(app, op, "sign_in.ended", &s.slug, detail).await?;
+    Ok(conflict(
+        "This change was stored against a setting that the service no longer has, so it cannot be put in effect. \
+         It was taken away. Whoever wants it stores it again, beside the setting as it is now.",
+    ))
+}
+
 /// A second person puts a waiting change of the sign-in setting in effect.
 ///
 /// From then on people sign in where it says, or callers' tokens are exchanged where it says. The
@@ -1371,6 +1422,11 @@ async fn approve_sign_in(State(app): State<App>, op: Operator, Path(id): Path<St
     let Some(c) = app.db.watch(&s.id).await?.sign_in_change.filter(|c| c.mark == b.mark) else {
         return Err(conflict(NO_SUCH_CHANGE));
     };
+    // Nobody puts it in effect over another setting than the one it was stored against, so this
+    // comes before the question who may.
+    if !c.fits(&s) {
+        return Err(end_unfitting(&app, &op, &s.id, &c, &b.note).await?);
+    }
     if app.config.two_person_review && crate::auth::same_person(&c.by, &op.label) {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
@@ -1396,8 +1452,11 @@ async fn approve_sign_in(State(app): State<App>, op: Operator, Path(id): Path<St
         unless_live: false,
         waiting: Waiting::Is(&c.mark),
     };
-    if !app.db.change_credential(&s.id, &write).await? {
-        return Err(conflict(NO_SUCH_CHANGE));
+    // Asked again in the transaction that writes: a setting that was replaced in this moment is noticed there.
+    match app.db.change_credential(&s.id, &write).await? {
+        Written::Done(_) => {}
+        Written::Lapsed => return Err(end_unfitting(&app, &op, &s.id, &c, &b.note).await?),
+        Written::Gone | Written::Live => return Err(conflict(NO_SUCH_CHANGE)),
     }
     forget_moved(&app, &s.id, s.identity.as_ref(), Some(&c.identity)).await?;
     app.refresh().await?;
@@ -1426,8 +1485,12 @@ async fn reject_sign_in(State(app): State<App>, op: Operator, Path(id): Path<Str
     app.db.modify_watch(&s.id, drop).await?;
     let Some(c) = gone else { return Err(conflict(NO_SUCH_CHANGE)) };
     app.commit().await?;
-    let detail =
+    let mut detail =
         json!({ "identity": c.identity, "kept": s.identity, "mark": c.mark, "stored_by": c.by, "stored_at": c.at, "note": b.note });
+    // It could not have been put in effect any more: the service has another setting than the one it was stored against.
+    if !c.fits(&s) {
+        detail["lapsed"] = json!(true);
+    }
     log(&app, &op, "sign_in.rejected", &s.slug, detail).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1641,8 +1704,17 @@ fn revision_view(r: &Revision, slug: &str, seen: &CredentialSeen, reader: &str) 
                         "accepted": accepted, "preview": x.preview,
                         "preview_accepted": x.preview.is_some() && accepted && o.is_some_and(|o| o.accept_preview) })
             });
+            // What a reviewer here declared for a tool whose vendor has no way to say it, what was
+            // declared for the text before this one, and whether this tool can have a declaration.
+            let mine = |d: &crate::domain::Declaration| {
+                json!({ "class": d.class, "undo": d.undo, "within": d.within, "within_spoken": d.within.as_deref().map(kronborg_compiler::effect::spoken),
+                        "by": d.by, "at": d.at })
+            };
             json!({ "name": t.name, "exposed_name": exposed_name(slug, &t.name), "enabled": r.enabled(t), "risk": e.risk,
-                    "description": e.description, "est_tokens": e.est_tokens, "declared": declared })
+                    "description": e.description, "est_tokens": e.est_tokens, "declared": declared,
+                    "reviewer_declares": matches!(t.binding, kronborg_compiler::Binding::Mcp { .. }) && t.effect.is_none(),
+                    "reviewer_declared": r.declaration(&t.name).map(mine),
+                    "reviewer_declared_before": r.declared_before.get(&t.name).filter(|_| r.declaration(&t.name).is_none()).map(mine) })
         })
         .collect();
     v
@@ -1679,7 +1751,68 @@ async fn get_revision(State(app): State<App>, op: Operator, Path(id): Path<Strin
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchRevision {
+    #[serde(default)]
     overrides: BTreeMap<String, Override>,
+    /// A reviewer's declaration for each named tool, or `null` to take it away.
+    #[serde(default)]
+    declared: BTreeMap<String, Option<Declare>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declare {
+    class: kronborg_compiler::effect::Class,
+    #[serde(default)]
+    undo: Option<String>,
+    #[serde(default)]
+    within: Option<String>,
+}
+
+/// Checks a reviewer's declaration against the revision it is made in, and binds it to the texts
+/// of the tool and of its undo as they are there.
+fn declaration(r: &Revision, name: &str, d: Declare, by: &str) -> Result<crate::domain::Declaration, ApiError> {
+    use kronborg_compiler::{Binding, effect::Class};
+    let of_vendor = |t: &&kronborg_compiler::Tool| matches!(t.binding, Binding::Mcp { .. }) && t.effect.is_none();
+    let Some(tool) = r.catalog.tools.iter().find(|t| t.name == name) else {
+        return Err(bad(format!("There is no tool named {name}.")));
+    };
+    if !of_vendor(&tool) {
+        return Err(bad(format!(
+            "A reviewer can declare this only for a tool of an upstream MCP server, which has no way to say it. \
+             {name} comes from an API definition: add x-effect to the operation there."
+        )));
+    }
+    let undoable = matches!(d.class, Class::Reversible | Class::Compensable);
+    if !undoable && (d.undo.is_some() || d.within.is_some()) {
+        return Err(bad("Only a tool that can be undone or made good can name a tool that does it, and for how long."));
+    }
+    if d.within.is_some() && d.undo.is_none() {
+        return Err(bad("For how long it can be undone counts only together with the tool that undoes it."));
+    }
+    if d.within.as_deref().is_some_and(|w| !kronborg_compiler::effect::duration(w)) {
+        return Err(bad("For how long it can be undone is written as an ISO 8601 duration, such as P7D or PT12H."));
+    }
+    let undo = match &d.undo {
+        None => None,
+        Some(u) if u == name => return Err(bad("A tool cannot be its own undo.")),
+        Some(u) => match r.catalog.tools.iter().find(|t| t.name == *u).filter(of_vendor) {
+            Some(t) => Some(t),
+            None => {
+                return Err(bad(format!(
+                    "The tool that undoes it has to be a tool of the same MCP server. There is no such tool named {u}."
+                )));
+            }
+        },
+    };
+    Ok(crate::domain::Declaration {
+        class: d.class,
+        undo: d.undo,
+        within: d.within,
+        by: by.into(),
+        at: now(),
+        tool_hash: tool.hash.clone(),
+        undo_hash: undo.map(|t| t.hash.clone()),
+    })
 }
 
 async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<PatchRevision>) -> Api {
@@ -1713,6 +1846,27 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
             r.overrides.insert(name, o);
         }
     }
+    // The word on whether a vendor's tool can be undone is a reviewer's, and is shown as that.
+    if !b.declared.is_empty() {
+        need(&op, Role::Reviewer)?;
+    }
+    for (name, d) in b.declared {
+        match d {
+            // Taking one away also takes away what was shown as declared before.
+            None => {
+                r.declared.remove(&name);
+                r.declared_before.remove(&name);
+            }
+            Some(d) => {
+                let d = declaration(&r, &name, d, &op.label)?;
+                r.declared.insert(name, d);
+            }
+        }
+    }
+    // A declaration that names an undo stands on that tool's text. One that was made for another
+    // text of it does not hold, and is not kept in what gets approved.
+    let catalog = &r.catalog;
+    r.declared.retain(|name, d| d.fits(catalog, name));
     if !r.edited_by.contains(&op.label) {
         r.edited_by.push(op.label.clone());
     }
@@ -1720,7 +1874,8 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
         return Err(conflict("Someone decided on this revision a moment ago."));
     }
     let s = find_service(&app, &r.service_id).await?;
-    log(&app, &op, "revision.edit", &s.slug, json!({ "revision": r.number, "overrides": r.overrides })).await?;
+    log(&app, &op, "revision.edit", &s.slug, json!({ "revision": r.number, "overrides": r.overrides,
+        "declared": r.declared.iter().map(|(k, d)| (k.clone(), json!({ "class": d.class, "undo": d.undo, "within": d.within }))).collect::<serde_json::Map<_, _>>() })).await?;
     let seen = credential_seen(&app, &s).await?;
     let mut v = revision_view(&r, &s.slug, &seen, &op.label);
     if let Some(to) = tokens_sent_to(&app, &seen, &r.base_url).await {
@@ -2000,7 +2155,10 @@ async fn get_server(State(app): State<App>, _op: Operator, Path(id): Path<String
                 .map(|t| {
                     json!({ "name": t.name, "title": t.tool.title, "risk": t.tool.risk, "service": t.service.service.name,
                             "est_tokens": t.tool.est_tokens, "description": t.tool.description, "digest": t.digest,
-                            "effect": t.tool.effect_in_force().map(|e| json!({ "class": e.class(), "summary": e.summary() })),
+                            "effect": match &t.tool.declared {
+                                Some(d) => Some(json!({ "class": crate::approvals::effect_text(t).0, "summary": crate::approvals::effect_text(t).1, "declared_by": d.by })),
+                                None => t.tool.effect_in_force().map(|e| json!({ "class": e.class(), "summary": e.summary() })),
+                            },
                             "allowed": l.grant(&caller, &t.name, t.tool.risk).is_some() })
                 })
                 .collect::<Vec<_>>()

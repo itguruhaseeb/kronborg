@@ -11,7 +11,7 @@ kronborg plan setup/                     # say what the files would change; chan
 kronborg apply setup/                    # make those changes
 ```
 
-This page describes what is built so far: services, MCP servers and agents. Model providers, model routes and rate limits are not in the files yet.
+This page describes what is built: services, MCP servers, agents with their limits and budgets, model providers and model routes.
 
 ## What is in the files, and what never is
 

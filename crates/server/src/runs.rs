@@ -116,7 +116,24 @@ fn step(r: &AuditRow) -> Option<Value> {
             s.insert("tool".into(), r.action.clone().into());
             s.insert("server".into(), first.into());
             s.insert("service".into(), second.into());
-            copy(&mut s, d, &["ms", "risk", "effect", "arguments", "confirmed", "preview", "stopped", "status", "trace", "span", "client"]);
+            copy(
+                &mut s,
+                d,
+                &[
+                    "ms",
+                    "risk",
+                    "effect",
+                    "effect_declared_by",
+                    "arguments",
+                    "confirmed",
+                    "preview",
+                    "stopped",
+                    "status",
+                    "trace",
+                    "span",
+                    "client",
+                ],
+            );
             // Which request for approval this call made, waited for or ran under, and who decided.
             if d["approval"].is_object() {
                 let mut a = Map::new();
@@ -245,6 +262,15 @@ impl Sums {
     }
 }
 
+/// A run as the list sees it: its first and last call among those read, its numbers, and the place
+/// of its newest call there.
+struct Seen {
+    first: String,
+    last: String,
+    sums: Sums,
+    place: usize,
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     #[serde(default)]
@@ -261,15 +287,21 @@ async fn list(State(app): State<App>, op: Operator, Query(q): Query<ListQuery>) 
         (place.next().unwrap_or_default(), place.next().unwrap_or_default(), place.next().and_then(|s| s.parse().ok()).unwrap_or(0));
     let rows = app.db.recent_calls(at, chain, seq, WINDOW).await?;
     // Keyed by caller and run, so the same name from two agents is two runs.
-    let mut runs: BTreeMap<(String, &'static str, String), (String, String, Sums)> = BTreeMap::new();
+    // With each run the place of its newest call among those read: two runs can end in one millisecond.
+    let mut runs: BTreeMap<(String, &'static str, String), Seen> = BTreeMap::new();
     let mut outside: BTreeMap<String, (i64, String)> = BTreeMap::new();
-    for r in &rows {
+    for (place, r) in rows.iter().enumerate() {
         match run_of(&r.detail) {
             Some((by, id)) => {
-                let e = runs.entry((r.actor.clone(), by, id.to_string())).or_insert_with(|| (r.at.clone(), r.at.clone(), Sums::default()));
+                let e = runs.entry((r.actor.clone(), by, id.to_string())).or_insert_with(|| Seen {
+                    first: r.at.clone(),
+                    last: r.at.clone(),
+                    sums: Sums::default(),
+                    place,
+                });
                 // Newest first, so every later record is an earlier one.
-                e.0 = r.at.clone();
-                e.2.add(r);
+                e.first = r.at.clone();
+                e.sums.add(r);
             }
             None => {
                 let e = outside.entry(r.actor.clone()).or_insert_with(|| (0, r.at.clone()));
@@ -284,15 +316,16 @@ async fn list(State(app): State<App>, op: Operator, Query(q): Query<ListQuery>) 
             let key =
                 (d.detail["caller"].as_str().unwrap_or_default().to_string(), by, d.detail[by].as_str().unwrap_or_default().to_string());
             if let Some(e) = runs.get_mut(&key) {
-                e.2.add(&d);
+                e.sums.add(&d);
             }
         }
     }
-    let mut out: Vec<Value> = runs
+    let mut runs: Vec<_> = runs.into_iter().collect();
+    runs.sort_by_key(|(_, seen)| seen.place);
+    let out: Vec<Value> = runs
         .into_iter()
-        .map(|((caller, by, id), (first, last, sums))| json!({ "caller": caller, "by": by, "id": id, "first": first, "last": last, "totals": sums.json() }))
+        .map(|((caller, by, id), seen)| json!({ "caller": caller, "by": by, "id": id, "first": seen.first, "last": seen.last, "totals": seen.sums.json() }))
         .collect();
-    out.sort_by(|a, b| b["last"].as_str().cmp(&a["last"].as_str()));
     let outside: Vec<Value> =
         outside.into_iter().map(|(caller, (calls, last))| json!({ "caller": caller, "calls": calls, "last": last })).collect();
     // The window was full, so older calls exist. The next page starts before the oldest one read.
@@ -376,6 +409,8 @@ async fn one(State(app): State<App>, op: Operator, Query(q): Query<OneQuery>) ->
     let mut sums = Sums::default();
     rows.iter().for_each(|r| sums.add(r));
     let calls = rows.len();
+    // The run's last call, by the replica that wrote it and its number there.
+    let end = rows.last().map(|r| (r.at.clone(), r.chain.clone(), r.seq));
     let truncated = calls > STEPS;
     rows.truncate(STEPS);
     let shown_to = if truncated { rows.last().map_or(last.clone(), |r| r.at.clone()) } else { String::new() };
@@ -386,7 +421,10 @@ async fn one(State(app): State<App>, op: Operator, Query(q): Query<OneQuery>) ->
     decisions.iter().for_each(|r| sums.add(r));
     rows.extend(decisions);
     let stops = app.db.run_stops(&first, &last).await?;
-    rows.extend(stops.into_iter().filter(|r| concerns(r, &q.caller)));
+    // A stop or a resume of the same millisecond as the last call, written by the same replica after
+    // it, came after the run. Between two replicas the order within a millisecond is not known.
+    let after = |r: &AuditRow| end.as_ref().is_some_and(|(at, chain, seq)| r.at == *at && r.chain == *chain && r.seq > *seq);
+    rows.extend(stops.into_iter().filter(|r| concerns(r, &q.caller) && !after(r)));
     // Of a run that is cut short, nothing is shown that happened after its last step here.
     rows.retain(|r| shown_to.is_empty() || r.at <= shown_to);
     rows.sort_by(|a, b| (&a.at, &a.chain, a.seq).cmp(&(&b.at, &b.chain, b.seq)));

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { may } from "./agents";
 import { type Me, api } from "./api";
-import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, list, num, slugify, useAction, useApi, when } from "./ui";
+import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, list, num, slugify, useAction, useApi, when, named } from "./ui";
 
 type Format = "openai" | "anthropic";
 interface Price {
@@ -69,7 +69,7 @@ interface Budgets {
 const KIND: Record<Format, string> = { openai: "OpenAI format", anthropic: "Anthropic format" };
 const ADDRESS: Record<Format, string> = { openai: "https://api.openai.com/v1", anthropic: "https://api.anthropic.com" };
 const money = (n: number) => n.toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: n > 0 && n < 1 ? 4 : 2 });
-const who = (s: string | null) => (s ?? "").replace(/^operator:/, "");
+const who = (s: string | null) => named(s, (s ?? "").replace(/^operator:/, ""));
 
 function ProviderForm({ from, onClose, onDone }: { from: Provider | null; onClose: () => void; onDone: () => void }) {
   const [name, setName] = useState(from?.name ?? "");
@@ -686,7 +686,7 @@ export function Models({ me, view }: { me: Me; view: "routes" | "providers" }) {
                   {budgets.data.others.map((o) => (
                     <tr key={o.subject}>
                       <td>
-                        <span className="mono">{o.subject}</span>
+                        <span className="mono">{named(o.subject)}</span>
                         <small>signs in, has no key here</small>
                       </td>
                       <td>{usedOf(o.used)}</td>

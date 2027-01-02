@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { ApiError, type Auth, type Identity, type Me, type Service, type Settings, type SignInFound, api } from "./api";
 import { ServiceConnections, cameBack, connect, useArrival } from "./connections";
-import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, Shown, StatusBadge, count, go, num, slugify, useAction, useApi, when } from "./ui";
+import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, Shown, StatusBadge, count, go, num, slugify, useAction, useApi, when, named } from "./ui";
 
 export function AuthFields({ auth, secret, onAuth, onSecret }: { auth: Auth; secret: string; onAuth: (a: Auth) => void; onSecret: (s: string) => void }) {
   const pick = (type: string) => {
@@ -764,7 +764,7 @@ function CredentialChange({ s }: { s: Service }) {
   const c = s.credential_changed;
   if (!c) return null;
   const verb = c.stored ? "Last stored" : "Removed";
-  if (c.by) return <> {verb} by {c.by} on {when(c.at)}.</>;
+  if (c.by) return <> {verb} by {named(c.by)} on {when(c.at)}.</>;
   return (
     <>
       {" "}
@@ -782,7 +782,7 @@ function ReadingAccount({ s, me, word, reload }: { s: Service; me: Me; word: str
   const r = s.reading_account;
   if (!r) return null;
   const admin = me.roles.includes("admin");
-  const held = (!!s.sign_in_moved && !s.sign_in_moved.kept_by) || !!s.sign_in_change;
+  const held = (!!s.sign_in_moved && !s.sign_in_moved.kept_by) || (!!s.sign_in_change && !s.sign_in_change.lapsed);
   const said =
     word === "connected"
       ? {
@@ -814,7 +814,7 @@ function ReadingAccount({ s, me, word, reload }: { s: Service; me: Me; word: str
         {r.connected ? (
           <p>
             Connected{r.account_name || r.account ? <> as <bdi className={r.account_name ? undefined : "mono"}>{r.account_name || r.account}</bdi></> : ""} by{" "}
-            {r.made_by === me.label ? "you" : <bdi>{r.made_by}</bdi>} on {when(r.since ?? "")}. {r.used ? `Last used ${when(r.used)}. ` : ""}
+            {r.made_by === me.label ? "you" : <bdi>{named(r.made_by)}</bdi>} on {when(r.since ?? "")}. {r.used ? `Last used ${when(r.used)}. ` : ""}
             {r.renews
               ? "The gateway renews it by itself."
               : "The server gave nothing to renew it with, so it has to be connected again when it runs out."}
@@ -915,7 +915,7 @@ function ReadingAccountWaits({ s, me, reload, say }: { s: Service; me: Me; reloa
       ) : (
         <p>
           <strong>
-            <bdi>{w.by}</bdi> signed in as {account} for the reading account and has not confirmed it yet.
+            <bdi>{named(w.by)}</bdi> signed in as {account} for the reading account and has not confirmed it yet.
           </strong>{" "}
           Nothing is read with it. Only the person who signed in can say that it is the account they meant. It waits for an hour from{" "}
           {when(w.at)}.
@@ -975,7 +975,7 @@ function SignInMoved({ s, me, reload, onTake }: { s: Service; me: Me; reload: ()
       <details className="notice">
         <summary>
           This server names other addresses to sign in at than the ones this service holds, since {when(m.since)}.{" "}
-          {m.kept_by === me.label ? "You" : <bdi>{m.kept_by}</bdi>} decided that the addresses this service holds stay.
+          {m.kept_by === me.label ? "You" : <bdi>{named(m.kept_by)}</bdi>} decided that the addresses this service holds stay.
         </summary>
         {compared}
         <p>People are signed in at the addresses this service holds. If the server names yet other addresses later, a reviewer is asked again.</p>
@@ -1091,13 +1091,50 @@ function SignInChange({ s, me, reload }: { s: Service; me: Me; reload: () => Pro
       await api("POST", `/services/${s.id}/${what}-sign-in`, { mark: c.mark, note: why });
       await reload();
     });
+  // Stored beside a setting that this service has no more. Whoever decided would say yes to
+  // something else than what was shown when it was stored, so there is nothing to approve.
+  if (c.lapsed)
+    return (
+      <div className="notice hold" role="status">
+        <p>
+          <strong>A change that waited for a second person can no longer be put in effect.</strong>{" "}
+          {c.stored_by_you ? "You" : <bdi>{c.by}</bdi>} stored it on {when(c.at)}, beside the setting this service had then. The service has
+          another setting now: somebody replaced it, or an older version of the gateway wrote this service and dropped it. Nothing of the
+          change is in effect, and nobody can approve it. Take it away, and store it again if it is still wanted.
+        </p>
+        <dl className="held">
+          {rows.map(([what, holds, would], n) => (
+            <div key={n}>
+              <dt>{what}</dt>
+              <dd>
+                <span>Held here</span> {holds ? (what === "The API sees" ? holds : typed(holds)) : "nothing"}
+              </dd>
+              <dd>
+                <span>The change</span> {would ? (what === "The API sees" ? would : typed(would)) : "nothing"}
+              </dd>
+            </div>
+          ))}
+        </dl>
+        <Problem text={error} />
+        {!reviewer ? (
+          <p className="note">Taking it away needs the reviewer role.</p>
+        ) : (
+          <div className="actions">
+            <input aria-label="Why, for the record" placeholder="Why, for the record" value={why} onChange={(e) => setWhy(e.target.value)} />
+            <button type="button" disabled={busy} onClick={() => decide("reject")}>
+              Take it away
+            </button>
+          </div>
+        )}
+      </div>
+    );
   return (
     <div className="notice hold" role="status">
       <p>
         <strong>
           {exchange ? "Another token exchange setting for this service waits for a second person." : "Another sign-in setting for this service waits for a second person."}
         </strong>{" "}
-        {c.stored_by_you ? "You" : <bdi>{c.by}</bdi>} stored it on {when(c.at)}.{" "}
+        {c.stored_by_you ? "You" : <bdi>{named(c.by)}</bdi>} stored it on {when(c.at)}.{" "}
         {now
           ? "Nothing of it is in effect: people who are connected go on, and their tokens are renewed where this service holds. Nobody new is signed in until it is decided."
           : exchange
@@ -1251,7 +1288,7 @@ export function ServicePage({ id, me, query }: { id: string; me: Me; query: stri
       )}
       {!s.drift && s.kept_over && s.last_check?.result === "changed" && (
         <p className="note">
-          The source differs from the live revision. On {when(s.kept_over.at)}, {s.kept_over.by}{" "}
+          The source differs from the live revision. On {when(s.kept_over.at)}, {named(s.kept_over.by)}{" "}
           {s.kept_over.how === "rejected" ? "rejected that change" : "decided to keep the live revision"}, so that content is not put up for review again
           while this revision is live.
           {s.kept_over.carried_to && " The decision was made for the revision before this one, which was the same in its address, its tools and its settings."}
@@ -1305,10 +1342,10 @@ export function ServicePage({ id, me, query }: { id: string; me: Me; query: stri
                     <StatusBadge status={r.status} />
                   </td>
                   <td>
-                    {r.origin === "drift" ? "Found by the gateway" : r.created_by}
+                    {r.origin === "drift" ? "Found by the gateway" : named(r.created_by)}
                     <small>{when(r.created_at)}</small>
                   </td>
-                  <td>{r.decided_by ? <>{r.decided_by}<small>{when(r.decided_at)}</small></> : "–"}</td>
+                  <td>{r.decided_by ? <>{named(r.decided_by)}<small>{when(r.decided_at)}</small></> : "–"}</td>
                   <td>{r.note}</td>
                 </tr>
               ))}

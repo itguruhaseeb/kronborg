@@ -35,6 +35,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// How long the gateway waits for a vendor's tools before a declared undo.
+const READ_BEFORE_UNDO: Duration = Duration::from_secs(10);
+
 /// How long an undo that was started counts as running, in seconds. It is longer than any
 /// upstream is given to answer, so that one with no end after it has none that will still come.
 pub const CLAIM_SECONDS: i64 = 660;
@@ -62,6 +65,9 @@ struct Kept {
     by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     within: Option<String>,
+    /// The reviewer who declared this undo, where the tool is a vendor's and says nothing itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declared_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,6 +202,7 @@ pub async fn keep(
         undo_tool,
         by: kind(by).into(),
         within,
+        declared_by: tool.tool.declared.as_ref().map(|d| d.by.clone()),
         run: run.filter(|(by, _)| *by == "run").map(|(_, id)| id.to_string()),
         trace: run.filter(|(by, _)| *by == "trace").map(|(_, id)| id.to_string()),
         argument_names: args.keys().cloned().collect(),
@@ -489,7 +496,8 @@ async fn view(app: &App, row: &UndoRow, whole: bool) -> Result<Value, ApiError> 
         "agent": agent.map(|c| json!({ "id": c.id, "slug": c.slug, "name": c.name })),
         "server": doc.server, "service": doc.service, "tool": doc.tool, "title": show::label(&doc.title),
         "run": doc.run, "trace": doc.trace, "argument_names": doc.argument_names,
-        "undo": { "tool": doc.undo_tool, "by": doc.by, "within": doc.within.as_deref().map(effect::spoken) },
+        "undo": { "tool": doc.undo_tool, "by": doc.by, "within": doc.within.as_deref().map(effect::spoken),
+                  "declared_by": doc.declared_by.as_deref().map(crate::approvals::declared_by), "declared_label": doc.declared_by },
         "last": doc.last, "tries": doc.tries, "offered": false,
     });
     let why_not = match st {
@@ -600,6 +608,51 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
         _ => return Err(conflict("The arguments of this call were erased, so it cannot be undone from here any more.")),
     }
     let (server, undo) = standing_now(&app, &row, &doc).await.map_err(|why| conflict(&why))?;
+    // A reviewer's declaration was made for one text of the undo tool. A vendor can change that text
+    // at any moment, so it is read again now, as the gateway reads the tools for a check, before
+    // anything is sent. Where it cannot be read, nothing is sent either.
+    if let Some(seen) = server.tools.get(&doc.tool).and_then(|t| t.tool.declared.as_ref()).and_then(|d| d.undo_hash.clone()) {
+        let service = &undo.service;
+        // A person pressed a button and waits for this.
+        let read = tokio::time::timeout(READ_BEFORE_UNDO, crate::registry::fetch(&app, &service.service, &service.base_url)).await;
+        let (reason, why) = match read {
+            Ok(Ok(read)) if read.catalog.tools.iter().any(|t| t.name == undo.tool.name && t.hash == seen) => (None, ""),
+            Ok(Ok(_)) => (
+                Some("the undoing tool's text is not the one the reviewer declared"),
+                "The vendor's server now says something else about the tool that undoes this call than it did when the reviewer declared it. \
+                 Nothing was sent. A reviewer has to look at the new text and declare the undo again.",
+            ),
+            Ok(Err(e)) => {
+                tracing::warn!(service = %service.service.slug, error = %e, "cannot read an MCP server's tools before a declared undo");
+                (
+                    Some("the vendor's tools could not be read"),
+                    "The gateway could not read the vendor's tools just now, so it cannot tell whether the tool that undoes this call is still \
+                     the one the reviewer declared. Nothing was sent. Try again in a moment.",
+                )
+            }
+            Err(_) => (
+                Some("the vendor's server did not answer in time"),
+                "The vendor's server did not answer within 10 seconds when the gateway asked for its tools, so it cannot tell whether the tool \
+                 that undoes this call is still the one the reviewer declared. Nothing was sent. Try again in a moment.",
+            ),
+        };
+        if let Some(reason) = reason {
+            // On record, with names and the reason. The call stays as it was and can be undone later.
+            let refused = Event {
+                kind: "admin",
+                actor: op.label.clone(),
+                action: "undo.refused".into(),
+                target: format!("{}/{}", doc.server, doc.tool),
+                outcome: "refused".into(),
+                detail: json!({ "undo": { "id": row.id, "caller": row.caller, "tool": doc.tool, "run": doc.run, "trace": doc.trace },
+                                "with": undo.name, "service": service.service.slug, "reason": reason }),
+            };
+            if let Err(e) = app.audit.record(refused).await {
+                tracing::warn!(error = %e, "a refused undo could not be recorded");
+            }
+            return Err(conflict(why));
+        }
+    }
     let Some(original) = open(&app, &row) else { return Err(conflict("The kept arguments of this call cannot be read.")) };
     let (mut filled, missing, available) = fill(&original, &undo.tool.input_schema);
     if binding(&app, &row.id, &undo, &filled) != b.digest {
