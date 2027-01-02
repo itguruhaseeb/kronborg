@@ -149,6 +149,11 @@ function Request({ r, whole, onDone }: { r: ApprovalRequest; whole: boolean; onD
       </header>
       <div className="pad">
         <p className="does">{whose(r.effect.text, r.effect.declared_by)}</p>
+        {r.held_because?.map((b) => (
+          <p key={b} className="does" data-held-because>
+            <b>Held because:</b> {b}
+          </p>
+        ))}
         <dl>
           <dt>Asked by</dt>
           <dd>

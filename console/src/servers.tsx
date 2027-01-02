@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { type ConfirmBy, type Consumer, type DataClass, type Me, type Risk, type Server, type ServerRow, type ServerView, type Service, api } from "./api";
+import { ServerRules } from "./policies";
 import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, RiskBadge, go, list, num, slugify, useAction, useApi, when, whose } from "./ui";
 
 const BLANK: Server = {
@@ -577,6 +578,7 @@ export function ServerPage({ slug, me }: { slug: string; me: Me }) {
           </div>
         )}
       </Panel>
+      <ServerRules slug={v.slug} me={me} />
       <Panel title="Connect a client" note="Works with any client that speaks Streamable HTTP." actions={<Copy text={JSON.stringify(config, null, 2)} />}>
         <pre className="pad">{JSON.stringify(config, null, 2)}</pre>
       </Panel>

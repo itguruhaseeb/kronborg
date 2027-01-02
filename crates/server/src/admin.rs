@@ -237,7 +237,7 @@ async fn me(State(app): State<App>, headers: HeaderMap, op: Result<Operator, Api
 pub fn stopped_because(outcome: &str) -> Option<&'static str> {
     Some(match outcome {
         "paused" => "paused",
-        "denied" | "unknown_tool" | "unknown_model" | "blocked" | "approval_by_key_issuer" | "key_revoked" => "rule",
+        "denied" | "unknown_tool" | "unknown_model" | "blocked" | "approval_by_key_issuer" | "key_revoked" | "policy_refused" => "rule",
         "declined" | "approval_refused" => "person",
         "confirmation_requested" | "confirmation_unavailable" | "approval_requested" | "waiting_for_approval" | "connection_needed" => {
             "asked"

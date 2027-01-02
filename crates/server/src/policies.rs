@@ -824,3 +824,157 @@ pub fn touched(stored: &HashMap<String, Stored>, server: &Server, changed: &BTre
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(rules: Vec<Rule>) -> Compiled {
+        let set =
+            Set { hash: hash(&rules), rules, by: "operator:a".into(), at: now(), decided_by: None, decided_at: None, note: String::new() };
+        Compiled::new(&set, &BTreeMap::new())
+    }
+    fn rule(id: &str, when: &str, effect: Effect) -> Rule {
+        Rule { id: id.into(), sentence: "A sentence".into(), tools: vec![EVERY_TOOL.into()], when: when.into(), effect }
+    }
+    fn outcomes(v: &Verdict) -> Vec<(&str, Outcome)> {
+        v.hits.iter().map(|h| (h.rule.as_str(), h.outcome)).collect()
+    }
+
+    #[test]
+    fn a_rule_holds_what_it_says_and_nothing_else() {
+        let s = set(vec![rule("over", "args.amount > 100", Effect::Ask), rule("never", "args.amount > 1000", Effect::Refuse)]);
+        assert_eq!(outcomes(&s.judge("t", &json!({ "amount": 99 }))), vec![]);
+        assert_eq!(outcomes(&s.judge("t", &json!({ "amount": 100 }))), vec![]);
+        assert_eq!(outcomes(&s.judge("t", &json!({ "amount": 100.5 }))), vec![("over", Outcome::Ask)]);
+        let v = s.judge("t", &json!({ "amount": 5000 }));
+        assert_eq!(outcomes(&v), vec![("over", Outcome::Ask), ("never", Outcome::Refuse)]);
+        assert_eq!(v.refuses().map(|h| h.rule.as_str()), Some("never"));
+    }
+
+    /// Nothing that goes wrong is a "no": each of these makes the call wait.
+    #[test]
+    fn what_cannot_be_evaluated_is_never_a_no() {
+        let error = Outcome::Unevaluated(Why::Error);
+        for (when, args, expected) in [
+            ("args.amount > 100", json!({ "amount": "250" }), error),
+            ("args.amount > 100", json!({}), error),
+            ("args.amount > 100", json!({ "amount": null }), error),
+            ("args.amount > 100", json!({ "amount": [250] }), error),
+            ("args.amount > 100", json!({ "amount": { "value": 250 } }), error),
+            ("args.amount > 100", json!({ "amount": true }), error),
+            ("args.amount / args.parts > 100", json!({ "amount": 1, "parts": 0 }), error),
+            ("args.lines[3] > 100", json!({ "lines": [1] }), error),
+            ("args.note.matches('(')", json!({ "note": "x" }), error),
+            ("args.amount", json!({ "amount": 250 }), Outcome::Unevaluated(Why::NotYesOrNo)),
+            ("args.note", json!({ "note": "true" }), Outcome::Unevaluated(Why::NotYesOrNo)),
+            (
+                "args.lines.all(a, args.lines.all(b, a + b >= 0))",
+                json!({ "lines": (0..200).collect::<Vec<u32>>() }),
+                Outcome::Unevaluated(Why::Limit),
+            ),
+        ] {
+            let s = set(vec![rule("r", when, Effect::Refuse)]);
+            assert_eq!(outcomes(&s.judge("t", &args)), vec![("r", expected)], "{when} with {args}");
+            assert!(s.judge("t", &args).holds());
+            assert!(s.judge("t", &args).refuses().is_none(), "a rule that could not be evaluated asks a person, and refuses nothing");
+        }
+        // A very large whole number is still a number.
+        let s = set(vec![rule("r", "args.amount > 100", Effect::Ask)]);
+        assert_eq!(outcomes(&s.judge("t", &json!({ "amount": u64::MAX }))), vec![("r", Outcome::Ask)]);
+        assert_eq!(outcomes(&s.judge("t", &json!({ "amount": 1e300 }))), vec![("r", Outcome::Ask)]);
+        assert_eq!(outcomes(&s.judge("t", &json!({ "amount": -5 }))), vec![]);
+    }
+
+    /// A hundred rules that each stay inside their own limit still end together, and what was not
+    /// reached in time counts as not evaluated.
+    #[test]
+    fn a_set_ends_in_time_whatever_its_rules_do() {
+        let slow = "args.lines.all(a, args.lines.all(b, args.note.matches('^(x+x+)+y$') || a + b >= 0))";
+        let rules: Vec<Rule> = (0..MAX_RULES).map(|i| rule(&format!("r{i}"), slow, Effect::Ask)).collect();
+        let s = set(rules);
+        let args = json!({ "lines": (0..90).collect::<Vec<u32>>(), "note": "x".repeat(4000) });
+        let started = std::time::Instant::now();
+        let v = s.judge("t", &args);
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(500), "took {took:?}");
+        assert!(v.hits.iter().any(|h| h.outcome == Outcome::Unevaluated(Why::Limit)), "{:?}", outcomes(&v));
+        assert_eq!(v.hits.len(), MAX_RULES, "every rule either held the call or could not be evaluated");
+    }
+
+    #[test]
+    fn rules_that_are_not_the_approved_ones_hold_every_call() {
+        let rules = vec![rule("over", "args.amount > 100", Effect::Ask)];
+        let mut stored =
+            Set { hash: hash(&rules), rules, by: "operator:a".into(), at: now(), decided_by: None, decided_at: None, note: String::new() };
+        stored.rules[0].when = "args.amount > 100000".into();
+        let s = Compiled::new(&stored, &BTreeMap::new());
+        let v = s.judge("anything", &json!({}));
+        assert_eq!(outcomes(&v), vec![("", Outcome::Unevaluated(Why::NotApproved))]);
+        assert_eq!(v.record(), json!({ "set": stored.hash, "rules": [{ "rule": "", "outcome": "unevaluated", "why": "not_approved" }] }));
+    }
+
+    #[test]
+    fn the_hash_names_the_rules_and_their_order() {
+        let (a, b) = (rule("a", "true", Effect::Ask), rule("b", "true", Effect::Ask));
+        assert_eq!(hash(&[a.clone(), b.clone()]), hash(&[a.clone(), b.clone()]));
+        assert_ne!(hash(&[a.clone(), b.clone()]), hash(&[b.clone(), a.clone()]));
+        let mut other = a.clone();
+        other.sentence.push('.');
+        assert_ne!(hash(&[a]), hash(&[other]));
+    }
+
+    #[test]
+    fn the_arguments_a_condition_names_are_found_by_their_path() {
+        let names = |when: &str| {
+            let mut out = BTreeSet::new();
+            named(env().compile(when).unwrap().expression(), &mut out);
+            out.into_iter().map(|p| p.join(".")).collect::<Vec<_>>()
+        };
+        assert_eq!(names("args.body.amount > 100 && has(args.body.note)"), ["body", "body.amount", "body.note"]);
+        assert_eq!(names("args['body'].amount > args[\"cap\"]"), ["body", "body.amount", "cap"]);
+        assert_eq!(names("args.lines.exists(l, l.price > args.cap)"), ["cap", "lines"]);
+        assert_eq!(names("tool == 'x' || size(args) > 3"), Vec::<String>::new());
+        let schema = json!({ "properties": { "id": {}, "body": { "properties": { "amount": {}, "meta": { "type": "object" } } } } });
+        let gone_of = |when: &str| {
+            let mut out = BTreeSet::new();
+            named(env().compile(when).unwrap().expression(), &mut out);
+            gone(&out, &schema)
+        };
+        assert_eq!(gone_of("args.body.amount > 1 && args.id > 1"), Vec::<String>::new());
+        assert_eq!(gone_of("args.body.total > 1"), ["body.total"]);
+        assert_eq!(gone_of("args.payload.total > 1"), ["payload"]);
+        assert_eq!(gone_of("args.body.meta.anything == 1"), Vec::<String>::new(), "an object without listed properties takes anything");
+    }
+
+    /// The cost of the rules for one call: fifty rules, arguments of an ordinary size. Printed, and
+    /// held to the promise where the program is built as it is shipped.
+    #[test]
+    fn fifty_rules_cost_a_call_less_than_two_milliseconds() {
+        let rules: Vec<Rule> = (0..50)
+            .map(|i| {
+                let when = format!(
+                    "tool == 'refund' && has(args.body.amount) && args.body.amount > {} && !args.body.reason.startsWith('x{i}')",
+                    100 + i
+                );
+                rule(&format!("r{i}"), &when, Effect::Ask)
+            })
+            .collect();
+        let s = set(rules);
+        let mut times: Vec<Duration> = (0..5000)
+            .map(|i| {
+                let args = json!({ "id": 1000 + i, "body": { "amount": 90 + i % 300, "reason": "a reason of some length, as people write them",
+                                   "customer": { "id": "c-1", "tags": ["a", "b", "c"] }, "lines": [{ "sku": "LAMP-02", "n": 1 }, { "sku": "MUG-11", "n": 4 }] } });
+                let started = std::time::Instant::now();
+                std::hint::black_box(s.judge("refund", &args));
+                started.elapsed()
+            })
+            .collect();
+        times.sort();
+        let (p50, p99) = (times[times.len() / 2], times[times.len() * 99 / 100]);
+        println!("50 rules for one call: median {p50:?}, 99th of 100 {p99:?}, slowest {:?}", times[times.len() - 1]);
+        if !cfg!(debug_assertions) {
+            assert!(p99 < Duration::from_millis(2), "{p99:?}");
+        }
+    }
+}

@@ -330,6 +330,8 @@ export interface Revision extends Omit<RevisionRow, "tools"> {
     reviewer_declared_before?: ReviewerDeclared | null }[];
   previous?: Record<string, Tool>;
   previous_base_url?: string;
+  /** Rules on arguments that are about a tool whose input this revision changes or takes away. */
+  rules?: { server: string; state: string; rule: string; sentence: string; effect: "ask" | "refuse"; tool: string; removed: boolean; gone: string[] }[];
   service: { id: string; slug: string; name: string; kind: string; source_set_by?: string[] | null };
 }
 export type ConfirmBy = "client" | "inbox" | "client_or_inbox";
@@ -438,6 +440,8 @@ export interface ApprovalRequest {
   risk: Risk;
   effect: { class: string | null; text: string; declared_by?: string | null };
   argument_names: string[];
+  /** The server's rules on arguments that made the call wait, each in its author's sentence. */
+  held_because?: string[];
   decided_by: string | null;
   decided_at: string | null;
   note: string;
