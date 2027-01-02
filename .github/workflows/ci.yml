@@ -125,7 +125,8 @@ jobs:
           git fetch -q --depth 1 origin "refs/tags/v$was:refs/tags/v$was"
           mkdir -p "$RUNNER_TEMP/was" && git archive "v$was" deploy/helm examples standards | tar -x -C "$RUNNER_TEMP/was"
           released="ghcr.io/itguruhaseeb/kronborg:$was"
-          docker pull -q "$released" && kind load docker-image "$released"
+          # The node pulls the released image itself. `kind load` cannot take an image of several platforms from Docker.
+          docker exec kind-control-plane crictl pull "$released"
           e2e() { "$1/examples/orders/e2e.py" --url http://127.0.0.1:8080 --token "$TOKEN" --api http://demo-api:9100 --api-direct http://127.0.0.1:9100; }
           serves() {
             kubectl set image deployment/demo-api "demo-api=$1" && kubectl rollout status deployment/demo-api --timeout=180s
