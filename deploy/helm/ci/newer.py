@@ -83,8 +83,11 @@ def after():
     status, verify = api("GET", "/audit/verify", expect=None)
     check("it finds every signature in the audit log good, the newer version's records among them",
           status == 200 and verify.get("ok") is True, f"{status} {str(verify)[:400]}")
-    status, records = api("GET", f"/audit?target={SLUG}", expect=None)
-    check("and it can read the records about that service", status == 200, f"{status} {str(records)[:300]}")
+    status, records = api("GET", f"/audit?q={SLUG}&limit=500", expect=None)
+    about = [r for r in records if r.get("target") == SLUG] if status == 200 and isinstance(records, list) else []
+    check("and it reads the records the newer version wrote about that service, the making of its server among them",
+          any(r.get("action") == "server.create" and r.get("outcome") == "ok" for r in about),
+          f"{status} {len(about)} about it, {str(records)[:300]}")
 
 
 print("Rows that only this version knows" if args.what == "make" else "The released version, with rows that only the newer one knows")
