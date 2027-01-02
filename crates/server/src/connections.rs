@@ -143,7 +143,10 @@ impl Settings<'_> {
 
 /// What a token is sealed for. It opens only for this service, this address of its API, this token endpoint and this owner.
 fn context(service_id: &str, api_origin: &str, token_url: &str, owner: &str) -> String {
-    format!("connection|{service_id}|{api_origin}|{token_url}|{owner}")
+    // Each part with its length, so that no two sets of parts read as the same words. A subject
+    // may hold any character, the one between the parts too.
+    let part = |p: &str| format!("{}:{p}", p.len());
+    format!("connection|{}|{}|{}|{}", part(service_id), part(api_origin), part(token_url), part(owner))
 }
 
 /// Whether any service lets people connect an account. While one does, a person without a
@@ -949,6 +952,24 @@ pub async fn of_agent(app: &App, agent_id: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_is_sealed_for_its_service_address_and_owner() {
+        let sealed_for = context("svc_1", "https://api.example.com", "https://login.example.com/token", "user:https://idp#alice");
+        for other in [
+            context("svc_2", "https://api.example.com", "https://login.example.com/token", "user:https://idp#alice"),
+            context("svc_1", "https://api.example.org", "https://login.example.com/token", "user:https://idp#alice"),
+            context("svc_1", "https://api.example.com", "https://login.example.org/token", "user:https://idp#alice"),
+            context("svc_1", "https://api.example.com", "https://login.example.com/token", "user:https://idp#bob"),
+            context("svc_1", "https://api.example.com", "https://login.example.com/token", "agent:alice"),
+        ] {
+            assert_ne!(sealed_for, other);
+        }
+        // Parts that run into each other are still different parts: a subject may hold the character between them.
+        assert_ne!(context("s", "o", "t|1:user:i#a", "b"), context("s", "o", "t", "user:i#a|1:b"));
+        assert_ne!(context("s", "o", "t", "user:i#a|b"), context("s", "o", "t|user:i#a", "b"));
+        assert_ne!(context("s|o", "", "t", "u"), context("s", "o", "t", "u"));
+    }
 
     fn token(claims: Value) -> String {
         let part = |v: Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, v.to_string());
