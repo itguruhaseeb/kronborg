@@ -155,6 +155,8 @@ struct DeskKnows {
     sessions: bool,
     /// The MCP server takes no token, whatever the sign-in service issued.
     deaf: bool,
+    /// The MCP server takes this long to answer, in milliseconds.
+    slow: u64,
     /// Session to the account whose token opened it, and requests that came with another account's session.
     opened: HashMap<String, String>,
     crossed: u32,
@@ -340,6 +342,8 @@ async fn desk_mcp(State(d): State<Desk>, h: HeaderMap, b: Bytes) -> Response {
     let m: Value = serde_json::from_slice(&b).unwrap_or_default();
     let method = m["method"].as_str().unwrap_or_default().to_string();
     let all: Vec<String> = h.iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v.as_bytes()))).collect();
+    let slow = d.knows.lock().unwrap().slow;
+    tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
     let mut k = d.knows.lock().unwrap();
     k.carried.push(format!("{method}\n{}\n{}", all.join("\n"), String::from_utf8_lossy(&b)));
     let token = h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().trim_start_matches("Bearer ").to_string();
@@ -2694,8 +2698,35 @@ async fn a_declared_undo_is_not_sent_when_the_vendor_has_changed_the_undoing_too
     assert!(refused.body["error"].as_str().unwrap().contains("could not read the vendor's tools"), "{}", refused.body);
     assert_eq!(reopened(), 0);
 
-    // Readable again and unchanged, the undo runs, with the caller's account.
-    d.set(|k| k.deaf = false);
+    // It answers, but not while a person can be kept waiting.
+    d.set(|k| (k.deaf, k.slow) = (false, 20_000));
+    let began = std::time::Instant::now();
+    let refused = g.api_as(&ann, "POST", &run, press.clone()).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body["error"].as_str().unwrap().contains("did not answer within 10 seconds"), "{}", refused.body);
+    assert!(began.elapsed() < std::time::Duration::from_secs(13), "{:?}", began.elapsed());
+    assert_eq!(reopened(), 0);
+
+    // Each of the three is on record with who pressed, which call and why, and nothing of the call's values.
+    let records = records_of(&g, "undo.refused").await;
+    let mut reasons: Vec<&str> = records.iter().map(|r| r["detail"]["reason"].as_str().unwrap()).collect();
+    reasons.sort_unstable();
+    let expected = [
+        "the undoing tool's text is not the one the reviewer declared",
+        "the vendor's server did not answer in time",
+        "the vendor's tools could not be read",
+    ];
+    assert_eq!(reasons, expected, "{records:?}");
+    for r in &records {
+        let who = (r["actor"].as_str(), r["outcome"].as_str(), r["detail"]["undo"]["id"].as_str(), r["detail"]["with"].as_str());
+        assert_eq!(who, (Some("operator:ann"), Some("refused"), Some(id.as_str()), Some("desk_reopen_ticket")), "{r}");
+        assert!(r["detail"].get("arguments").is_none() && r["detail"]["undo"].get("arguments_digest").is_none(), "{r}");
+    }
+    // A refused press is no try: the call is as open as before.
+    assert_eq!(g.api_as(&ann, "GET", &format!("/undo/{id}"), Value::Null).await.ok()["state"], "open");
+
+    // Quick again and unchanged, the undo runs, with the caller's account.
+    d.set(|k| k.slow = 0);
     assert_eq!(g.api_as(&ann, "POST", &run, press).await.ok()["outcome"], "ok");
     assert_eq!(d.calls().last().cloned(), Some(("reopen_ticket".to_string(), "a-1".to_string())));
 }
