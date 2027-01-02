@@ -376,6 +376,21 @@ export function Empty({ children }: { children: ReactNode }) {
   return <div className="empty">{children}</div>;
 }
 
+/** What the company's sign-in called each person when they last signed in, by the label the gateway knows them by. */
+let names: Record<string, string> = {};
+export const people = (known: Record<string, string>) => {
+  names = known;
+};
+/**
+ * A person as a page shows them: the name they signed in with, and beside it what the page showed before.
+ * Where no name is known, that alone. The name is for reading; everything goes by the label.
+ */
+export const named = (label: string | null | undefined, shown?: string) => {
+  const was = shown ?? label ?? "";
+  const name = names[label ?? ""];
+  return name && name !== was ? `${name} (${was})` : was;
+};
+
 export const list = (s: string) =>
   s
     .split(/[\s,]+/)

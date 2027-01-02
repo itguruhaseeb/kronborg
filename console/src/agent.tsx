@@ -3,7 +3,7 @@ import { PauseButton, StatusOf, may, useFresh } from "./agents";
 import { type Agent, type Inbox, type Me, api } from "./api";
 import { AgentConnections } from "./connections";
 import { RunTable, type RunRow } from "./runs";
-import { Badge, Confirm, Field, Modal, Page, Panel, Problem, RiskBadge, Secret, count, num, useAction, useApi, when } from "./ui";
+import { Badge, Confirm, Field, Modal, Page, Panel, Problem, RiskBadge, Secret, count, num, useAction, useApi, when, named } from "./ui";
 
 /** Who says yes before a call that needs a person, by the server's setting. */
 const ASKS = {
@@ -34,7 +34,7 @@ interface BudgetOf {
   resets_in_seconds: number;
 }
 
-const who = (label: string) => label.replace(/^operator:/, "");
+const who = (label: string) => named(label, label.replace(/^operator:/, ""));
 // A few hundred tokens cost less than any coin, and "$0.00" would read as free.
 const money = (n: number) => (n > 0 && n < 0.0001 ? "under $0.0001" : n.toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: n > 0 && n < 1 ? 4 : 2 }));
 

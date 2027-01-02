@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { readStop, useFresh } from "./agents";
 import { type ApprovalRequest, type ArgumentLine, type Inbox, api } from "./api";
-import { Badge, Empty, Page, Panel, Problem, RiskBadge, useAction, useApi, when } from "./ui";
+import { Badge, Empty, Page, Panel, Problem, RiskBadge, useAction, useApi, when, named } from "./ui";
 
-const who = (label: string) => label.replace(/^(operator|consumer):/, "");
+const who = (label: string) => named(label, label.replace(/^(operator|consumer):/, ""));
 
 /** How long ago something was, in as few words as a phone has room for. */
 function ago(iso: string) {

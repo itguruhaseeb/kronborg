@@ -15,7 +15,7 @@ import { ServerPage, Servers } from "./servers";
 import { ServicePage, Services } from "./services";
 import { Notifications, SignInSettings } from "./settings";
 import "./style.css";
-import { Field, Problem, useAction, useTables } from "./ui";
+import { Field, Problem, people, useAction, useTables } from "./ui";
 
 /** Why a sign-in through the company's provider brought the person back here without a session. */
 const NOT_SIGNED_IN: Record<string, string> = {
@@ -149,11 +149,22 @@ function App() {
   const [path, setPath] = useState(location.hash.slice(2));
   // On a phone the menu is folded away under a button, so that a page begins at the top of the screen.
   const [menu, setMenu] = useState(false);
+  // Counts the times the names of people were read, so that the pages are drawn again with them.
+  const [, setKnown] = useState(0);
   const load = useCallback(() => {
     api<Me>("GET", "/me").then(
       (m) => {
         sentFromConsole(m.console);
         setMe(m);
+        // What to call the people that pages name by their subject. A page is as good without it.
+        if (!m.member)
+          api<{ names: Record<string, string> }>("GET", "/people").then(
+            (p) => {
+              people(p.names);
+              setKnown((n) => n + 1);
+            },
+            () => undefined,
+          );
       },
       () => setMe(null),
     );

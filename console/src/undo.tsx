@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { type ArgumentLine, type ArgumentPage, api } from "./api";
-import { Badge, Page, Panel, Problem, useAction, useApi, when } from "./ui";
+import { Badge, Page, Panel, Problem, useAction, useApi, when, named } from "./ui";
 
 /** A call whose arguments were kept, as an approver sees it. */
 interface Undoable {
@@ -49,7 +49,7 @@ interface Ran {
   call: Undoable;
 }
 
-const who = (label: string) => label.replace(/^(operator|consumer):/, "");
+const who = (label: string) => named(label, label.replace(/^(operator|consumer):/, ""));
 
 const STATE: Record<Undoable["state"], [string, "good" | "warn" | "bad" | "plain"]> = {
   open: ["can be undone", "plain"],

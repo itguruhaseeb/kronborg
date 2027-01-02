@@ -255,6 +255,7 @@ async fn callback(State(app): State<App>, headers: HeaderMap, Query(q): Query<Ha
             return back("unreachable");
         }
     }
+    remember(&app, &row).await;
     let mut r = to(&return_to);
     r.headers_mut().append(header::SET_COOKIE, set_cookie(COOKIE, &id, hard_end - at));
     r.headers_mut().append(header::SET_COOKIE, set_cookie(PENDING, "", 0));
@@ -322,6 +323,35 @@ fn identity(row: &SessionRow) -> Identity {
         csrf: row.csrf.clone(),
         name: row.name.clone(),
     }
+}
+
+/// How long a person's name is kept for display after they last signed in or their session was last renewed.
+pub const NAME_KEPT: i64 = 90 * 86_400;
+/// How many names one page is given. The newest are the ones its lines name.
+const NAMES: i64 = 10_000;
+
+/// Keeps the name for the pages that show this person after the session is gone. A sign-in does
+/// not fail for it.
+async fn remember(app: &App, row: &SessionRow) {
+    if let Err(e) = app.db.person_seen(&row.label, &row.name, now()).await {
+        tracing::warn!(error = %e, "cannot keep a person's name for display");
+    }
+}
+
+/// The names the console shows beside subjects: what the provider called each person at their
+/// last sign-in. Whoever has a role in the console sees subjects already, and gets the names with them.
+async fn people(State(app): State<App>, _op: Operator) -> Result<Json<Value>, ApiError> {
+    let names: serde_json::Map<String, Value> =
+        app.db.people(now() - NAME_KEPT, NAMES).await?.into_iter().map(|(l, n)| (l, n.into())).collect();
+    Ok(Json(json!({ "names": names, "kept_days": NAME_KEPT / 86_400 })))
+}
+
+/// Forgets one person's name at once. The record says whose, by the subject, and never the name.
+async fn forget_person(State(app): State<App>, op: Operator, Json(b): Json<EndOf>) -> Result<Json<Value>, ApiError> {
+    need(&op, Role::Admin)?;
+    let kept = app.db.person_forget(b.person.trim()).await?;
+    crate::admin::log(&app, &op, "person.forget", b.person.trim(), json!({ "kept": kept })).await?;
+    Ok(Json(json!({ "forgotten": kept })))
 }
 
 async fn end(app: &App, row: &SessionRow, why: &str) {
@@ -405,6 +435,7 @@ async fn renew(app: &App, row: &SessionRow) -> Result<SessionRow, ApiError> {
         let open = app.db.session(&row.id).await?.is_some_and(|r| r.ended_at == 0);
         return Err(if open { again() } else { unauthorized("The session has ended. Sign in again.") });
     }
+    remember(app, &next).await;
     if roles != before {
         record(
             app,
@@ -676,6 +707,8 @@ pub fn router() -> Router<App> {
         .route("/session/callback", get(callback))
         .route("/sessions", get(list))
         .route("/sessions/end", post(end_of))
+        .route("/people", get(people))
+        .route("/people/forget", post(forget_person))
         .route("/settings/operator-tokens", get(token_setting).put(set_token_setting))
         .route("/settings/operator-tokens/emergency", post(issue_emergency))
 }
@@ -684,6 +717,9 @@ pub fn router() -> Router<App> {
 pub async fn sweep(app: &App) {
     if let Err(e) = app.db.sessions_forget(now() - 86_400).await {
         tracing::warn!(error = %e, "cannot remove ended console sessions");
+    }
+    if let Err(e) = app.db.people_forget(now() - NAME_KEPT).await {
+        tracing::warn!(error = %e, "cannot forget the names of people who have not signed in for long");
     }
 }
 

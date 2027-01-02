@@ -180,6 +180,8 @@ What to know before relying on it:
 - [Removing audit records for their age](governance.md#how-long-records-are-kept) came after 0.2 and is off until you set `KRONBORG_AUDIT_RETENTION_DAYS`. A replica that runs 0.2 or earlier does not know checkpoints: once records were removed, its **Verify the chains** reports them as missing or gone, although nothing is wrong, and that stays so after a way back to it. So set the limit only after the last older replica has stopped, and only once you no longer expect to go back. Run with 0.2.1 on PostgreSQL after this version had removed every record of a chain: 0.2.1 started, served, and reported that chain's last record as gone.
 - Going back to an earlier version needs that version to start on the database as the later one left it. The changelog of each release says whether it does.
 
+**What the gateway keeps about people.** Beside issuer and subject, which rules and the audit log go by, the database holds the name your sign-in provider gave each person who signed in to the console, in the table `people`, for display in the console only. It is kept for 90 days after the person last signed in, and an administrator can [remove one at once](sign-in.md). Audit records hold subjects and never names.
+
 ## Size
 
 One instance with GitHub's full API registered used about 160 MB of memory at rest, and briefly about 610 MB while compiling it. Start with 256 MB and a limit of 1 GB.
