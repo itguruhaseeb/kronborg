@@ -400,7 +400,7 @@ pub enum Waited {
 }
 
 /// Holds a call open until its request is decided, `until` has come, an operator stops the
-/// caller, or the caller's key is no longer good. It uses no database connection: it waits on
+/// caller or the service of the tool, or the caller's key is no longer good. It uses no database connection: it waits on
 /// what this replica hears of decisions.
 ///
 /// `heard` must have been subscribed before the request was read, so that a decision between the
@@ -408,6 +408,7 @@ pub enum Waited {
 pub async fn wait(
     app: &App,
     caller: &Caller,
+    service: &str,
     id: &str,
     until: tokio::time::Instant,
     heard: &mut watch::Receiver<Arc<HashSet<String>>>,
@@ -420,7 +421,7 @@ pub async fn wait(
         tokio::select! {
             changed = heard.changed() => if changed.is_err() { return Waited::NotYet },
             _ = tokio::time::sleep_until(until) => return Waited::NotYet,
-            stop = app.until_stopped(caller) => return Waited::Stopped(stop),
+            stop = app.until_stopped_at(caller, service) => return Waited::Stopped(stop),
             _ = app.until_gone(caller) => return Waited::Gone,
             _ = app.shutdown.cancelled() => return Waited::NotYet,
         }
@@ -688,8 +689,10 @@ async fn view(app: &App, op: &Operator, row: &ApprovalRow, whole: bool) -> Resul
         };
         (v["may_approve"], v["why_not"], v["issued_key"]) = (why_not.is_none().into(), json!(why_not), issued.into());
         v["may_refuse"] = op.has(Role::Approver).into();
-        // An approval given to a stopped caller runs nothing while the stop holds. The approver is told.
-        v["stopped"] = json!(app.stopped_by_name(&row.caller).map(|s| s.scope()));
+        // An approval given to a stopped caller, or for a tool of a stopped service, runs nothing
+        // while the stop holds. The approver is told.
+        let of_service = || tool.filter(|t| app.service_stopped(&t.service.service.id)).map(|_| crate::state::Stopped::Service);
+        v["stopped"] = json!(app.stopped_by_name(&row.caller).or_else(of_service).map(|s| s.scope()));
     }
     if op.has(Role::Approver) && !row.sealed.is_empty() {
         let opened = app.keys.open(&seal_context(&row.id), &row.sealed).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());

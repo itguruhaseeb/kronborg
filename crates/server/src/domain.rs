@@ -904,14 +904,14 @@ pub struct Consumer {
     pub created_at: String,
 }
 
-/// A stop that an operator put on one caller, or on all agent traffic.
+/// A stop that an operator put on one caller, on one service, or on all agent traffic.
 ///
 /// It is kept in a table of its own and not in the agent's document. A replica that runs an earlier
 /// version writes an agent back whole, without the fields it does not know, and a stop must not be
 /// lost that way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pause {
-    /// `agent:<id>`, `user:<name>`, or `everything`.
+    /// `agent:<id>`, `user:<name>`, `service:<id>`, or `everything`.
     pub subject: String,
     pub by: String,
     pub at: String,
@@ -923,6 +923,12 @@ pub struct Pause {
 impl Pause {
     /// The subject of the stop on all agent traffic.
     pub const EVERYTHING: &'static str = "everything";
+
+    /// The subject of the stop on one service. No caller carries a subject of this form, so a
+    /// stop on a service is never taken for one on a caller.
+    pub fn service(id: &str) -> String {
+        format!("service:{id}")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

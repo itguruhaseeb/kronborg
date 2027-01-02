@@ -618,6 +618,9 @@ pub async fn refused_by_api(app: &App, used: &Connected) {
 struct Held {
     provider: Provider,
     tokens: Vec<String>,
+    /// Why they are left at the API although they could be handed back: the service was stopped
+    /// when it was deleted, and with the service the stop is gone that would say so.
+    keep: Option<&'static str>,
 }
 
 /// Reads what it takes to hand a connection back, with the settings and the secret that are
@@ -639,7 +642,7 @@ async fn held(app: &App, svc: &Service, row: &ConnectionRow) -> Back {
             Err(_) => return Some(Err("the tokens were stored for another address, so they were not handed back".into())),
         }
     }
-    Some(Ok(Held { provider: set.provider(&secret), tokens }))
+    Some(Ok(Held { provider: set.provider(&secret), tokens, keep: None }))
 }
 
 /// Hands tokens back to the API's authorization server (RFC 7009).
@@ -664,6 +667,8 @@ async fn hand_back(app: &App, held: &Held) -> Result<(), String> {
 /// are handed back only while nothing else that the gateway holds is that account at that client:
 /// no connection at this service, none at another service with the same token address and client,
 /// and no sign-in for the reading account that waits to be confirmed.
+const STOPPED: &str = "the service was stopped, and the gateway sends nothing to a stopped service's API or to where people sign in \
+                       for it. The tokens stay valid there until they run out, or until they are ended at the API itself";
 const SAME_ACCOUNT: &str =
     "the same account is still connected here, and taking these tokens back could end that connection at the API too";
 const CANNOT_TELL: &str = "the tokens do not say which account they are for, so the gateway cannot tell whether the new sign-in is \
@@ -766,7 +771,12 @@ async fn remove(app: &App, row: &ConnectionRow, by: &str, why: &str, slug: &str)
 /// after the connection is gone here: whatever the authorization server answers, the gateway no
 /// longer has the tokens.
 async fn returned(app: &App, row: &ConnectionRow, by: &str, slug: &str, back: Result<Held, String>) {
+    // A service is stopped because its API or its credential is in doubt. Handing tokens back
+    // sends them, and the client secret, to the address the service names for that. So nothing is
+    // handed back while the stop holds, and the record says that the tokens are still valid there.
     let what = match back {
+        _ if app.service_stopped(&row.service) => Returned::Kept(STOPPED),
+        Ok(Held { keep: Some(why), .. }) => Returned::Kept(why),
         Ok(held) => match still_in_use(app, row, &held.provider).await {
             Some(why) => Returned::Kept(why),
             None => match hand_back(app, &held).await {
@@ -791,19 +801,19 @@ enum Returned {
 
 /// Records what became of the tokens of a connection that is gone here.
 async fn noted(app: &App, row: &ConnectionRow, by: &str, slug: &str, what: Returned) {
+    let stopped = matches!(what, Returned::Kept(STOPPED));
     let (outcome, reason) = match what {
         Returned::Taken => ("ok", None),
         Returned::Failed(e) => ("failed", Some(e)),
         Returned::Kept(why) => ("kept", Some(why.to_string())),
     };
-    let e = Event {
-        kind: "admin",
-        actor: by.into(),
-        action: "connection.revoke".into(),
-        target: slug.into(),
-        outcome: outcome.into(),
-        detail: json!({ "connection": row.id, "owner": shown(app, &row.owner), "reason": reason }),
-    };
+    let mut detail = json!({ "connection": row.id, "owner": shown(app, &row.owner), "reason": reason });
+    if stopped {
+        // As a call's record says it, so that one search finds everything a stop held back.
+        detail["stopped"] = "service".into();
+    }
+    let e =
+        Event { kind: "admin", actor: by.into(), action: "connection.revoke".into(), target: slug.into(), outcome: outcome.into(), detail };
     if let Err(e) = app.audit.record(e).await {
         tracing::error!(error = %e, "cannot write the audit record of a revocation");
     }
@@ -842,6 +852,23 @@ pub async fn leaving(app: &App, svc: &Service) -> Leaving {
 }
 
 impl Leaving {
+    /// For a service that was stopped when it was deleted. The stop went with the service, and its
+    /// rule holds for what the service leaves behind: nothing is handed back.
+    pub fn of_stopped_service(mut self, stopped: bool) -> Self {
+        if stopped {
+            let kept = |back: &mut Back| {
+                if let Some(Ok(held)) = back {
+                    held.keep = Some(STOPPED);
+                }
+            };
+            self.rows.iter_mut().for_each(|(_, back)| kept(back));
+            if let Some((_, _, back)) = &mut self.waits {
+                kept(back);
+            }
+        }
+        self
+    }
+
     /// Ends every connection that was read, now that the change is made. They leave the database
     /// before this returns. Handing the tokens back goes on after it, one connection after the
     /// other, so that a service with many connections does not hold the request that changed it.
@@ -884,8 +911,10 @@ pub async fn sweep(app: &App) {
     if days > 0 {
         match app.db.connections_unused_since(now() - days * 86_400).await {
             Ok(rows) => {
-                for row in rows {
-                    end(app, &row, "gateway", &format!("it was not used for {days} days")).await;
+                // Not at a stopped service: its tokens could not be handed back now. It ends once
+                // the service is started again, and then the API is told.
+                for row in rows.iter().filter(|row| !app.service_stopped(&row.service)) {
+                    end(app, row, "gateway", &format!("it was not used for {days} days")).await;
                 }
             }
             Err(e) => tracing::warn!(error = %e, "cannot look for connections that nobody uses"),
@@ -1045,6 +1074,10 @@ async fn mine(State(app): State<App>, headers: HeaderMap, Query(q): Query<Mine>)
                 return None;
             }
             let mut v = json!({ "service": s.slug, "service_name": s.name, "connected": row.is_some() });
+            if app.service_stopped(&s.id) {
+                // Nothing can be connected, and ending a connection leaves its tokens at the API.
+                v["stopped"] = true.into();
+            }
             if let Some(r) = row {
                 for (k, x) in row_json(&app, r, &all).as_object().into_iter().flatten() {
                     v[k] = x.clone();
@@ -1110,6 +1143,12 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
         service_to_connect(&app, &b.service).await?
     };
     let set = settings(svc.identity.as_ref()).expect("found by its setting");
+    // A service is stopped because its API or its credential is in doubt. A sign-in sends the
+    // person to the address the service names, and afterwards the client secret and the person's
+    // code to its token address. Nobody is sent there while the stop holds.
+    if app.service_stopped(&svc.id) {
+        return Err(conflict(stopped_words(&svc.name)));
+    }
     // The server's metadata names other sign-in addresses than the ones a reviewer approved. Until
     // a reviewer has decided, nobody new is sent to either. Connections that exist go on renewing.
     if set.for_mcp() && app.db.watch(&svc.id).await?.sign_in.is_some_and(|moved| moved.kept_by.is_none()) {
@@ -1187,6 +1226,14 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
         .append(header::SET_COOKIE, set_cookie(&app.keys.seal("connect", remembered.to_string().as_bytes()), codeflow::PENDING_SECONDS));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(r)
+}
+
+/// What a person is told who wants to connect an account at a stopped service.
+fn stopped_words(service: &str) -> String {
+    format!(
+        "{service} is stopped, so the gateway sends nothing to its API or to where people sign in for it, and nobody can connect an \
+         account there. An administrator starts the service again on its page, and then you can connect."
+    )
 }
 
 /// The page a connection was started from.
@@ -1288,6 +1335,12 @@ async fn callback(
     }
     if reading && !set.for_mcp() {
         return back(&safe, &from, "changed");
+    }
+    // The service was stopped while the person was at the API's sign-in. Finishing would send the
+    // client secret and the person's code to the token address, so it is not finished.
+    if app.service_stopped(&svc.id) {
+        refuse("the service was stopped before the sign-in came back, so nothing was sent to its token address".into()).await;
+        return back(&safe, &from, "stopped");
     }
     // RFC 9207: a server that says it names itself in every answer is taken at its word.
     if set.iss_required && q.get("iss").is_none_or(|iss| iss.is_empty()) {

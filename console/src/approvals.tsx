@@ -182,7 +182,8 @@ function Request({ r, whole, onDone }: { r: ApprovalRequest; whole: boolean; onD
         )}
         {r.status === "waiting" && r.stopped && (
           <p className="notice">
-            {r.stopped === "everything" ? "All agent traffic is stopped." : "This caller is paused."} An approval runs nothing while the stop holds.
+            {r.stopped === "everything" ? "All agent traffic is stopped." : r.stopped === "service" ? "The service of this tool is stopped." : "This caller is paused."}{" "}
+            An approval runs nothing while the stop holds.
           </p>
         )}
         {r.status === "waiting" && r.may_refuse && r.why_not && <p className="notice">{r.why_not}</p>}

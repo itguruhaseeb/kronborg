@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { ApiError, type Auth, type Identity, type Me, type Service, type Settings, type SignInFound, api } from "./api";
-import { ServiceConnections, cameBack, connect, useArrival } from "./connections";
+import { AtUpstream, Reason, Resume, may, stopsChanged, useFresh } from "./agents";
+import { ServiceConnections, cameBack, connect, keptThere, useArrival } from "./connections";
 import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, Shown, StatusBadge, count, go, num, slugify, useAction, useApi, when, named } from "./ui";
 
 export function AuthFields({ auth, secret, onAuth, onSecret }: { auth: Auth; secret: string; onAuth: (a: Auth) => void; onSecret: (s: string) => void }) {
@@ -390,6 +391,12 @@ export function Services() {
                       </small>
                     </td>
                     <td>
+                      {/* First, because it is what decides whether a call goes out at all. */}
+                      {s.stopped && (
+                        <>
+                          <Badge tone="bad">stopped</Badge>{" "}
+                        </>
+                      )}
                       {s.live ? <Badge tone="good">live</Badge> : <Badge>not live</Badge>}{" "}
                       {s.pending && (
                         <a href={`#/revisions/${s.pending.id}`}>
@@ -839,7 +846,9 @@ function ReadingAccount({ s, me, word, reload }: { s: Service; me: Me; word: str
           </p>
         )}
         {r.waits && <p className="note">An account that was signed in to waits to be confirmed, at the top of this page. Nothing is read with it yet.</p>}
-        {held ? (
+        {s.stopped ? (
+          <p className="note">Nobody is sent to sign in while the service is stopped. Start it again first.</p>
+        ) : held ? (
           <p className="note">Nobody new is signed in until what is said at the top of this page is decided.</p>
         ) : !admin ? (
           <p className="note">Connecting it needs the admin role.</p>
@@ -864,7 +873,7 @@ function ReadingAccount({ s, me, word, reload }: { s: Service; me: Me; word: str
         {r.connected && admin && r.id && (
           <Confirm
             label="End"
-            sure="The checks for changes cannot read the server's tools until a reading account is connected again. Nobody's calls are affected."
+            sure={`The checks for changes cannot read the server's tools until a reading account is connected again. Nobody's calls are affected.${s.stopped ? ` ${keptThere("the server")}` : ""}`}
             onYes={async () => {
               await api("POST", `/connections/${r.id}/end`);
               await reload();
@@ -1256,10 +1265,91 @@ function CredentialWaits({ s, me, reload }: { s: Service; me: Me; reload: () => 
   );
 }
 
+/**
+ * Stops one service, for the operators who may. What it says is what happens: nothing goes to the
+ * API any more, whoever asks, and everything else goes on.
+ */
+function StopService({ s, onClose }: { s: Service; onClose: () => void }) {
+  const [reason, setReason] = useState("");
+  const act = useAction();
+  // The number is read again while the dialog is open: it is what the operator decides on.
+  const { data: now, reload } = useApi<Service>(`/services/${s.id}`);
+  useFresh(reload, 2000);
+  return (
+    <Modal title={`Stop ${s.name}`} onClose={onClose}>
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (await act.run(() => api("POST", `/services/${s.id}/stop`, { reason }))) {
+            stopsChanged();
+            onClose();
+          }
+        }}
+      >
+        <p>
+          From now on nothing goes to the API of this service, on all replicas within two seconds. Every caller is told that an operator stopped the
+          service. A call that waits for an approver does not run, and no call is undone there. Its tools stay listed, and every other service goes on.
+          Starting it again takes an administrator.
+        </p>
+        <AtUpstream n={now?.at_upstream} whose="this service" />
+        <Reason value={reason} onChange={setReason} />
+        <Problem text={act.error} />
+        <footer>
+          <button type="button" className="quiet" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="danger solid" disabled={act.busy}>
+            Stop service
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
+
+/** At the top of a stopped service's page: who stopped it and why, what that means, and the way back. */
+function ServiceStopped({ s, me }: { s: Service; me: Me }) {
+  const [starting, setStarting] = useState(false);
+  const stop = s.stopped;
+  if (!stop) return null;
+  return (
+    <div className="notice hold" role="status" data-stopped="">
+      <p>
+        <strong>This service is stopped.</strong> <bdi>{named(stop.by)}</bdi> stopped it on {when(stop.at)}: <bdi>{stop.reason}</bdi>
+      </p>
+      <p>
+        Nothing goes to its API. Callers are told that an operator stopped the service, a call that waits for an approver does not run, no call is undone
+        there, and the gateway makes no check for changes of its own. Its tools stay listed, and a change that waits can still be decided.
+      </p>
+      {may(me, "admin") ? (
+        <div className="actions">
+          <button type="button" onClick={() => setStarting(true)}>
+            Start again…
+          </button>
+        </div>
+      ) : (
+        <p className="note">Starting it again takes an administrator.</p>
+      )}
+      {starting && (
+        <Resume
+          title={`Start ${s.name} again`}
+          was={{ subject: `service:${s.id}`, ...stop }}
+          path={`/services/${s.id}/start`}
+          starts
+          onClose={() => setStarting(false)}
+        />
+      )}
+    </div>
+  );
+}
+
 export function ServicePage({ id, me, query }: { id: string; me: Me; query: string }) {
   const came = useArrival(query);
   const { data: s, error, reload } = useApi<Service>(`/services/${id}`);
+  // A stop set or lifted here shows at once.
+  useFresh(reload);
   const act = useAction();
+  const [stopping, setStopping] = useState(false);
   const [cred, setCred] = useState(false);
   const [take, setTake] = useState(false);
   const [note, setNote] = useState("");
@@ -1313,10 +1403,17 @@ export function ServicePage({ id, me, query }: { id: string; me: Me; query: stri
               Review revision {s.pending.number}
             </a>
           )}
+          {s.live && !s.stopped && may(me, "approver") && (
+            <button type="button" className="danger" onClick={() => setStopping(true)}>
+              Stop this service…
+            </button>
+          )}
         </>
       }
     >
       <Problem text={act.error} />
+      <ServiceStopped s={s} me={me} />
+      {stopping && <StopService s={s} onClose={() => setStopping(false)} />}
       {note && <p className="notice">{note}</p>}
       <CredentialWaits s={s} me={me} reload={reload} />
       <SignInMoved s={s} me={me} reload={reload} onTake={() => setTake(true)} />

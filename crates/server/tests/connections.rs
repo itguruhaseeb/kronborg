@@ -1119,20 +1119,22 @@ async fn a_token_is_renewed_and_a_refused_renewal_ends_the_connection() {
 
 /// A connection that no call used for the days that are set ends, and its tokens go back to the API.
 /// One that is used stays, and with 0 days nothing ends for that reason.
+/// Makes the connection of the person whose name ends so look as if it was last used so many days ago.
+async fn last_used(g: &Gateway, owner_ends: &str, days_ago: i64) {
+    sqlx::any::install_default_drivers();
+    let pool = sqlx::AnyPool::connect(&g.db).await.unwrap();
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - days_ago * 86_400;
+    let done = sqlx::query("UPDATE connections SET used_at = $1 WHERE owner LIKE $2")
+        .bind(at)
+        .bind(format!("%#{owner_ends}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1, "{owner_ends}");
+}
+
 #[tokio::test]
 async fn a_connection_that_nobody_uses_ends_after_the_days_that_are_set() {
-    async fn last_used(g: &Gateway, owner_ends: &str, days_ago: i64) {
-        sqlx::any::install_default_drivers();
-        let pool = sqlx::AnyPool::connect(&g.db).await.unwrap();
-        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - days_ago * 86_400;
-        let done = sqlx::query("UPDATE connections SET used_at = $1 WHERE owner LIKE $2")
-            .bind(at)
-            .bind(format!("%#{owner_ends}"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert_eq!(done.rows_affected(), 1, "{owner_ends}");
-    }
     let (c, l) = (company().await, ledger().await);
     let g = gateway(&c, &[]).await;
     ready(&g, &l, json!({})).await;
@@ -2174,6 +2176,179 @@ async fn deleting_a_service_ends_its_connections_and_hands_the_tokens_back() {
     assert_eq!(l.revoked().len(), 4, "two refresh tokens and two access tokens: {:?}", l.revoked());
     let k = l.knows.lock().unwrap();
     assert!(k.access.is_empty() && k.refresh.is_empty(), "the API still takes a token of a connection that ended");
+}
+
+/// Everything that ever reached Ledger: its authorization address, its token address, its
+/// revocation address (also where it kept the token) and its API.
+fn reached(l: &Ledger) -> (usize, usize, usize, usize) {
+    let k = l.knows.lock().unwrap();
+    (k.asked.len(), k.forms.len(), k.revoked.len(), k.calls.len())
+}
+
+/// How many access tokens and refresh tokens are good at Ledger.
+fn good_at(l: &Ledger) -> (usize, usize) {
+    let k = l.knows.lock().unwrap();
+    (k.access.len(), k.refresh.len())
+}
+
+const KEPT_AT_THE_API: &str = "the service was stopped";
+
+/// A service is stopped because its API or its credential is in doubt. Until it is started again
+/// the gateway sends nothing of value there: nobody is sent to sign in, a sign-in that was under
+/// way is not finished, and no token is handed back. A person can still take their account away
+/// from the gateway, and the record says that the API was not told.
+#[tokio::test]
+async fn a_stopped_service_signs_nobody_in_and_is_handed_no_token_back() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _) = ready(&g, &l, json!({})).await;
+    let mut alice = connected(&g, &c, &l, "alice", "a-100").await;
+    connected(&g, &c, &l, "bob", "b-200").await;
+    connected(&g, &c, &l, "erin", "e-500").await;
+    // Carol is at Ledger's sign-in page when the service is stopped.
+    let mut carol = Browser::at(&g.url);
+    carol.sign_in(&g, &c, "carol").await;
+    let carol_comes_back = carol.go_to_ledger(&g, &l, json!({ "service": "ledger" }), "c-300").await.ok().expect("she was sent to Ledger");
+
+    let why = "Ledger reported a break-in";
+    g.api("POST", &format!("/services/{svc}/stop"), json!({ "reason": why })).await.ok();
+    let before = reached(&l);
+    let good = good_at(&l);
+
+    // Nobody new is sent to sign in, and is told why in words. The reason of the stop is the operators'.
+    let mut dave = Browser::at(&g.url);
+    dave.sign_in(&g, &c, "dave").await;
+    let refused = dave.change(&g, "POST", "/api/connections/start", json!({ "service": "ledger" })).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    let said = refused.body["error"].as_str().unwrap_or_default();
+    assert!(said.starts_with("Ledger is stopped") && said.contains("starts the service again"), "{said}");
+    assert!(!refused.body.to_string().contains(why) && refused.body["url"].is_null(), "{}", refused.body);
+    assert!(!dave.cookies.contains_key(PENDING), "nothing is remembered for a sign-in that was not begun");
+    // A person who is connected is refused the same way when they want to connect again.
+    let again = alice.change(&g, "POST", "/api/connections/start", json!({ "service": "ledger" })).await;
+    assert_eq!(again.status, 409, "{}", again.body);
+
+    // Carol comes back from Ledger with a code. It is not sent to Ledger's token address, and she is told.
+    let back = carol.get(&g, &carol_comes_back).await;
+    assert_eq!((back.status, back.location.as_str()), (303, "/#/connections?service=ledger&result=stopped"), "{}", back.body);
+    assert!(l.forms("authorization_code").len() == 3, "only the three sign-ins from before the stop: {:?}", l.forms("authorization_code"));
+    assert!(!connection_rows(&g).await.iter().any(|r| r["owner"].as_str().unwrap().ends_with("carol")));
+    let not_finished = records_of(&g, "connection.refuse").await;
+    assert_eq!(not_finished.len(), 1, "{not_finished:?}");
+    assert!(not_finished[0]["actor"].as_str().unwrap().ends_with("carol"), "{not_finished:?}");
+    assert!(not_finished[0]["detail"]["reason"].as_str().unwrap().contains("the service was stopped before the sign-in came back"));
+
+    // Their own page says that the service is stopped, so that it offers no sign-in.
+    let mine = alice.get(&g, "/api/connections/mine").await.body;
+    assert_eq!((&mine["services"][0]["stopped"], &mine["services"][0]["connected"]), (&json!(true), &json!(true)), "{mine}");
+
+    // Alice takes her account away. It is gone here, and Ledger is not told: its tokens stay good there.
+    let ended = alice.change(&g, "POST", "/api/connections/end", json!({ "service": "ledger" })).await;
+    assert_eq!((ended.status, &ended.body["ended"]), (200, &json!(true)), "{}", ended.body);
+    assert!(!connection_rows(&g).await.iter().any(|r| r["owner"].as_str().unwrap().ends_with("alice")));
+    // An administrator ends bob's. The same.
+    let bobs = connection_rows(&g).await.into_iter().find(|r| r["owner"].as_str().unwrap().ends_with("bob")).unwrap();
+    g.api("POST", &format!("/connections/{}/end", bobs["id"].as_str().unwrap()), Value::Null).await.ok();
+    let kept = handed_back(&g, 2).await;
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    for k in &kept {
+        assert_eq!(
+            (k["outcome"].as_str(), k["detail"]["stopped"].as_str(), k["target"].as_str()),
+            (Some("kept"), Some("service"), Some("ledger")),
+            "{k}"
+        );
+        let reason = k["detail"]["reason"].as_str().unwrap();
+        assert!(reason.starts_with(KEPT_AT_THE_API) && reason.contains("stay valid there"), "{reason}");
+    }
+    assert_eq!(records_of(&g, "connection.end").await.len(), 2);
+
+    // Erin's was not used for longer than the days that are set. It is left until the service is
+    // started again, since ending it now would leave her tokens good at Ledger for nothing.
+    last_used(&g, "erin", 91).await;
+    kronborg::connections::sweep(&g.app).await;
+    assert_eq!(connection_rows(&g).await.len(), 1, "erin's is still there");
+    assert_eq!(records_of(&g, "connection.end").await.len(), 2);
+
+    // In all of this nothing reached Ledger: not its sign-in, its token address, its revocation address or its API.
+    assert_eq!(reached(&l), before, "something was sent to a stopped service");
+    assert!(l.revoked().is_empty(), "{:?}", l.revoked());
+    assert_eq!(good_at(&l), good, "the tokens are still good at Ledger");
+
+    // Started again, everything is as before the stop: erin's idle connection ends and goes back,
+    // people connect, and a disconnect hands the tokens back.
+    g.api("POST", &format!("/services/{svc}/start"), json!({ "reason": "Ledger says that it is over" })).await.ok();
+    assert!(alice.get(&g, "/api/connections/mine").await.body["services"][0]["stopped"].is_null());
+    kronborg::connections::sweep(&g.app).await;
+    assert!(connection_rows(&g).await.is_empty());
+    let back = records_of(&g, "connection.revoke").await;
+    assert_eq!((back.len(), back[0]["outcome"].as_str(), back[0]["detail"]["stopped"].as_str()), (3, Some("ok"), None), "{back:?}");
+    assert_eq!(l.revoked().len(), 2, "erin's refresh token and access token: {:?}", l.revoked());
+    let done = dave.connect(&g, &l, "d-400").await;
+    assert_eq!((done.status, done.location.as_str()), (303, "/#/connections?service=ledger&result=connected"), "{}", done.body);
+    let ended = dave.change(&g, "POST", "/api/connections/end", json!({ "service": "ledger" })).await;
+    assert_eq!(ended.body["ended"], true, "{}", ended.body);
+    assert_eq!(handed_back(&g, 4).await[0]["outcome"], "ok");
+    assert_eq!(l.revoked().len(), 4, "{:?}", l.revoked());
+}
+
+/// A stop ends with the service it was on. Its rule holds for what the service leaves behind:
+/// the connections end, and their tokens are not sent to the place that was in doubt.
+#[tokio::test]
+async fn deleting_a_stopped_service_hands_nothing_back() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _) = ready(&g, &l, json!({})).await;
+    connected(&g, &c, &l, "alice", "a-100").await;
+    connected(&g, &c, &l, "bob", "b-200").await;
+    let servers = g.api("GET", "/servers", Value::Null).await.ok();
+    for server in servers.as_array().unwrap() {
+        g.api("DELETE", &format!("/servers/{}", server["id"].as_str().unwrap()), Value::Null).await.ok();
+    }
+    g.api("POST", &format!("/services/{svc}/stop"), json!({ "reason": "its key may have leaked" })).await.ok();
+    let before = reached(&l);
+
+    let r = g.api("DELETE", &format!("/services/{svc}"), Value::Null).await;
+    assert_eq!(r.status, 204, "{}", r.body);
+    assert!(connection_rows(&g).await.is_empty());
+    assert_eq!(records_of(&g, "connection.end").await.len(), 2);
+    let kept = handed_back(&g, 2).await;
+    assert!(
+        kept.iter().all(|k| k["outcome"] == "kept"
+            && k["detail"]["stopped"] == "service"
+            && k["detail"]["reason"].as_str().unwrap().starts_with(KEPT_AT_THE_API)),
+        "{kept:?}"
+    );
+    // The stop is gone with the service by now. What the gateway does afterwards still sends nothing.
+    assert!(g.api("GET", "/pauses", Value::Null).await.ok()["services"].as_array().is_none_or(|s| s.is_empty()));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(reached(&l), before, "something was sent to the API of a service that was stopped when it was deleted");
+    assert_eq!(good_at(&l).0, 2, "the tokens are still good at Ledger, as the record says");
+}
+
+/// Another credential is how a stopped service gets started again. Storing it ends the accounts
+/// that people connected under the old one, and while the stop holds their tokens are not sent
+/// anywhere.
+#[tokio::test]
+async fn another_setting_for_a_stopped_service_ends_the_connections_and_hands_nothing_back() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _) = ready(&g, &l, json!({})).await;
+    connected(&g, &c, &l, "alice", "a-100").await;
+    g.api("POST", &format!("/services/{svc}/stop"), json!({ "reason": "the client secret was in a log" })).await.ok();
+    let before = reached(&l);
+
+    let mut other = connects(&l);
+    other["client_id"] = CLIENT_TWO.into();
+    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": other, "secret": "another-s3cret" })).await.ok();
+    assert!(connection_rows(&g).await.is_empty());
+    let kept = handed_back(&g, 1).await;
+    assert_eq!(
+        (kept.len(), kept[0]["outcome"].as_str(), kept[0]["detail"]["stopped"].as_str()),
+        (1, Some("kept"), Some("service")),
+        "{kept:?}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(reached(&l), before, "something was sent to a stopped service");
 }
 
 #[tokio::test]

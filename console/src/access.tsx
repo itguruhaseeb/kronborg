@@ -117,7 +117,7 @@ export function Operators() {
   );
 }
 
-const REFUSED = ["denied", "unknown_tool", "declined", "paused", "approval_refused", "approval_by_key_issuer", "key_revoked", "no_person", "identity_refused"];
+const REFUSED = ["denied", "unknown_tool", "declined", "paused", "service_stopped", "approval_refused", "approval_by_key_issuer", "key_revoked", "no_person", "identity_refused"];
 const WAITS = ["approval_requested", "waiting_for_approval", "connection_needed"];
 // Done on purpose, and nothing for anybody to do: tokens left at an API because the same account is still connected.
 const AS_MEANT = ["kept"];

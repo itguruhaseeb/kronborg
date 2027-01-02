@@ -134,6 +134,8 @@ pub fn router() -> Router<App> {
         .route("/services/{id}/keep-sign-in", post(keep_sign_in))
         .route("/services/{id}/approve-credential-change", post(approve_credential_change))
         .route("/services/{id}/reject-credential-change", post(reject_credential_change))
+        .route("/services/{id}/stop", post(stop_service))
+        .route("/services/{id}/start", post(start_service))
         .route("/revisions", get(list_revisions))
         .route("/revisions/{id}", get(get_revision).patch(patch_revision))
         .route("/revisions/{id}/approve", post(approve))
@@ -236,6 +238,7 @@ async fn me(State(app): State<App>, headers: HeaderMap, op: Result<Operator, Api
 pub fn stopped_because(outcome: &str) -> Option<&'static str> {
     Some(match outcome {
         "paused" => "paused",
+        "service_stopped" => "service",
         "denied" | "unknown_tool" | "unknown_model" | "blocked" | "approval_by_key_issuer" | "key_revoked" => "rule",
         "declined" | "approval_refused" => "person",
         "confirmation_requested" | "confirmation_unavailable" | "approval_requested" | "waiting_for_approval" | "connection_needed" => {
@@ -328,7 +331,8 @@ async fn overview(State(app): State<App>, _op: Operator) -> Api {
         "tools": snap.servers.values().flat_map(|s| s.tools.keys()).collect::<std::collections::HashSet<_>>().len(),
         "consumers": snap.consumers.len(),
         "agents": snap.consumers.len(),
-        "paused": stops.iter().filter(|p| p.subject != Pause::EVERYTHING).count(),
+        "paused": stops.iter().filter(|p| is_caller(p)).count(),
+        "services_stopped": stops.iter().filter(|p| p.subject.starts_with("service:")).count(),
         "stop": stops.iter().find(|p| p.subject == Pause::EVERYTHING),
         "model_providers": crate::models::store::providers(&app.db).await?.len(),
         "model_routes": app.models.snap().routes.len(),
@@ -424,15 +428,26 @@ async fn list_services(State(app): State<App>, _op: Operator) -> Api {
     revisions.extend(app.db.revisions_with(Status::Pending).await?);
     let bound = bindings(&app).await?;
     let watches = app.db.watches().await?;
+    let stops = app.db.pauses().await?;
     let none = Watch::default();
     let out: Vec<Value> = services
         .iter()
         .map(|s| {
             let mine: Vec<Revision> = revisions.iter().filter(|r| r.service_id == s.id).cloned().collect();
-            summary(&app, s, watches.get(&s.id).unwrap_or(&none), &mine, bound.get(&s.id))
+            let mut v = summary(&app, s, watches.get(&s.id).unwrap_or(&none), &mine, bound.get(&s.id));
+            say_stop(&mut v, &stops, s);
+            v
         })
         .collect();
     Ok(Json(json!(out)))
+}
+
+/// Says on a service that an operator stopped it, by whom, when and why. Read from the database,
+/// not from this replica's memory, which can be half a second behind.
+fn say_stop(v: &mut Value, stops: &[Pause], s: &Service) {
+    if let Some(p) = stops.iter().find(|p| p.subject == Pause::service(&s.id)) {
+        v["stopped"] = json!({ "by": p.by, "at": p.at, "reason": p.reason });
+    }
 }
 
 pub(crate) async fn find_service(app: &App, id: &str) -> Result<Service, ApiError> {
@@ -451,6 +466,9 @@ async fn get_service(State(app): State<App>, op: Operator, Path(id): Path<String
     // Read after the watch, and from one moment, so that nobody is named for a change that was another's.
     let seen = credential_seen(&app, &s).await?;
     let mut v = summary(&app, &s, &watch, &revisions, seen.stored.as_ref().map(|(o, _)| o));
+    say_stop(&mut v, &app.db.pauses().await?, &s);
+    // What a stop cannot take back: the calls and undos that are at the API now, on every replica.
+    v["at_upstream"] = json!(at_services(&app).await.get(&s.id).copied().unwrap_or(0));
     v["credential_changed"] = credential_change(seen.noted.as_ref(), seen.stored.as_ref());
     // Where callers' sign-in tokens go, as the review says it, for the API that is called now. A name
     // can come to lead to the API's own machine after the review, and then this page says so.
@@ -1640,9 +1658,11 @@ async fn delete_service(State(app): State<App>, op: Operator, Path(id): Path<Str
     // tokens back to the API is read before the service and its client secret are gone.
     let leaving = crate::connections::leaving(&app, &s).await;
     app.db.delete(Table::Services, &s.id).await?;
+    // It is on no server and has no tools any more, so a stop on it has nothing left to hold.
+    let was_stopped = app.db.resume(&Pause::service(&s.id)).await?.is_some();
     app.commit().await?;
-    leaving.end(&app, &op.label, "the service was deleted").await;
-    log(&app, &op, "service.delete", &s.slug, json!({})).await?;
+    leaving.of_stopped_service(was_stopped).end(&app, &op.label, "the service was deleted").await;
+    log(&app, &op, "service.delete", &s.slug, json!({ "was_stopped": was_stopped })).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2276,6 +2296,20 @@ async fn at_upstreams(app: &App) -> HashMap<String, i64> {
     all
 }
 
+/// What is at the API of each service right now, on every replica, by the id of the service: the
+/// calls and the undos. Counted as `at_upstreams` counts by caller.
+async fn at_services(app: &App) -> HashMap<String, i64> {
+    let mut all: HashMap<String, i64> = app.at_services();
+    let fresh = chrono::Utc::now().timestamp() - 5;
+    for doc in app.db.reports(&app.replica, fresh).await.unwrap_or_default() {
+        let said: Value = serde_json::from_str(&doc).unwrap_or_default();
+        for (service, n) in said["at_service"].as_object().into_iter().flatten() {
+            *all.entry(service.clone()).or_default() += n.as_i64().unwrap_or(0);
+        }
+    }
+    all
+}
+
 /// What the API says about agents, read once for a whole answer.
 struct Agents {
     keys: Vec<(String, Credential)>,
@@ -2412,7 +2446,7 @@ impl Why {
     fn reason(&self) -> Result<String, ApiError> {
         let r = self.reason.trim();
         match r.chars().count() {
-            0 => Err(bad("Give a reason. It goes into the audit log, and the agent is not told it.")),
+            0 => Err(bad("Give a reason. It goes into the audit log, and no caller is told it.")),
             1..=500 => Ok(r.to_string()),
             _ => Err(bad("The reason can have up to 500 characters.")),
         }
@@ -2423,7 +2457,8 @@ impl Why {
 async fn stop(app: &App, op: &Operator, subject: String, why: &Why, action: &str, target: &str) -> Api {
     need(op, Role::Approver)?;
     let reason = why.reason()?;
-    let busy = at_upstreams(app).await;
+    let service = subject.strip_prefix("service:").map(String::from);
+    let busy = if service.is_some() { at_services(app).await } else { at_upstreams(app).await };
     let new = Pause { subject, by: op.label.clone(), at: now(), reason };
     let stored = app.db.pause(&new).await?;
     // This replica holds the stop from here on. The others ask the database twice a second.
@@ -2433,10 +2468,10 @@ async fn stop(app: &App, op: &Operator, subject: String, why: &Why, action: &str
         return Ok(Json(json!({ "already": true, "pause": was })));
     }
     // What is at an upstream now cannot be taken back, so the record says how much that was.
-    let out: i64 = if new.subject == Pause::EVERYTHING {
-        busy.values().sum()
-    } else {
-        busy.get(&label_of(app, &new.subject, target)).copied().unwrap_or(0)
+    let out: i64 = match &service {
+        Some(id) => busy.get(id).copied().unwrap_or(0),
+        None if new.subject == Pause::EVERYTHING => busy.values().sum(),
+        None => busy.get(&label_of(app, &new.subject, target)).copied().unwrap_or(0),
     };
     log(app, op, action, target, json!({ "subject": new.subject, "reason": new.reason, "at_upstream": out })).await?;
     Ok(Json(json!({ "already": false, "pause": new, "at_upstream": out })))
@@ -2500,6 +2535,21 @@ async fn resume_agent(State(app): State<App>, op: Operator, Path(id): Path<Strin
     lift(&app, &op, &agent_subject(&c), &b, "agent.resume", &c.slug).await
 }
 
+/// Stops one service: from here on no call of it leaves, whoever asks, on every replica within
+/// two seconds. What waits on the service goes on waiting and can be decided; nothing of it runs.
+async fn stop_service(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<Why>) -> Api {
+    need(&op, Role::Approver)?;
+    let s = find_service(&app, &id).await?;
+    stop(&app, &op, Pause::service(&s.id), &b, "service.stop", &s.slug).await
+}
+
+/// Starts a stopped service again. An administrator's, as resuming an agent is.
+async fn start_service(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<Why>) -> Api {
+    need(&op, Role::Admin)?;
+    let s = find_service(&app, &id).await?;
+    lift(&app, &op, &Pause::service(&s.id), &b, "service.start", &s.slug).await
+}
+
 async fn pause_person(State(app): State<App>, op: Operator, Json(b): Json<Why>) -> Api {
     need(&op, Role::Approver)?;
     let subject = auth::person(&app.config, b.subject.trim()).map_err(bad)?;
@@ -2535,7 +2585,8 @@ async fn stop_state(State(app): State<App>, _op: Operator) -> Api {
     let busy: i64 = at_upstreams(&app).await.values().sum();
     Ok(Json(json!({
         "stop": stops.iter().find(|p| p.subject == Pause::EVERYTHING),
-        "paused": stops.iter().filter(|p| p.subject != Pause::EVERYTHING).count(),
+        "paused": stops.iter().filter(|p| is_caller(p)).count(),
+        "services_stopped": stops.iter().filter(|p| p.subject.starts_with("service:")).count(),
         "at_upstream": busy,
         "current": !app.stale(),
         // What waits for an approver, for the mark beside the page's name.
@@ -2543,10 +2594,17 @@ async fn stop_state(State(app): State<App>, _op: Operator) -> Api {
     })))
 }
 
-/// Every stop in force: on agents, on people, and on everything.
+/// Whether a stop is on an agent or a person, and not on a service or on everything.
+fn is_caller(p: &Pause) -> bool {
+    p.subject != Pause::EVERYTHING && !p.subject.starts_with("service:")
+}
+
+/// Every stop in force: on agents, on people, on services, and on everything.
 async fn list_pauses(State(app): State<App>, _op: Operator) -> Api {
     let agents: Vec<Consumer> = app.db.list(Table::Consumers).await?;
+    let services: Vec<Service> = app.db.list(Table::Services).await?;
     let busy = at_upstreams(&app).await;
+    let busy_services = at_services(&app).await;
     let out: Vec<Value> = app
         .db
         .pauses()
@@ -2554,19 +2612,27 @@ async fn list_pauses(State(app): State<App>, _op: Operator) -> Api {
         .iter()
         .map(|p| {
             let agent = agents.iter().find(|c| agent_subject(c) == p.subject);
+            let service = p.subject.strip_prefix("service:").and_then(|id| services.iter().find(|s| s.id == id));
             let kind = if p.subject == Pause::EVERYTHING {
                 "everything"
             } else if p.subject.starts_with("user:") {
                 "user"
+            } else if p.subject.starts_with("service:") {
+                "service"
             } else {
                 "agent"
             };
             let at_upstream: i64 = match kind {
                 "everything" => busy.values().sum(),
+                "service" => service.and_then(|s| busy_services.get(&s.id)).copied().unwrap_or(0),
                 _ => busy.get(&label_of(&app, &p.subject, agent.map_or("", |c| &c.slug))).copied().unwrap_or(0),
             };
-            json!({ "subject": p.subject, "kind": kind, "agent": agent.map(|c| json!({ "id": c.id, "slug": c.slug, "name": c.name })),
-                    "by": p.by, "at": p.at, "reason": p.reason, "at_upstream": at_upstream })
+            let mut v = json!({ "subject": p.subject, "kind": kind, "agent": agent.map(|c| json!({ "id": c.id, "slug": c.slug, "name": c.name })),
+                    "by": p.by, "at": p.at, "reason": p.reason, "at_upstream": at_upstream });
+            if kind == "service" {
+                v["service"] = json!(service.map(|s| json!({ "id": s.id, "slug": s.slug, "name": s.name })));
+            }
+            v
         })
         .collect();
     Ok(Json(json!(out)))

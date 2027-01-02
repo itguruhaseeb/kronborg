@@ -1,6 +1,6 @@
 // Takes the pictures in docs/images from a gateway filled by scripts/demo.py. On the way it plays the demo's
 // story, so that the pictures show it: the sample agent asks for a refund, a person approves it on a phone,
-// and an operator pauses the agent. Everything it stops is resumed at the end.
+// an operator pauses the agent, and a service is stopped. Everything it stops is resumed at the end.
 //
 //   scripts/local.sh shots      starts a gateway with sample data, takes the pictures, stops both
 //   node scripts/screenshots.mjs <operator token> [gateway URL] [output directory] [agent key]
@@ -172,6 +172,19 @@ await page.click("main button:has-text('Resume')");
 await page.waitForSelector("dialog[open]");
 await answer("The refunds were right");
 await page.waitForSelector("main .badge:has-text('paused')", { state: "detached" });
+
+// One service stopped, as its own page shows it, and started again.
+await open("services", "main table");
+await page.click("main td a:has-text('Northwind Orders')");
+await page.click("main button:has-text('Stop this service')");
+await page.waitForSelector("dialog[open]");
+await answer("The vendor reported a break-in. Stopped until the key is replaced");
+await page.waitForSelector("main [data-stopped]");
+await shot("service-stopped", false, "main [data-stopped]");
+await page.click("main [data-stopped] button:has-text('Start again')");
+await page.waitForSelector("dialog[open]");
+await answer("The key was replaced at the vendor");
+await page.waitForSelector("main [data-stopped]", { state: "detached" });
 
 // What a reviewer sees when an API changed and hides instructions for the model.
 const review = async (v) => {

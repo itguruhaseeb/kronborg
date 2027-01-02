@@ -7,6 +7,7 @@ import { Badge, Page, Panel, Problem, num, useApi, when, named, labelled } from 
 /** Why the gateway stopped a call, in the words of the page. The gateway sends the reason as one word. */
 const REASONS: Record<string, string> = {
   paused: "the agent was paused",
+  service: "the service was stopped",
   rule: "not allowed by a rule",
   person: "a person said no",
   asked: "held for a person to decide",
@@ -101,6 +102,13 @@ function Stopped({ o, me }: { o: Overview; me: Me }) {
   return (
     <Answer title="Stopped by the gateway" figure={num(total)} unit="in the last 24 hours">
       <ul>
+        {o.services_stopped > 0 && (
+          <li>
+            <Badge tone="bad">stopped</Badge>{" "}
+            <a href="#/services">{o.services_stopped === 1 ? "1 service is stopped" : `${num(o.services_stopped)} services are stopped`}</a>: nothing goes to{" "}
+            {o.services_stopped === 1 ? "its API" : "their APIs"}.
+          </li>
+        )}
         {o.stopped.slice(0, 4).map((s) => {
           const words = REASONS[s.reason] ?? s.reason;
           return (

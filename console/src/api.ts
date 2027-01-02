@@ -78,7 +78,8 @@ export interface Connection {
   renews: boolean;
 }
 /** What "My connections" shows: each service that connects accounts, with the person's own connection where there is one. */
-export type MyService = { service: string; service_name: string; connected: boolean } & Partial<Connection>;
+/** `stopped`: an operator stopped the service. Nothing can be connected there, and ending a connection hands nothing back. */
+export type MyService = { service: string; service_name: string; connected: boolean; stopped?: boolean } & Partial<Connection>;
 export interface MyConnections {
   label: string;
   /** What an address made for this person carries. It names nobody. */
@@ -184,6 +185,10 @@ export interface Service {
     tools: { total: number; enabled: number; read: number; write: number; destructive: number; tokens: number; quality: number };
   };
   pending: null | { id: string; number: number; origin: string; catalog: string };
+  /** Present while an operator has stopped the service: no call of it leaves the gateway. */
+  stopped?: { by: string; at: string; reason: string };
+  /** The calls and undos that are at its API right now, on every replica. On the page of one service. */
+  at_upstream?: number;
   credential_origin: string | null;
   /** The last change of the credential. Nobody is named where 0.1.0 stored it. */
   credential_changed?: { by: string | null; at: string; stored: boolean } | null;
@@ -447,7 +452,7 @@ export interface ApprovalRequest {
   why_not?: string | null;
   issued_key?: boolean;
   may_refuse?: boolean;
-  stopped?: "caller" | "everything" | null;
+  stopped?: "caller" | "everything" | "service" | null;
   /** The values, for approvers, while the request has them. */
   arguments?: ArgumentPage;
 }
@@ -491,13 +496,15 @@ export type Consumer = Agent;
 export interface StopState {
   stop: Pause | null;
   paused: number;
+  services_stopped: number;
   at_upstream: number;
   current: boolean;
   approvals_waiting: number;
 }
 export interface PauseRow extends Pause {
-  kind: "agent" | "user" | "everything";
+  kind: "agent" | "user" | "service" | "everything";
   agent: { id: string; slug: string; name: string } | null;
+  service?: { id: string; slug: string; name: string } | null;
   at_upstream: number;
 }
 export type OperatorRow = Key & { roles: Role[] };
@@ -521,6 +528,7 @@ export interface Overview {
   consumers: number;
   agents: number;
   paused: number;
+  services_stopped: number;
   stop: Pause | null;
   pending: { id: string; number: number; origin: string; created_at: string; created_by: string; service: string; tools: number }[];
   hours: { hour: string; outcome: string; calls: number; stopped: boolean }[];

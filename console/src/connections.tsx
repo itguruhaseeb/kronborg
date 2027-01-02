@@ -16,7 +16,16 @@ const CAME_BACK: Record<string, (api: string) => string> = {
   changed: (a) => `How this gateway connects to ${a} was changed while you were away. Nothing is connected. Start again below.`,
   issuer: (a) => `The answer named another sign-in server than the one this gateway is set up with for ${a}. Nothing is connected. An administrator of the gateway has to look at the service's settings.`,
   unreachable: (a) => `${a} could not be reached to finish, or the gateway could not keep what it got. Nothing is connected. Try again in a moment.`,
+  stopped: (a) => `${a} was stopped at this gateway while you were signing in, so the sign-in was not finished and nothing is connected. You can connect once an administrator has started the service again.`,
 };
+
+/**
+ * Said before a connection is ended at a stopped service. The gateway sends nothing to a stopped
+ * service, so the access is erased here and stays valid there.
+ */
+export function keptThere(there: string): string {
+  return `The service is stopped, so nothing is handed back: this access stays valid at ${there} until it runs out, or until it is ended there.`;
+}
 
 /** The sentence for a word in the address, with its tone. `null` for a word this page does not know. */
 export function cameBack(word: string, apiName: string): { good: boolean; text: string } | null {
@@ -126,25 +135,37 @@ function One({ s, madeFor, asked, reload }: { s: MyService; madeFor: string; ask
       actions={
         s.connected ? (
           <>
-            <button type="button" disabled={busy} onClick={start}>
-              Connect again
-            </button>
+            {!s.stopped && (
+              <button type="button" disabled={busy} onClick={start}>
+                Connect again
+              </button>
+            )}
             <Confirm
               label="Disconnect"
-              sure={`The gateway forgets your access to ${s.service_name} and hands it back there. Your calls to it stop until you connect again.`}
+              sure={
+                s.stopped
+                  ? `The gateway forgets your access to ${s.service_name}. ${keptThere(s.service_name)}`
+                  : `The gateway forgets your access to ${s.service_name} and hands it back there. Your calls to it stop until you connect again.`
+              }
               onYes={async () => {
                 await api("POST", "/connections/end", { service: s.service });
                 await reload();
               }}
             />
           </>
-        ) : (
+        ) : s.stopped ? undefined : (
           <button type="button" className="primary" disabled={busy} onClick={start}>
             Connect your account
           </button>
         )
       }
     >
+      {s.stopped && (
+        <p className="notice" role="status" data-stopped>
+          An operator stopped {s.service_name} at this gateway. No call reaches it, and nobody can connect an account until an administrator
+          starts it again.
+        </p>
+      )}
       <Problem text={error} />
     </Panel>
   );
@@ -257,7 +278,11 @@ export function ServiceConnections({ s, me }: { s: Service; me: Me }) {
   return (
     <Panel
       title="Connected accounts"
-      note={`Each person's calls reach ${there} with the account that they connected themselves. Nobody's account is used for anybody else. Ending one hands it back to ${there}, and that person's calls stop until they connect again.`}
+      note={`Each person's calls reach ${there} with the account that they connected themselves. Nobody's account is used for anybody else. ${
+        s.stopped
+          ? `While the service is stopped, ending one erases it here and hands nothing back, so it stays valid at ${there} until it runs out.`
+          : `Ending one hands it back to ${there}, and that person's calls stop until they connect again.`
+      }`}
     >
       <Problem text={error} />
       {data && !rows.length && <Empty>Nobody has connected an account yet. A person is given the address to connect at when a call of theirs needs it.</Empty>}
@@ -294,7 +319,7 @@ export function ServiceConnections({ s, me }: { s: Service; me: Me }) {
                     <td className="end">
                       <Confirm
                         label="End"
-                        sure={`${c.owner} can no longer call this API through the gateway until an account is connected again.`}
+                        sure={`${c.owner} can no longer call this API through the gateway until an account is connected again.${s.stopped ? ` ${keptThere(there)}` : ""}`}
                         onYes={async () => {
                           await api("POST", `/connections/${c.id}/end`);
                           await reload();
@@ -331,7 +356,10 @@ export function AgentConnections({ agent, slug, connections, me, query, reload }
   const result = came.get("result") ?? "";
   const about = offered.find((s) => s.slug === came.get("service"))?.name ?? came.get("service") ?? "the API";
   const said = result ? cameBack(result, about) : null;
-  const open = offered.filter((s) => !connections.some((c) => c.service === s.slug));
+  // Nobody is sent to sign in at a stopped service.
+  const open = offered.filter((s) => !s.stopped && !connections.some((c) => c.service === s.slug));
+  const shut = offered.filter((s) => s.stopped && !connections.some((c) => c.service === s.slug));
+  const stoppedAt = (slug?: string | null) => !!data?.some((s) => s.slug === slug && s.stopped);
   const picked = choice || open[0]?.slug || "";
   return (
     <Panel
@@ -375,7 +403,7 @@ export function AgentConnections({ agent, slug, connections, me, query, reload }
                     <td className="end">
                       <Confirm
                         label="End"
-                        sure="This agent's calls to that service are refused until an account is connected for it again."
+                        sure={`This agent's calls to that service are refused until an account is connected for it again.${stoppedAt(c.service) ? ` ${keptThere("the API")}` : ""}`}
                         onYes={async () => {
                           await api("POST", `/connections/${c.id}/end`);
                           await reload();
@@ -415,6 +443,12 @@ export function AgentConnections({ agent, slug, connections, me, query, reload }
             Connect
           </button>
         </form>
+      )}
+      {admin && shut.length > 0 && (
+        <p className="note pad">
+          {shut.map((s) => s.name).join(", ")} {shut.length === 1 ? "is" : "are"} stopped. No account can be connected there until{" "}
+          {shut.length === 1 ? "it is" : "they are"} started again.
+        </p>
       )}
       {admin && !me.through_provider && open.length > 0 && (
         <p className="note pad">

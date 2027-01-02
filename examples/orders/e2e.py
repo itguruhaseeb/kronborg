@@ -645,6 +645,45 @@ def main():
         answers = [Client(ops, bot).call(T("getOrder"), {"id": 1001}) for _ in range(4)] + [Client(narrow, reader).call(T("getOrder"), {"id": 1001}) for _ in range(4)]
         check("after the resume the agents work again", all(r and r["isError"] is False for r, _ in answers), str(answers)[:300])
 
+    section("Stopping a service")
+    # A second service on the same server, so that the stop is seen to hold for one and not for the other.
+    incidents = {"openapi": "3.0.3", "info": {"title": "Status page", "version": "1.0.0"}, "servers": [{"url": args.api}],
+                 "paths": {"/status/{code}": {"get": {"operationId": "getIncident", "summary": "Get an incident", "description": "Returns the state of one incident by its code.",
+                                                      "parameters": [{"name": "code", "in": "path", "required": True, "description": "Incident code.", "schema": {"type": "integer"}}]}}}}
+    other = api("POST", "/services", {"slug": f"status-{run}", "name": "Status page (e2e)", "owner": "E2E", "spec": json.dumps(incidents),
+                                      "auth": {"type": "header", "name": "X-Api-Key"}, "secret": "demo-key"})
+    made["services"].append(other["id"])
+    api("POST", f"/revisions/{other['revision']}/approve", {"content_hash": api("GET", f"/revisions/{other['revision']}")["content_hash"], "note": "e2e"})
+    both = server("both", members=[{"service_id": svc["id"]}, {"service_id": other["id"]}], access=[{"subject": f"agent:{bot_id}", "max_risk": "read"}])
+    settle()
+    incident = f"status_{run}_getIncident"
+    result, error = Client(both, bot).call(incident, {"code": 200})
+    check("a second service on the same server answers", not error and result["isError"] is False, str(error or result)[:300])
+    why = "The vendor reported a break-in"
+    status, v = as_approver("POST", f"/services/{svc['id']}/stop", {"reason": why})
+    check("an approver stops a service with a reason, and is told how many of its calls are at the API",
+          status == 200 and v.get("already") is False and v.get("at_upstream") == 0 and v["pause"]["subject"] == f"service:{svc['id']}", f"{status} {v}"[:300])
+    # A replica that did not take the stop itself learns of it within two seconds.
+    time.sleep(2)
+    before = demo()["requests"]
+    answers = [Client(both, bot).call(T("getOrder"), {"id": 1001}) for _ in range(4)] + [Client(ops, bot).call(T("getOrder"), {"id": 1001}) for _ in range(4)]
+    check("two seconds after the stop, no call of the service reaches its API, on whichever server and replica",
+          turned_away(answers, "stopped this service") and demo()["requests"] == before, f"{answers} {demo()['requests'] - before}"[:300])
+    check("the caller is not told the reason, and the tools stay listed", why not in json.dumps(answers) and T("getOrder") in Client(both, bot).tools())
+    answers = [Client(both, bot).call(incident, {"code": 200}) for _ in range(4)]
+    check("the other service on the same server goes on working",
+          all(r and r["isError"] is False for r, _ in answers) and demo()["requests"] == before + 4, f"{answers} {demo()['requests'] - before}"[:300])
+    shown = api("GET", f"/services/{svc['id']}").get("stopped") or {}
+    check("the gateway shows who stopped the service, when and why",
+          shown.get("reason") == why and shown.get("by") == f"operator:e2e-approver-{run}" and shown.get("at") and api("GET", "/stop")["services_stopped"] == 1, str(shown)[:300])
+    status, v = as_approver("POST", f"/services/{svc['id']}/start", {"reason": "The key was replaced"})
+    check("an approver cannot start it again", status == 403 and api("GET", f"/services/{svc['id']}").get("stopped"), f"{status} {v}"[:300])
+    api("POST", f"/services/{svc['id']}/start", {"reason": "The key was replaced"})
+    time.sleep(2)
+    answers = [Client(both, bot).call(T("getOrder"), {"id": 1001}) for _ in range(4)] + [Client(ops, bot).call(T("getOrder"), {"id": 1001}) for _ in range(4)]
+    check("after an administrator starts it again, its calls run on every replica",
+          all(r and r["isError"] is False for r, _ in answers) and api("GET", f"/services/{svc['id']}").get("stopped") is None, str(answers)[:300])
+
     section("The API changes behind the gateway's back")
     approved_text = listed[T("getOrder")]["description"]
     demo("POST", "/demo/spec-version/2")
@@ -689,8 +728,14 @@ def main():
     stopped = [r for r in calls if r["outcome"] == "paused"]
     check("calls that a pause or a stop refused are recorded as paused, with which of the two it was",
           {r["detail"].get("stopped") for r in stopped} == ({"caller"} if args.no_stop else {"caller", "everything"}), str(stopped)[:300])
-    changes = {r["action"]: r for r in api("GET", "/audit?kind=admin&limit=200") if r["action"].split(".")[-1] in ("pause", "resume", "stop")}
-    wanted = {"agent.pause", "agent.resume"} | (set() if args.no_stop else {"gateway.stop", "gateway.resume"})
+    refused = [r for r in calls if r["outcome"] == "service_stopped"]
+    # Only the first few refusals of a minute get a record of their own. The rest are one record that sums them up.
+    own = [r for r in refused if not r["detail"].get("sum")]
+    check("calls that a stopped service refused are recorded as that, on both servers, with the definition that was in force",
+          {r["target"].split("/")[0] for r in own} == {both, ops} and all(r["detail"].get("stopped") == "service" for r in refused)
+          and all(r["detail"].get("digest", "").startswith("sha256:") and r["action"] == T("getOrder") for r in own), str(refused)[:300])
+    changes = {r["action"]: r for r in api("GET", "/audit?kind=admin&limit=200") if r["action"].split(".")[-1] in ("pause", "resume", "stop", "start")}
+    wanted = {"agent.pause", "agent.resume", "service.stop", "service.start"} | (set() if args.no_stop else {"gateway.stop", "gateway.resume"})
     check("pausing, stopping and resuming are in the log with the operator and the reason",
           wanted <= set(changes) and all(changes[a]["actor"].startswith("operator:") and changes[a]["detail"].get("reason") for a in wanted), str(changes)[:400])
     previews = [r for r in calls if r["detail"].get("preview")]

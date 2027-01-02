@@ -8,9 +8,9 @@
 // does not have and a real gateway will: long names. An agent with a name of 97 characters, a server
 // with one of 73, runs named in 60 characters and one named by a trace id. Then, on every page, at
 // every size: no script errors, no warning about the sample data, and the page is not wider than the
-// screen. On the way it pauses an agent from the Overview in at most three clicks, stops all agent
-// traffic and resumes both, so that those pages are looked at as well and nothing is left stopped. The
-// Overview opens with its four answers, the menu of a phone opens and closes, and the addresses that
+// screen. On the way it stops a service and starts it again, pauses an agent from the Overview in at
+// most three clicks, stops all agent traffic and resumes both, so that those pages are looked at as
+// well and nothing is left stopped. The Overview opens with its four answers, the menu of a phone opens and closes, and the addresses that
 // pages had before the menu was grouped still lead to them. A bar that holds a decision is on the
 // screen without scrolling. Nothing has to be scrolled sideways to be read, a table included, no cell
 // holds more than it shows, and no name is broken in the middle of a word. On the desktop, the Tab
@@ -345,6 +345,40 @@ for (const [size, options, kind, larger] of sizes) {
   await page.click("main td a");
   await page.waitForSelector(".tiles");
   await seen("a service");
+
+  // One service is stopped and started again: the dialog, the page of a stopped service, the list and
+  // the first page. The step is undone, so that the next size starts from the same data.
+  await page.click("main button:has-text('Stop this service')");
+  await page.waitForSelector("dialog[open]");
+  await settled("stop a service");
+  if ((await page.locator("dialog[open] [data-at-upstream]:not([data-at-upstream=''])").count()) !== 1) {
+    problems.push(`${size}: the dialog that stops a service does not say how many calls are at its API`);
+  }
+  if (!(await page.evaluate(() => document.activeElement?.matches("dialog[open] input") ?? false))) {
+    problems.push(`${size}: the dialog that stops a service does not open with the focus in the reason`);
+  }
+  await seen("stop a service");
+  await answer("The console check stops it for a moment");
+  await page.waitForSelector("main [data-stopped]");
+  if (!(await page.textContent("main [data-stopped]")).includes("The console check stops it for a moment")) problems.push(`${size}: the page of a stopped service does not give the reason`);
+  if ((await page.locator("main button:has-text('Stop this service')").count()) !== 0) problems.push(`${size}: a stopped service still offers to be stopped`);
+  await seen("a service, stopped", true);
+  await open("services");
+  if ((await page.locator("main table .badge:has-text('stopped')").count()) !== 1) problems.push(`${size}, services: the list does not mark the one stopped service`);
+  await seen("services, one stopped", true);
+  await open("");
+  if ((await page.locator("main a[href='#/services']:has-text('1 service is stopped')").count()) !== 1) problems.push(`${size}, overview: the first page does not say that a service is stopped`);
+  await seen("overview, a service stopped", true);
+  await open("services");
+  await page.click("main td a");
+  await page.waitForSelector("main [data-stopped]");
+  await page.click("main [data-stopped] button:has-text('Start again')");
+  await page.waitForSelector("dialog[open]");
+  await seen("start a service again", true);
+  await answer("The console check is over");
+  await page.waitForSelector("main [data-stopped]", { state: "detached" });
+  await page.waitForSelector("main button:has-text('Stop this service')");
+  if ((await stops()).length) problems.push(`${size}: starting the service again left something stopped: ${(await stops()).join(", ")}`);
 
   await open("reviews");
   await seen("reviews");
