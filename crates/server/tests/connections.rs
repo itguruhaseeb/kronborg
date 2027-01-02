@@ -26,6 +26,8 @@ const CONSOLE_SECRET: &str = "s3cret-of-the-console";
 /// The gateway's client at the API's authorization server.
 const CLIENT: &str = "kronborg-at-ledger";
 const SECRET: &str = "s3cret-of-the-ledger-client";
+/// A second client that Ledger knows, with the same secret.
+const CLIENT_TWO: &str = "kronborg-notes-at-ledger";
 
 fn fresh(prefix: &str) -> String {
     format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
@@ -175,6 +177,13 @@ struct LedgerKnows {
     keeps: Option<u16>,
     /// The scope the token address names in its answer, in place of the usual one.
     scope: Option<String>,
+    /// One grant for an account and a client, as many authorization servers keep it: a token
+    /// that is handed back takes every other token of its account and client with it.
+    one_grant: bool,
+    /// The client that each token was given to.
+    given_to: HashMap<String, String>,
+    /// The tokens say nothing about the account: a word of chance, and no ID token beside it.
+    opaque: bool,
 }
 
 #[derive(Clone)]
@@ -230,8 +239,13 @@ async fn ledger_authorize(State(l): State<Ledger>, Query(q): Query<HashMap<Strin
 
 fn as_client(headers: &HeaderMap) -> (String, bool) {
     let basic = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-    let right = basic == format!("Basic {}", STANDARD.encode(format!("{CLIENT}:{SECRET}")));
+    let right = client_named(&basic).is_some();
     (basic, right)
+}
+
+/// Which of the clients that Ledger knows sent this Authorization header.
+fn client_named(basic: &str) -> Option<&'static str> {
+    [CLIENT, CLIENT_TWO].into_iter().find(|c| basic == format!("Basic {}", STANDARD.encode(format!("{c}:{SECRET}"))))
 }
 
 async fn ledger_token(State(l): State<Ledger>, headers: HeaderMap, Form(mut f): Form<HashMap<String, String>>) -> Response {
@@ -267,8 +281,10 @@ async fn ledger_token(State(l): State<Ledger>, headers: HeaderMap, Form(mut f): 
         _ => return no("unsupported_grant_type"),
     };
     k.issued += 1;
-    let access = ledger_access(&account, k.issued);
+    let access = if k.opaque { fresh("la") } else { ledger_access(&account, k.issued) };
     k.access.insert(access.clone(), account.clone());
+    let client = client_named(&text("authorization")).unwrap_or_default().to_string();
+    k.given_to.insert(access.clone(), client.clone());
     // Beside the access token, what the server calls the account, as a sign-in server with OpenID Connect gives it.
     let named = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
     let name = format!("\u{202e}{account}\n@ledger");
@@ -276,12 +292,16 @@ async fn ledger_token(State(l): State<Ledger>, headers: HeaderMap, Form(mut f): 
         format!("{}.{}.x", named(json!({ "alg": "none" })), named(json!({ "sub": format!("acct-{account}"), "preferred_username": name })));
     let scope = k.scope.clone().unwrap_or_else(|| "ledger.read ledger.write".into());
     let mut v = json!({ "access_token": access, "token_type": "Bearer", "scope": scope, "id_token": about });
+    if k.opaque {
+        v.as_object_mut().unwrap().remove("id_token");
+    }
     if k.lasts > 0 {
         v["expires_in"] = k.lasts.into();
     }
     if !k.no_refresh {
         let next = fresh(&format!("lr-{account}"));
         k.refresh.insert(next.clone(), account);
+        k.given_to.insert(next.clone(), client);
         v["refresh_token"] = next.into();
     }
     Json(v).into_response()
@@ -296,8 +316,13 @@ async fn ledger_revoke(State(l): State<Ledger>, headers: HeaderMap, Form(f): For
     if let Some(status) = k.keeps {
         return (StatusCode::from_u16(status).unwrap(), Json(json!({ "error": "temporarily_unavailable" }))).into_response();
     }
-    k.access.remove(&token);
-    k.refresh.remove(&token);
+    let account = k.access.remove(&token).or(k.refresh.remove(&token));
+    if let Some(account) = account.filter(|_| k.one_grant) {
+        let client = k.given_to.get(&token).cloned();
+        let LedgerKnows { access, refresh, given_to, .. } = &mut *k;
+        access.retain(|t, a| *a != account || given_to.get(t) != client.as_ref());
+        refresh.retain(|t, a| *a != account || given_to.get(t) != client.as_ref());
+    }
     k.revoked.push(token);
     Json(json!({})).into_response()
 }
@@ -1760,6 +1785,226 @@ async fn a_connection_ends_here_also_when_the_api_does_not_take_its_tokens_back(
     for token in l.tokens() {
         assert!(!words.contains(&token), "a record of handing back holds a token");
     }
+}
+
+/// The tokens that Ledger still takes for `account`.
+fn good_for(l: &Ledger, account: &str) -> usize {
+    let k = l.knows.lock().unwrap();
+    k.access.values().chain(k.refresh.values()).filter(|a| *a == account).count()
+}
+
+/// Many authorization servers keep one grant for an account and a client, so that a token handed
+/// back takes the account's other tokens with it. A person who connects the same account once
+/// more keeps the connection they just made: the old tokens stay where they are, and the record
+/// says so. They go back once nothing here is that account any more.
+#[tokio::test]
+async fn connecting_the_same_account_again_does_not_end_the_new_connection() {
+    let (c, l) = (company().await, ledger().await);
+    // Tokens that are due for renewal as soon as they are issued: each call needs a refresh token that is still good.
+    l.set(|k| (k.one_grant, k.lasts) = (true, 20));
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({})).await;
+    let mut a = connected(&g, &c, &l, "alice", "a-100").await;
+    let alice = c.caller(&g, "alice");
+    assert_eq!(g.call(&alice, "ledger_balance", json!({})).await["structuredContent"]["account"], "a-100");
+    assert!(records_of(&g, "connection.revoke").await.is_empty());
+
+    let done = a.connect(&g, &l, "a-100").await;
+    assert_eq!((done.status, done.location.as_str()), (303, "/#/connections?service=ledger&result=connected"), "{}", done.body);
+    let handed = handed_back(&g, 1).await;
+    assert_eq!(
+        (handed.len(), handed[0]["outcome"].as_str(), handed[0]["actor"].as_str(), handed[0]["target"].as_str()),
+        (1, Some("kept"), Some("user:alice"), Some("ledger")),
+        "{handed:?}"
+    );
+    assert_eq!(
+        handed[0]["detail"]["reason"],
+        "the same account is still connected here, and taking these tokens back could end that connection at the API too"
+    );
+    assert!(l.revoked().is_empty(), "{:?}", l.revoked());
+    assert_eq!(connection_rows(&g).await.len(), 1);
+    // The connection that was just made works, and its token is renewed.
+    let renewed = l.forms("refresh_token").len();
+    assert_eq!(g.call(&alice, "ledger_balance", json!({})).await["structuredContent"]["account"], "a-100");
+    assert_eq!(g.call(&alice, "ledger_balance", json!({})).await["structuredContent"]["account"], "a-100");
+    assert_eq!(l.forms("refresh_token").len(), renewed + 2);
+
+    // She connects another account. Nothing here is the first account any more, so its tokens go
+    // back: the ones of the connection that was replaced, and with them whatever was left of it.
+    let replaced: Vec<String> = {
+        let k = l.knows.lock().unwrap();
+        k.refresh.iter().chain(k.access.iter()).filter(|(_, a)| *a == "a-100").map(|(t, _)| t.clone()).collect()
+    };
+    let done = a.connect(&g, &l, "a-999").await;
+    assert_eq!(done.location, "/#/connections?service=ledger&result=connected", "{}", done.body);
+    let handed = handed_back(&g, 2).await;
+    assert_eq!((handed.len(), handed[0]["outcome"].as_str(), handed[0]["detail"]["reason"].as_str()), (2, Some("ok"), None), "{handed:?}");
+    assert!(!l.revoked().is_empty() && l.revoked().iter().all(|t| replaced.contains(t)), "{:?}", l.revoked());
+    assert_eq!(good_for(&l, "a-100"), 0, "the API still takes a token of an account that nothing here is connected as");
+    assert_eq!(g.call(&alice, "ledger_balance", json!({})).await["structuredContent"]["account"], "a-999");
+
+    // Ending it hands its tokens back, as before.
+    let r = a.change(&g, "POST", "/api/connections/end", json!({ "service": "ledger" })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let handed = handed_back(&g, 3).await;
+    assert_eq!(handed[0]["outcome"], "ok", "{handed:?}");
+    assert_eq!(good_for(&l, "a-999"), 0);
+    // No record of what was kept or handed back holds a token.
+    let words = serde_json::to_string(&handed).unwrap();
+    for token in l.tokens() {
+        assert!(!words.contains(&token), "a record of handing back holds a token");
+    }
+}
+
+/// Two people may be connected as one account at the API. One of them ending their connection
+/// does not take the other's away: the tokens go back with the last connection of that account.
+#[tokio::test]
+async fn ending_one_of_two_connections_of_one_account_leaves_the_other_working() {
+    let (c, l) = (company().await, ledger().await);
+    l.set(|k| (k.one_grant, k.lasts) = (true, 20));
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({})).await;
+    let mut a = connected(&g, &c, &l, "alice", "team-1").await;
+    connected(&g, &c, &l, "bob", "team-1").await;
+    connected(&g, &c, &l, "carol", "c-300").await;
+    let (alice, bob, carol) = (c.caller(&g, "alice"), c.caller(&g, "bob"), c.caller(&g, "carol"));
+
+    // What is asked of the database: where else an account is connected. A connection is not
+    // somewhere else for itself, and an account of no name is nobody's.
+    let rows = g.app.db.connections(None).await.unwrap();
+    let shared = |r: &&kronborg::db::ConnectionRow| rows.iter().filter(|o| o.account_key == r.account_key).count() == 2;
+    let (hers, carols) = (rows.iter().find(shared).expect("of the shared account"), rows.iter().find(|r| !shared(r)).expect("carol's"));
+    let elsewhere = |key: &'static str, except: &'static str| {
+        let (g, hers, carols) = (&g, hers, carols);
+        async move {
+            let key = if key == "shared" { &hers.account_key } else { &carols.account_key };
+            let except = if except == "own" { &carols.id } else { &hers.id };
+            g.app.db.services_with_account(key, except).await.unwrap()
+        }
+    };
+    assert_eq!(elsewhere("shared", "hers").await, vec![hers.service.clone()], "the other connection of the shared account");
+    assert!(elsewhere("carols", "own").await.is_empty(), "a connection is nowhere else for itself");
+    assert_eq!(elsewhere("carols", "hers").await, vec![carols.service.clone()]);
+    assert!(g.app.db.services_with_account("", "").await.unwrap().is_empty());
+
+    let r = a.change(&g, "POST", "/api/connections/end", json!({ "service": "ledger" })).await;
+    assert_eq!((r.status, r.body["ended"].as_bool()), (200, Some(true)), "{}", r.body);
+    let handed = handed_back(&g, 1).await;
+    assert_eq!((handed[0]["outcome"].as_str(), handed[0]["detail"]["owner"].as_str()), (Some("kept"), Some("user:alice")), "{handed:?}");
+    assert!(l.revoked().is_empty(), "{:?}", l.revoked());
+    // Hers is gone here all the same, and his works, with a token that is renewed for each call.
+    assert!(needs_connection(&g.call(&alice, "ledger_balance", json!({})).await));
+    assert_eq!(g.call(&bob, "ledger_balance", json!({})).await["structuredContent"]["account"], "team-1");
+    assert_eq!(g.call(&bob, "ledger_balance", json!({})).await["structuredContent"]["account"], "team-1");
+
+    // An administrator ends his, the last one of that account: now the tokens go back.
+    let id =
+        connection_rows(&g).await.iter().find(|r| r["owner"] == "user:bob").expect("bob's connection")["id"].as_str().unwrap().to_string();
+    assert_eq!(g.api("POST", &format!("/connections/{id}/end"), Value::Null).await.ok()["ended"], true);
+    let handed = handed_back(&g, 2).await;
+    assert_eq!((handed[0]["outcome"].as_str(), handed[0]["detail"]["owner"].as_str()), (Some("ok"), Some("user:bob")), "{handed:?}");
+    assert_eq!(good_for(&l, "team-1"), 0, "the API still takes a token of an account that nothing here is connected as");
+    // Another account was never touched.
+    assert_eq!(g.call(&carol, "ledger_balance", json!({})).await["structuredContent"]["account"], "c-300");
+}
+
+/// Where a token does not say which account it is for, the gateway cannot tell whether a person
+/// connected the same account again. It then leaves the old tokens, and says why. A connection
+/// that simply ends still hands its tokens back.
+#[tokio::test]
+async fn where_a_token_names_no_account_a_replaced_connection_is_not_handed_back() {
+    let (c, l) = (company().await, ledger().await);
+    l.set(|k| k.one_grant = true);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({})).await;
+    let mut a = connected(&g, &c, &l, "alice", "a-100").await;
+    let alice = c.caller(&g, "alice");
+    // The new sign-in names no account, then the old one names none, then neither does.
+    for (nth, opaque) in [(1, true), (2, false), (3, true)] {
+        l.set(|k| k.opaque = opaque);
+        let done = a.connect(&g, &l, "a-100").await;
+        assert_eq!(done.location, "/#/connections?service=ledger&result=connected", "{}", done.body);
+        let handed = handed_back(&g, nth).await;
+        assert_eq!((handed.len(), handed[0]["outcome"].as_str()), (nth, Some("kept")), "{handed:?}");
+        assert_eq!(
+            handed[0]["detail"]["reason"],
+            "the tokens do not say which account they are for, so the gateway cannot tell whether the new sign-in is the same \
+             account, and taking these tokens back could end it",
+            "{handed:?}"
+        );
+        assert!(l.revoked().is_empty());
+        assert_eq!(g.call(&alice, "ledger_balance", json!({})).await["structuredContent"]["account"], "a-100");
+    }
+
+    // Bob is connected as the same account, which nothing here can know. Alice ends hers: it is handed back.
+    connected(&g, &c, &l, "bob", "b-200").await;
+    let r = a.change(&g, "POST", "/api/connections/end", json!({ "service": "ledger" })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let handed = handed_back(&g, 4).await;
+    assert_eq!((handed[0]["outcome"].as_str(), handed[0]["detail"]["owner"].as_str()), (Some("ok"), Some("user:alice")), "{handed:?}");
+    assert_eq!(good_for(&l, "a-100"), 0);
+    assert_eq!(good_for(&l, "b-200"), 2);
+}
+
+/// The same account connected at two services through one client at one authorization server is
+/// one grant there. Ending it at one service leaves the other working. An account with the same
+/// id at another authorization server is another account: its connection keeps nothing back.
+#[tokio::test]
+async fn one_account_at_two_services_of_one_client_goes_back_with_the_last_of_them() {
+    let (c, l, other) = (company().await, ledger().await, ledger().await);
+    l.set(|k| k.one_grant = true);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({})).await;
+    // "books" signs people in at the same authorization server as the same client. "vault" does at
+    // another one, and "notes" at the same one as another client.
+    for (slug, at, client) in [("books", &l, CLIENT), ("vault", &other, CLIENT), ("notes", &l, CLIENT_TWO)] {
+        let new = json!({ "slug": slug, "name": slug, "spec": spec().to_string(), "base_url": at.api });
+        let v = g.api("POST", "/services", new).await.ok();
+        let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+        let mut identity = connects(at);
+        identity["client_id"] = client.into();
+        g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": identity, "secret": SECRET })).await.ok();
+        let accept = json!({ "overrides": { "archiveEntry": { "accept_effect": true }, "restoreEntry": { "accept_effect": true } } });
+        g.api("PATCH", &format!("/revisions/{rev}"), accept).await.ok();
+        g.approve(&rev).await.ok();
+    }
+    let mut a = connected(&g, &c, &l, "alice", "a-100").await;
+    let alice = c.caller(&g, "alice");
+    for (slug, at) in [("books", &l), ("vault", &other), ("notes", &l)] {
+        let path = a.go_to_ledger(&g, at, json!({ "service": slug }), "a-100").await.ok().expect("an address to come back to");
+        let done = a.get(&g, &path).await;
+        assert_eq!(done.location, format!("/#/connections?service={slug}&result=connected"), "{}", done.body);
+    }
+    assert_eq!((connection_rows(&g).await.len(), good_for(&l, "a-100")), (4, 6));
+
+    // At "vault" the account only has the same id. It is handed back, though "ledger" and "books" hold that id too.
+    let r = a.change(&g, "POST", "/api/connections/end", json!({ "service": "vault" })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let handed = handed_back(&g, 1).await;
+    assert_eq!((handed[0]["outcome"].as_str(), handed[0]["target"].as_str()), (Some("ok"), Some("vault")), "{handed:?}");
+    assert_eq!((other.revoked().len(), good_for(&other, "a-100")), (2, 0));
+
+    // At "notes" the account was connected through another client, which is a grant of its own: handed back.
+    let r = a.change(&g, "POST", "/api/connections/end", json!({ "service": "notes" })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let handed = handed_back(&g, 2).await;
+    assert_eq!((handed[0]["outcome"].as_str(), handed[0]["target"].as_str()), (Some("ok"), Some("notes")), "{handed:?}");
+    assert_eq!((l.revoked().len(), good_for(&l, "a-100")), (2, 4));
+
+    // At "books" it is the account that "ledger" is connected as, at the same client: kept, and "ledger" goes on working.
+    let r = a.change(&g, "POST", "/api/connections/end", json!({ "service": "books" })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let handed = handed_back(&g, 3).await;
+    assert_eq!((handed[0]["outcome"].as_str(), handed[0]["target"].as_str()), (Some("kept"), Some("books")), "{handed:?}");
+    assert_eq!(l.revoked().len(), 2, "{:?}", l.revoked());
+    assert_eq!(g.call(&alice, "ledger_balance", json!({})).await["structuredContent"]["account"], "a-100");
+
+    // The last one takes the grant with it.
+    let r = a.change(&g, "POST", "/api/connections/end", json!({ "service": "ledger" })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let handed = handed_back(&g, 4).await;
+    assert_eq!((handed[0]["outcome"].as_str(), handed[0]["target"].as_str()), (Some("ok"), Some("ledger")), "{handed:?}");
+    assert_eq!(good_for(&l, "a-100"), 0, "the API still takes a token of an account that nothing here is connected as");
 }
 
 /// A service that is deleted takes its connections with it, and the API gets the tokens back:
