@@ -8,10 +8,14 @@ service whose callers reach the API as themselves (token exchange), approved and
 service and its server, and find every signature in the audit log good, with the records of the
 newer kind among them.
 
-`make` also leaves a second service, where each person connects their own account, with a change
-of its sign-in setting that waits for a second person. `again` runs after the way forward again,
-against this version: the change must still wait, the person who stored it must still be refused,
-a second person puts it in effect, and the audit log must verify across the whole trip.
+`make` also leaves a second service, where each person connects their own account. A person signs
+in at Keycloak, connects the account they have at the API's own sign-in (another Keycloak realm)
+and calls a tool with it. Then a change of the service's sign-in setting is stored, which waits for
+a second person. `again` runs after the way forward again, against this version: the person's
+account must still be connected and a tool call must work with it, although the token from before
+the way back has run out; the change must still wait, the person who stored it must still be
+refused, a second person puts it in effect, which ends the connection; and the audit log must
+verify across the whole trip.
 
 What the released version does with such a service is in docs/deployment.md: it does not know the
 setting and calls the API without a credential. This script does not call a tool on it.
@@ -26,7 +30,10 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+
+from person import Person
 
 p = argparse.ArgumentParser()
 p.add_argument("what", choices=["make", "check", "again"])
@@ -34,7 +41,7 @@ p.add_argument("--url", default="http://127.0.0.1:8080", help="the gateway")
 p.add_argument("--token", required=True, help="an operator token with the admin role")
 p.add_argument("--api", default="http://127.0.0.1:9100", help="the sample API as the gateway reaches it")
 p.add_argument("--token-url", default="http://127.0.0.2:9/token", help="a token address on another host than the API; nothing is sent there")
-p.add_argument("--sign-in", default="http://127.0.0.2:9", help="where people would sign in for the second service; nothing is sent there")
+p.add_argument("--keycloak", default="http://127.0.0.1:18081", help="Keycloak with the realms acme (the company) and ledger (the API's own sign-in)")
 p.add_argument("--state", default="newer-state.json", help="a file that `make` writes for `again`; it holds a token")
 args = p.parse_args()
 
@@ -68,8 +75,48 @@ def check(name, ok, detail=""):
 
 
 def sign_in(scope):
-    return {"mode": "user_connection", "authorization_url": f"{args.sign_in}/authorize", "token_url": f"{args.sign_in}/token",
-            "client_id": "kronborg", "scope": scope}
+    at = f"{args.keycloak}/realms/ledger"
+    return {"mode": "user_connection", "authorization_url": f"{at}/protocol/openid-connect/auth", "token_url": f"{at}/protocol/openid-connect/token",
+            "issuer": at, "client_id": "kronborg", "scope": scope}
+
+
+def own_token(user):
+    """The person's own access token for the gateway, as an MCP client holds it after a sign-in."""
+    form = {"grant_type": "password", "client_id": "kronborg-cli", "username": user, "password": f"{user}-password", "scope": "openid mcp:tools"}
+    r = opener.open(urllib.request.Request(f"{args.keycloak}/realms/acme/protocol/openid-connect/token", urllib.parse.urlencode(form).encode()), timeout=30)
+    return json.loads(r.read())["access_token"]
+
+
+def call(user, account="erin.ledger"):
+    """The person asks the API of the second service who she is there. Returns whether it named her account, and what came back."""
+    version = "2026-07-28"
+    meta = {"io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "newer", "version": "1"}}
+
+    def rpc(method, params, name=None):
+        headers = {"Authorization": f"Bearer {own_token(user)}", "MCP-Protocol-Version": version, "Mcp-Method": method,
+                   "Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+        if name:
+            headers["Mcp-Name"] = name
+        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": {**params, "_meta": meta}}
+        try:
+            r = opener.open(urllib.request.Request(f"{args.url.rstrip('/')}/mcp/{OWN}", json.dumps(body).encode(), headers), timeout=30)
+        except urllib.error.HTTPError as e:
+            r = e
+        text = r.read().decode(errors="replace")
+        try:
+            return json.loads(text)
+        except ValueError:
+            return {"error": f"{r.status} {text[:300]}"}
+
+    listed = rpc("tools/list", {})
+    names = [t.get("name", "") for t in (listed.get("result") or {}).get("tools", [])]
+    tool = next((n for n in names if n.lower().endswith("whoami")), None)
+    if not tool:
+        return False, f"no such tool among {names or listed}"
+    result = rpc("tools/call", {"name": tool, "arguments": {}}, tool).get("result") or {}
+    ran = result.get("isError") is False and (result.get("structuredContent") or {}).get("preferred_username") == account
+    return ran, json.dumps(result)[:400]
 
 
 def make():
@@ -99,20 +146,39 @@ def make():
     check("its revision is approved and live", status == "live", str(status))
 
     # The second service: each person connects their own account. Live, and then a change of where people sign in.
-    own = api("POST", "/services", {"slug": OWN, "name": "Orders, each with their own account", "owner": "CI", "source_url": f"{args.api}/openapi.json"})
-    api("PUT", f"/services/{own['id']}/credential", {"identity": sign_in("orders.read"), "secret": "only-for-this-check"})
+    # The API behind it is the sign-in server's own "who am I", which answers only to a token of an account there.
+    spec = {"openapi": "3.0.3", "info": {"title": "Ledger", "version": "1.0.0"}, "servers": [{"url": f"{args.keycloak}/realms/ledger/protocol/openid-connect"}],
+            "paths": {"/userinfo": {"get": {"operationId": "whoami", "summary": "Who am I", "description": "The account behind this call."}}}}
+    own = api("POST", "/services", {"slug": OWN, "name": "Ledger, each with their own account", "owner": "CI", "spec": json.dumps(spec)})
+    api("PUT", f"/services/{own['id']}/credential", {"identity": sign_in("openid profile"), "secret": "only-for-this-example-connect"})
     now = api("GET", f"/services/{own['id']}")
     revision = api("GET", f"/revisions/{now.get('revision') or own['revision']}")
     api("POST", f"/revisions/{revision['id']}/approve", {"content_hash": revision["content_hash"], "note": "CI: for the way back"}, token=second)
-    status, answer = api("PUT", f"/services/{own['id']}/credential", {"identity": sign_in("orders.read orders.write"), "secret": "only-for-this-check"}, expect=None)
+    api("POST", "/servers", {"slug": OWN, "name": "Ledger, each with their own account", "members": [{"service_id": own["id"]}],
+                             "access": [{"subject": "authenticated", "max_risk": "read"}]})
+
+    # A person who has no role in the console signs in there at the company's Keycloak and connects the account they have at the API.
+    erin = Person(args.url)
+    me = erin.sign_in("erin")
+    check("a person signs in to the console at Keycloak, and has no role there", me.get("member") is True and me.get("roles") == [], str(me)[:300])
+    ended = erin.connect(OWN, "erin.ledger")
+    connection = erin.mine(OWN)
+    check("she connects the account she has at the API's own sign-in", connection.get("connected") is True and connection.get("account_name") == "erin.ledger",
+          f"{ended} {str(connection)[:300]}")
+    ran, said = call("erin")
+    check("a tool call with her own token reaches the API as that account", ran, said)
+
+    status, answer = api("PUT", f"/services/{own['id']}/credential", {"identity": sign_in("openid profile email"), "secret": "only-for-this-example-connect"}, expect=None)
     check("a change of the sign-in setting on the live service waits for a second person", status == 202 and answer.get("waits") is True, f"{status} {str(answer)[:400]}")
     shown = api("GET", f"/services/{own['id']}")
     change = shown.get("sign_in_change") or {}
     check("the service keeps the setting it has, and shows the one that waits",
-          (shown.get("identity") or {}).get("scope") == "orders.read" and (change.get("identity") or {}).get("scope") == "orders.read orders.write" and change.get("mark"),
+          (shown.get("identity") or {}).get("scope") == "openid profile" and (change.get("identity") or {}).get("scope") == "openid profile email" and change.get("mark"),
           str(shown)[:600])
+    ran, said = call("erin")
+    check("while the change waits, her calls go on reaching the API as that account", ran, said)
     with open(os.open(args.state, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        json.dump({"second": second, "service": own["id"], "mark": change.get("mark")}, f)
+        json.dump({"second": second, "service": own["id"], "mark": change.get("mark"), "connection": connection.get("id")}, f)
 
 
 def after():
@@ -141,10 +207,18 @@ def again():
     with open(args.state) as f:
         state = json.load(f)
     second, service, mark = state["second"], state["service"], state["mark"]
+    # Her token for the API from before the way back has run out by now (30 seconds in the example realm), so this
+    # call renews it: the gateway opens what it kept encrypted before the way back, and Keycloak takes it.
+    ran, said = call("erin")
+    check("after the way back and forward again, a tool call by the person reaches the API as the account she connected before", ran, said)
+    erin = Person(args.url)
+    erin.sign_in("erin")
+    connection = erin.mine(OWN)
+    check("her page shows the same connection as before the way back", connection.get("connected") is True and connection.get("id") == state["connection"], str(connection)[:300])
     shown = api("GET", f"/services/{service}")
     change = shown.get("sign_in_change") or {}
     check("after the way back and forward again, the change of the sign-in setting still waits, as it was stored",
-          change.get("mark") == mark and (change.get("identity") or {}).get("scope") == "orders.read orders.write" and (shown.get("identity") or {}).get("scope") == "orders.read",
+          change.get("mark") == mark and (change.get("identity") or {}).get("scope") == "openid profile email" and (shown.get("identity") or {}).get("scope") == "openid profile",
           str(shown)[:600])
     status, answer = api("POST", f"/services/{service}/approve-sign-in", {"mark": mark, "note": "CI: by the one who stored it"}, expect=None)
     check("the person who stored it is still refused when they approve it", status == 403, f"{status} {str(answer)[:300]}")
@@ -152,7 +226,12 @@ def again():
     check("the second person, whose token was made before the way back, puts it in effect", status in (200, 204), f"{status} {str(answer)[:300]}")
     shown = api("GET", f"/services/{service}")
     check("the service now holds the setting that waited, and nothing waits",
-          (shown.get("identity") or {}).get("scope") == "orders.read orders.write" and not shown.get("sign_in_change"), str(shown)[:600])
+          (shown.get("identity") or {}).get("scope") == "openid profile email" and not shown.get("sign_in_change"), str(shown)[:600])
+    connection = erin.mine(OWN)
+    check("the new setting ended her connection, as it ends every connection", connection.get("connected") is False, str(connection)[:300])
+    ended = erin.connect(OWN, "erin.ledger")
+    ran, said = call("erin")
+    check("she connects again under the new setting, and a call reaches the API as her account", erin.mine(OWN).get("connected") is True and ran, f"{ended} {said}")
     one = api("GET", "/services")
     check("the service whose callers reach the API as themselves is still there, with its setting",
           any(s.get("slug") == SLUG and (api("GET", f"/services/{s['id']}").get("identity") or {}).get("mode") == "token_exchange" for s in one), str(one)[:300])

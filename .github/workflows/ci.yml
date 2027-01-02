@@ -141,6 +141,17 @@ jobs:
           released="ghcr.io/itguruhaseeb/kronborg:$was"
           # The node pulls the released image itself. `kind load` cannot take an image of several platforms from Docker.
           docker exec kind-control-plane crictl pull "$released"
+          # Keycloak starts now and is needed three stages on: the company's sign-in, and the sign-in of an API with
+          # accounts of its own. The realms are the example's, with this cluster's address of the gateway.
+          mkdir -p "$RUNNER_TEMP/realms"
+          sed 's|127.0.0.1:18080|127.0.0.1:8080|g' examples/keycloak/realm.json > "$RUNNER_TEMP/realms/realm.json"
+          sed -e 's|127.0.0.1:18080|127.0.0.1:8080|g' -e 's|callback/ledger|callback/newer-each-their-own-account|g' \
+            examples/keycloak/ledger-realm.json > "$RUNNER_TEMP/realms/ledger-realm.json"
+          kubectl create configmap keycloak-realms --from-file="$RUNNER_TEMP/realms"
+          docker exec kind-control-plane crictl pull docker.io/keycloak/keycloak:26.4
+          kubectl apply -f deploy/helm/ci/keycloak.yaml
+          echo "127.0.0.1 keycloak" | sudo tee -a /etc/hosts >/dev/null
+          kubectl patch secret kronborg -p '{"stringData":{"oidc-client-secret":"only-for-this-example"}}'
           e2e() { "$1/examples/orders/e2e.py" --url http://127.0.0.1:8080 --token "$TOKEN" --api http://demo-api:9100 --api-direct http://127.0.0.1:9100; }
           serves() {
             # The sample API in the version that serves. Its one pod is taken away first and the new one started
@@ -174,14 +185,18 @@ jobs:
           helm upgrade kronborg deploy/helm/kronborg -f deploy/helm/ci/values.yaml --set 'oidc.issuers={https://sign-in.invalid/realms/ci}' --wait --timeout 180s
           serves kronborg:ci
           e2e .
-          # The test above leaves only what the release also knows. This leaves two services that it does not,
-          # one of them with a change of its sign-in setting that waits for a second person. A change waits only
-          # under two-person review, which the end-to-end test cannot run under, so that is switched on here.
-          newer=(--set 'oidc.issuers={https://sign-in.invalid/realms/ci}' --set oidc.console.clientId=kronborg-console --set twoPersonReview=true)
+          # The test above leaves only what the release also knows. This leaves two services that it does not.
+          # At one of them a person connects an account of theirs, and a change of its sign-in setting waits for
+          # a second person. A change waits only under two-person review, which the end-to-end test cannot run
+          # under, so that is switched on here.
+          # From here on people sign in: the issuer is the company's realm at Keycloak, and the console is its client.
+          kubectl rollout status deployment/keycloak --timeout=300s
+          newer=(--set 'oidc.issuers={http://keycloak:18081/realms/acme}' --set oidc.console.clientId=kronborg-console
+                 --set oidc.console.clientSecretFromSecret=true --set twoPersonReview=true)
           helm upgrade kronborg deploy/helm/kronborg -f deploy/helm/ci/values.yaml "${newer[@]}" --wait --timeout 180s
           serves kronborg:ci
           deploy/helm/ci/newer.py make --url http://127.0.0.1:8080 --token "$TOKEN" --api http://demo-api:9100 \
-            --token-url http://postgres:5432/token --sign-in http://postgres:5432 --state "$RUNNER_TEMP/newer-state.json"
+            --token-url http://postgres:5432/token --keycloak http://keycloak:18081 --state "$RUNNER_TEMP/newer-state.json"
           echo "::endgroup::"
 
           echo "::group::Rolled back to the released version"
@@ -192,11 +207,12 @@ jobs:
           echo "::endgroup::"
 
           echo "::group::Forward again to this version"
-          # What this version left before the way back must still be there and still work: the change still
-          # waits, a second person puts it in effect, and the audit log verifies across the whole trip.
+          # What this version left before the way back must still be there and still work: the person's account
+          # still reaches the API, the change still waits, a second person puts it in effect, and the audit log
+          # verifies across the whole trip.
           helm upgrade kronborg deploy/helm/kronborg -f deploy/helm/ci/values.yaml "${newer[@]}" --wait --timeout 180s
           serves kronborg:ci
-          deploy/helm/ci/newer.py again --url http://127.0.0.1:8080 --token "$TOKEN" --state "$RUNNER_TEMP/newer-state.json"
+          deploy/helm/ci/newer.py again --url http://127.0.0.1:8080 --token "$TOKEN" --keycloak http://keycloak:18081 --state "$RUNNER_TEMP/newer-state.json"
           echo "::endgroup::"
       - name: What the cluster says, when that failed
         if: failure()
@@ -204,3 +220,4 @@ jobs:
           kubectl get pods,svc -o wide || true
           kubectl describe pods -l app.kubernetes.io/name=kronborg | tail -80 || true
           kubectl logs -l app.kubernetes.io/name=kronborg --tail=120 --prefix || true
+          kubectl logs deployment/keycloak --tail=40 || true
