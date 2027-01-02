@@ -30,6 +30,25 @@ struct Files {
 }
 
 #[derive(Subcommand)]
+enum Evidence {
+    /// Check a pack without a gateway: the signature, every file, and the numbering of the records.
+    /// Exits 1 when something does not hold, and says what.
+    Verify {
+        /// The pack's directory.
+        dir: PathBuf,
+        /// The gateway's evidence key as a PEM file, from another way than the pack. Without it the
+        /// pack's own copy is used, which shows only that the files fit each other.
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// The pack before this one: checks that this one names it and that no record lies between them.
+        #[arg(long)]
+        previous: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Run the gateway.
     Serve(Box<Config>),
@@ -106,6 +125,9 @@ enum Command {
         #[arg(long)]
         plan: Option<PathBuf>,
     },
+    /// Evidence packs: a period of the audit log and the settings at export, as signed files.
+    #[command(subcommand)]
+    Evidence(Evidence),
     /// Look at the settings a gateway would start with, and say what to change. Takes the settings of `serve`.
     /// Changes nothing and prints no secret. Exits 1 when it finds a problem.
     Doctor(Box<kronborg::doctor::Options>),
@@ -177,6 +199,18 @@ async fn main() -> anyhow::Result<()> {
                 println!("{line}");
             }
             println!("{} done. The audit log names this run as {}.", did.done.len(), did.run);
+            Ok(())
+        }
+        Command::Evidence(Evidence::Verify { dir, key, previous, json }) => {
+            let found = kronborg::evidence::check(&dir, key.as_deref(), previous.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&found)?);
+            } else {
+                print!("{}", found.text());
+            }
+            if !found.problems.is_empty() {
+                std::process::exit(1);
+            }
             Ok(())
         }
         Command::Doctor(o) => {
