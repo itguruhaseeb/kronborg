@@ -21,12 +21,22 @@ pub async fn stored_secret(app: &App, service_id: &str) -> anyhow::Result<Option
     Ok(None)
 }
 
+/// What was read from a service's source: the tools, the address they were found at, and for an
+/// upstream MCP server where people sign in, who connected the reading account that listed them.
+/// What such a server lists depends on the account, so that person is an author of what was read.
+pub struct Read {
+    pub catalog: Catalog,
+    pub found: String,
+    pub reader_by: Option<String>,
+}
+
 /// Fetches and compiles a service's current definition from its source.
-pub async fn fetch(app: &App, svc: &Service, base_url: &str) -> anyhow::Result<(Catalog, String)> {
+pub async fn fetch(app: &App, svc: &Service, base_url: &str) -> anyhow::Result<Read> {
     let secret = stored_secret(app, &svc.id).await?;
     match svc.kind {
         ServiceKind::Mcp => {
             let signs_in = crate::connections::settings(svc.identity.as_ref()).filter(crate::connections::Settings::for_mcp);
+            let mut reader_by = None;
             let (info, tools) = if let Some(set) = signs_in {
                 // A server where people sign in lists its tools for the reading account, whose
                 // token goes to the address that it was signed in for and to no other.
@@ -34,7 +44,9 @@ pub async fn fetch(app: &App, svc: &Service, base_url: &str) -> anyhow::Result<(
                     crate::connections::same_address(set.resource, base_url),
                     "the revision names another address than the MCP server that people signed in for"
                 );
-                read_as_reader(app, svc, base_url).await?
+                let (info, tools, by) = read_as_reader(app, svc, base_url).await?;
+                reader_by = Some(by);
+                (info, tools)
             } else {
                 let usable = secret.as_ref().filter(|(_, bound)| origin(base_url).as_deref() == Some(bound)).map(|(s, _)| s.as_str());
                 let auth = if usable.is_some() { &svc.auth } else { &UpstreamAuth::None };
@@ -43,20 +55,21 @@ pub async fn fetch(app: &App, svc: &Service, base_url: &str) -> anyhow::Result<(
             let get = |k: &str| info[k].as_str().unwrap_or_default().to_string();
             let c = kronborg_compiler::mcp::catalog(&get("name"), &get("version"), &tools);
             anyhow::ensure!(!c.tools.is_empty(), "the MCP server lists no usable tools");
-            Ok((c, base_url.to_string()))
+            Ok(Read { catalog: c, found: base_url.to_string(), reader_by })
         }
         ServiceKind::Http => {
             anyhow::ensure!(!svc.source_url.is_empty(), "this service has no source URL; upload the definition instead");
             let creds = secret.as_ref().map(|(s, bound)| (&svc.auth, s.as_str(), bound.as_str()));
             let (found, text) = upstream::fetch_definition(app, &svc.source_url, creds).await?;
-            Ok((kronborg_compiler::compile(&text)?, found))
+            Ok(Read { catalog: kronborg_compiler::compile(&text)?, found, reader_by: None })
         }
     }
 }
 
 /// Lists the tools of an upstream MCP server with its reading account. Where the server answers
-/// 401, the token is renewed if that can be done and the list is asked for once more.
-async fn read_as_reader(app: &App, svc: &Service, base_url: &str) -> anyhow::Result<(serde_json::Value, Vec<serde_json::Value>)> {
+/// 401, the token is renewed if that can be done and the list is asked for once more. Says also
+/// who connected the account whose token the server took.
+async fn read_as_reader(app: &App, svc: &Service, base_url: &str) -> anyhow::Result<(serde_json::Value, Vec<serde_json::Value>, String)> {
     use upstream::UpstreamError;
     let unconnected = || {
         anyhow::anyhow!(
@@ -79,10 +92,10 @@ async fn read_as_reader(app: &App, svc: &Service, base_url: &str) -> anyhow::Res
                         "the MCP server did not take the reading account's token, nor a renewed one. An administrator connects the reading account again on the service's page"
                     )
                 }
-                other => Ok(other?),
+                other => other.map(|(info, tools)| (info, tools, renewed.made_by)).map_err(Into::into),
             }
         }
-        other => Ok(other?),
+        other => other.map(|(info, tools)| (info, tools, reader.made_by)).map_err(Into::into),
     }
 }
 
@@ -99,8 +112,8 @@ pub async fn first_read(app: &App, svc: &Service, by: &str) -> anyhow::Result<Op
         return Ok(None);
     }
     let read = fetch(app, svc, &address).await;
-    let (catalog, base) = match read {
-        Ok(found) => found,
+    let Read { catalog, found: base, reader_by } = match read {
+        Ok(read) => read,
         Err(e) => {
             // Said on the service's page, where the administrator who connected the account is sent back to.
             note_check(app, svc, DriftCheck { at: now(), result: "error".into(), message: e.to_string() }).await?;
@@ -108,7 +121,8 @@ pub async fn first_read(app: &App, svc: &Service, by: &str) -> anyhow::Result<Op
         }
     };
     // Whoever registered the address chose where the tools come from, and is an author of what is read there.
-    let chose = app.db.watch(&svc.id).await?.chosen(svc).cloned().unwrap_or_default();
+    let mut chose = app.db.watch(&svc.id).await?.chosen(svc).cloned().unwrap_or_default();
+    chose.extend(reader_by);
     let r = submit(app, svc, catalog, base, "upload", by, "Read with the reading account.", chose).await?;
     app.audit
         .record(Event {
@@ -555,8 +569,8 @@ pub async fn check_drift(app: &App, svc: &Service, asked_by: Option<&str>) -> an
         anyhow::bail!("there is no revision to compare with");
     };
     current(app, svc, &history).await?;
-    let catalog = match fetch(app, svc, &target.base_url).await {
-        Ok((catalog, _)) => catalog,
+    let (catalog, reader_by) = match fetch(app, svc, &target.base_url).await {
+        Ok(read) => (read.catalog, read.reader_by),
         // Nothing was learned, so a recorded difference stays as it is.
         Err(e) => return note_check(app, svc, done("error", e.to_string())).await,
     };
@@ -602,6 +616,8 @@ pub async fn check_drift(app: &App, svc: &Service, asked_by: Option<&str>) -> an
         _ => {
             let mut authors = source_choosers(&app.db, svc, &watch, &target.base_url).await?;
             authors.extend(asked_by.map(String::from));
+            // What a server where people sign in lists depends on the account it is listed with.
+            authors.extend(reader_by);
             let (r, new) = place(app, svc, catalog, target.base_url.clone(), "drift", GATEWAY, "The source changed.", authors).await?;
             if new {
                 app.audit

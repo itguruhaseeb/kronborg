@@ -1550,7 +1550,10 @@ async fn create_revision(State(app): State<App>, op: Operator, Path(id): Path<St
     let catalog = if b.spec.trim().is_empty() {
         let watch = registry::current(&app, &s, &revisions).await?;
         choosers = registry::source_choosers(&app.db, &s, &watch, &base).await?;
-        registry::fetch(&app, &s, &base).await.map_err(|e| bad(format!("Could not read the definition: {e}.")))?.0
+        let read = registry::fetch(&app, &s, &base).await.map_err(|e| bad(format!("Could not read the definition: {e}.")))?;
+        // And so has whoever connected the account that an MCP server listed its tools for.
+        choosers.extend(read.reader_by);
+        read.catalog
     } else if s.kind == ServiceKind::Mcp {
         return Err(bad("An MCP server's tools are read from the server, not uploaded."));
     } else {

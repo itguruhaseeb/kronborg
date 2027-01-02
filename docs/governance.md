@@ -23,9 +23,10 @@ Set `KRONBORG_TWO_PERSON_REVIEW=true` to stop people approving their own work. E
 
 - whoever submitted or edited it,
 - whoever chose the address its content was read from: the source URL of a definition, or the address of an MCP server,
-- whoever asked for the check that found a change at that address.
+- whoever asked for the check that found a change at that address,
+- for an MCP server where each person signs in: whoever connected the [reading account](upstream-identity.md#the-reading-account) that the server listed its tools for. What such a server lists depends on the account.
 
-A revision that the scheduled check raised has nobody who asked, and still has the person who chose the source. The review names all of them, and an approval by any of them is refused.
+A revision that the scheduled check raised has nobody who asked, and still has the person who chose the source and the person who connected the reading account. The review names all of them, and an approval by any of them is refused.
 
 Two limits of this rule are worth knowing. The gateway cannot tell who runs an upstream: someone who can change what an API's source or an MCP server says, and who is also a reviewer, can change the content there and approve it here, unless they also chose the address. For an MCP server, whoever chose an address is everyone who submitted a revision with exactly that address, however many revisions ago: the person who chose it first, and anyone who pointed the service back to it later. Someone who opened a copy of the live revision to change its settings did not choose its address. And for a service that 0.1.0 registered, the person who chose the source is worked out from the audit log at the first start of a later version. Where that log cannot tell two people apart, both count. Where it names nobody, the review says so.
 

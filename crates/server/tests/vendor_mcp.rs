@@ -1682,6 +1682,11 @@ async fn a_reading_account_whose_token_the_server_does_not_take_is_said_on_the_p
     let page = service(&g, &svc).await;
     assert_eq!(page["pending"]["origin"], "upload", "{page}");
     assert!(page["live"].is_null(), "nothing is live before a reviewer approved it: {page}");
+    // Whoever asked for the check submitted what it read. It was read with the account that Erin
+    // connected, so she is an author of it as well.
+    let rev = g.api("GET", &format!("/revisions/{}", page["pending"]["id"].as_str().unwrap()), Value::Null).await.ok();
+    assert_eq!(rev["created_by"], "operator:bootstrap", "{rev}");
+    assert!(rev["contributors"].as_array().unwrap().contains(&json!("user:erin")), "{rev}");
 }
 
 /// The account that waits to be confirmed as the reading account of `svc`, as the service's page shows it.
@@ -1927,4 +1932,70 @@ async fn another_sign_in_setting_takes_an_unconfirmed_reading_account_with_it() 
     assert!(d.tokens_of("reader-2").is_empty(), "handed back");
     let r = erin.change(&g, "POST", &format!("/api/services/{svc}/confirm-reading-account"), json!({ "mark": waits["mark"] })).await;
     assert_eq!(r.status, 409, "{}", r.body);
+}
+
+// What the server lists depends on the account it is listed with. So whoever connected the reading
+// account is an author of what is read with it, at the first reading and at every later one.
+#[tokio::test]
+async fn whoever_connected_the_reading_account_does_not_approve_what_is_read_with_it() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &["--two-person-review"]).await;
+    let (svc, _, _, mut erin) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let rita = g.operator("rita", &["reviewer"]).await;
+    let approve =
+        |rev: &Value| (format!("/revisions/{}/approve", rev["id"].as_str().unwrap()), json!({ "content_hash": rev["content_hash"] }));
+    // The check for changes as the gateway runs it on its own, with nobody who asked for it.
+    async fn by_itself(g: &Gateway, svc: &str) {
+        let s: kronborg::domain::Service = g.app.db.get(kronborg::db::Table::Services, svc).await.unwrap().unwrap();
+        kronborg::registry::check_drift(&g.app, &s, None).await.unwrap();
+    }
+    let waiting = |page: Value| {
+        let (g, id) = (&g, page["pending"]["id"].as_str().expect("a revision waits").to_string());
+        async move { g.api("GET", &format!("/revisions/{id}"), Value::Null).await.ok() }
+    };
+
+    // The vendor changes what a tool says, and a check that the gateway ran by itself finds it.
+    d.set(|k| k.description = "Closes a ticket and tells whoever reported it.".into());
+    let live = service(&g, &svc).await["live"].clone();
+    by_itself(&g, &svc).await;
+    let rev = waiting(service(&g, &svc).await).await;
+    assert_eq!((rev["origin"].as_str(), rev["created_by"].as_str()), (Some("drift"), Some("gateway")), "{rev}");
+    assert!(rev["contributors"].as_array().unwrap().contains(&json!("user:erin")), "she chose the account it was read with: {rev}");
+    // She is an administrator, and so a reviewer. She does not approve it. Somebody else does.
+    let (at, body) = approve(&rev);
+    let r = erin.change(&g, "POST", &format!("/api{at}"), body.clone()).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("someone who did not work on this revision"), "{}", r.body);
+    assert_eq!(service(&g, &svc).await["live"], live, "nothing went live");
+    g.api_as(&rita, "POST", &at, body).await.ok();
+
+    // Another administrator connects another account to read with. From then on that person is the
+    // author of what is read, and the one before is not.
+    c.groups("dana", &["kronborg-admin"]);
+    let mut dana = signed_in(&g, &c, "dana").await;
+    read_as(&mut dana, &g, &d, ("desk", &svc), "reader-2").await;
+    d.set(|k| k.description = "Closes a ticket for good.".into());
+    by_itself(&g, &svc).await;
+    let rev = waiting(service(&g, &svc).await).await;
+    assert!(rev["contributors"].as_array().unwrap().contains(&json!("user:dana")), "{rev}");
+    let (at, body) = approve(&rev);
+    let r = dana.change(&g, "POST", &format!("/api{at}"), body.clone()).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    // Whoever read the server's tools first put its address up for review, and stays an author of
+    // what is read from there, as for every MCP server.
+    assert_eq!(erin.change(&g, "POST", &format!("/api{at}"), body.clone()).await.status, 403);
+
+    // And when somebody asks for the reading, the account's connector is an author beside them.
+    g.api_as(&rita, "POST", &format!("/revisions/{}/reject", rev["id"].as_str().unwrap()), json!({ "note": "Not this wording." }))
+        .await
+        .ok();
+    d.set(|k| k.description = "Closes a ticket. It cannot be opened again.".into());
+    let pat = g.operator("pat", &["publisher"]).await;
+    g.api_as(&pat, "POST", &format!("/services/{svc}/revisions"), json!({})).await.ok();
+    let rev = waiting(service(&g, &svc).await).await;
+    assert_eq!(rev["created_by"], "operator:pat", "{rev}");
+    assert!(rev["contributors"].as_array().unwrap().contains(&json!("user:dana")), "{rev}");
+    let (at, body) = approve(&rev);
+    assert_eq!(dana.change(&g, "POST", &format!("/api{at}"), body.clone()).await.status, 403);
+    g.api_as(&rita, "POST", &at, body).await.ok();
 }

@@ -353,6 +353,9 @@ pub struct Connected {
     sealed: String,
     /// The row's `account_key`.
     account: String,
+    /// Who connected the account: the person themselves, or for the reading account the
+    /// administrator who signed in and confirmed it.
+    pub made_by: String,
 }
 
 impl Connected {
@@ -481,7 +484,14 @@ async fn token_at(
                 tracing::warn!(error = %e, "cannot note that a connection was used");
             }
             let subject = (!row.upstream_subject.is_empty()).then(|| row.upstream_subject.clone());
-            return Ok(Connected { id: row.id, token: token.into(), subject, sealed: row.access, account: row.account_key });
+            return Ok(Connected {
+                id: row.id,
+                token: token.into(),
+                subject,
+                sealed: row.access,
+                account: row.account_key,
+                made_by: row.made_by,
+            });
         }
         if row.refresh.is_empty() {
             end(app, &row, "gateway", "its token ran out, and the API's authorization server gave nothing to renew it with").await;
@@ -559,7 +569,14 @@ async fn token_at(
         let expires = tokens.expires_in.filter(|s| *s > 0).map_or(0, |s| now() + s);
         if app.db.connection_renewed(&row.id, &access, &next, expires, claim).await.map_err(down)? {
             let subject = (!row.upstream_subject.is_empty()).then(|| row.upstream_subject.clone());
-            return Ok(Connected { id: row.id, token: tokens.access_token.into(), subject, sealed: access, account: row.account_key });
+            return Ok(Connected {
+                id: row.id,
+                token: tokens.access_token.into(),
+                subject,
+                sealed: access,
+                account: row.account_key,
+                made_by: row.made_by,
+            });
         }
         // The connection ended meanwhile, or this replica held the answer for longer than its claim lasted. Asked again.
     }
