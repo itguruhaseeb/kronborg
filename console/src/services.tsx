@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { type Auth, type Identity, type Me, type Service, type Settings, api } from "./api";
 import { ServiceConnections } from "./connections";
 import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, StatusBadge, count, go, num, slugify, useAction, useApi, when } from "./ui";
@@ -427,17 +427,31 @@ function SettingsForm({ s, onDone }: { s: Service; onDone: () => void }) {
 
 const hasCredential = (s: Service) => s.auth.type !== "none" || !!s.credential_origin || !!s.identity;
 
-/** What the service page says about whose identity the API sees. */
-function identityNote(i: Identity): string {
+/** What the service page says about whose identity the API sees. Addresses and names that an operator typed
+ *  are set in the fixed-width face, which breaks anywhere: a long address must not make a phone's page wider. */
+function identityNote(i: Identity): ReactNode {
+  const typed = (x?: string) => <span className="mono">{x ?? ""}</span>;
   if (i.mode === "user_connection") {
-    return `The API sees each caller as themselves, with the account that the person connected. A person signs in at ${i.authorization_url}, and the gateway gets and renews tokens at ${i.token_url} as the client ${i.client_id}${i.scope ? ` with the scope ${i.scope}` : ""}. A call by a person who has not connected does not run and says where to connect. A call with an agent's key is refused unless an administrator connected an account for that agent.`;
+    return (
+      <>
+        The API sees each caller as themselves, with the account that the person connected. A person signs in at {typed(i.authorization_url)},
+        and the gateway gets and renews tokens at {typed(i.token_url)} as the client {typed(i.client_id)}
+        {i.scope ? <> with the scope {typed(i.scope)}</> : null}. A call by a person who has not connected does not run and says where to
+        connect. A call with an agent's key is refused unless an administrator connected an account for that agent.
+      </>
+    );
   }
   if (i.mode !== "token_exchange") {
-    return `The API is to see each caller as themselves in a way this version does not know (${i.mode}), so it does not call this service.`;
+    return <>The API is to see each caller as themselves in a way this version does not know ({typed(i.mode)}), so it does not call this service.</>;
   }
-  const what = [i.audience && `for the audience ${i.audience}`, i.scope && `with the scope ${i.scope}`].filter(Boolean).join(" ");
-  const at = i.token_url || "the token address that the issuer publishes";
-  return `The API sees each caller as themselves. The gateway exchanges the caller's sign-in at ${at} as the client ${i.client_id}${what ? ` ${what}` : ""}. A call with an agent's key is refused.`;
+  return (
+    <>
+      The API sees each caller as themselves. The gateway exchanges the caller's sign-in at{" "}
+      {i.token_url ? typed(i.token_url) : "the token address that the issuer publishes"} as the client {typed(i.client_id)}
+      {i.audience ? <> for the audience {typed(i.audience)}</> : null}
+      {i.scope ? <> with the scope {typed(i.scope)}</> : null}. A call with an agent's key is refused.
+    </>
+  );
 }
 
 /** Who last changed the credential, as far as the gateway has it on record. */
@@ -615,7 +629,11 @@ export function ServicePage({ id, me }: { id: string; me: Me }) {
               ? identityNote(s.identity)
               : s.auth.type === "none"
                 ? "Calls go out without a credential."
-                : `Sent as ${s.auth.type.replace("_", " ")}, only to ${s.credential_origin ?? "nowhere yet"}.`}
+                : (
+                    <>
+                      Sent as {s.auth.type.replace("_", " ")}, only to {s.credential_origin ? <span className="mono">{s.credential_origin}</span> : "nowhere yet"}.
+                    </>
+                  )}
             <CredentialChange s={s} />
             {adminOnly && " This service is live and two-person review is on, so changing the credential needs the admin role."}
           </>

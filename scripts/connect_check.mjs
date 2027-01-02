@@ -123,6 +123,16 @@ async function signInAt(page, realm, user) {
 }
 const shot = async (page, name) => process.env.SHOTS && page.screenshot({ path: `${process.env.SHOTS}/${name}.png`, fullPage: true });
 const fits = (page) => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+/** The page as it is now, at a phone's width: does it fit? The width it had is put back. */
+const fitsAPhone = async (page) => {
+  const before = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(300);
+  const ok = await fits(page);
+  await page.setViewportSize(before);
+  await page.waitForTimeout(300);
+  return ok;
+};
 const sessionCookie = async (context) => (await context.cookies()).find((c) => c.name === COOKIE);
 const tokenLike = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/;
 
@@ -224,6 +234,8 @@ try {
   await rows.first().waitFor();
   check("the service's page lists one connected account, by person and by account", (await rows.count()) === 1 && (await rows.first().innerText()).includes("user:") && (await rows.first().innerText()).includes("erin.ledger"), await rows.first().innerText());
   await shot(admin, "4-service-page");
+  // The addresses of the setting are long and have nowhere to break but inside a word.
+  check("on a phone the service's page is not wider than the screen, with the addresses of its setting on it", await fitsAPhone(admin));
   check("the menu offers her own connections", (await admin.getByRole("link", { name: "My connections" }).count()) === 1);
   await admin.goto(`${url}/#/agents/bot`);
   await admin.getByRole("heading", { name: "Accounts at APIs" }).waitFor();
@@ -233,6 +245,7 @@ try {
   await admin.getByRole("status").first().waitFor();
   check("she comes back to the agent's page, which says that it is connected", admin.url().startsWith(`${url}/#/agents/bot`) && (await admin.getByRole("status").first().innerText()).includes("connected for this agent"), admin.url());
   await shot(admin, "5-agent-page");
+  check("on a phone the agent's page is not wider than the screen", await fitsAPhone(admin));
   const forAgent = await call(key);
   check("the agent's call reaches the API as the account connected for it", forAgent.structuredContent?.account === "svc-bot", JSON.stringify(forAgent).slice(0, 300));
   const dana = await own("dana");
