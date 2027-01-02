@@ -147,6 +147,37 @@ const fitsAPhone = async (page, name, larger = false) => {
   await page.waitForTimeout(300);
   return ok;
 };
+/** An account name as long as an e-mail address at a vendor can be. No space and no hyphen in it, so nothing breaks it by itself. */
+const longName = `${"readingaccountofthesupportorganisation.".repeat(2)}team@desk.example`;
+/**
+ * Looks at a page as it is when the account at the server has that long name: the answer at
+ * `about` is changed on its way to the page by `rename`, and put back afterwards.
+ */
+const withALongAccountName = async (page, about, rename, shown, look) => {
+  const renamed = async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const answer = await route.fetch();
+    const body = await answer.json().catch(() => null);
+    if (!body) return route.fulfill({ response: answer });
+    rename(body);
+    return route.fulfill({ response: answer, json: body });
+  };
+  await page.route(about, renamed);
+  await page.reload();
+  await page.getByText(longName).first().waitFor();
+  const ok = await look();
+  await page.unroute(about, renamed);
+  await page.reload();
+  await shown().waitFor();
+  return ok;
+};
+/** The answer about one service, and in it the reading account and a sign-in for it that waits. */
+const aboutAService = "**/api/services/*";
+const readingAccountRenamed = (service) => {
+  const account = service.reading_account;
+  if (account?.waits) account.waits.account_name = longName;
+  if (account?.connected) account.account_name = longName;
+};
 /** A changing request as the console of this page sends it, with the person's session. */
 const asThePage = (page, method, path, body) =>
   page.evaluate(
@@ -227,6 +258,10 @@ try {
   await shot(admin, "3-is-this-the-reading-account");
   check("on a phone the question is not wider than the screen", await fitsAPhone(admin, "3-is-this-the-reading-account"));
   check("with larger text it is not wider either", await fitsAPhone(admin, "3-is-this-the-reading-account", true));
+  check(
+    "nor where the account's name is as long as an e-mail address can be",
+    await withALongAccountName(admin, aboutAService, readingAccountRenamed, () => question, () => fitsAPhone(admin, "3-is-this-the-reading-account-long-name", true)),
+  );
   // She says no, connects again, and this time signs in as the account that is meant.
   await question.getByRole("button", { name: "No, not this account" }).click();
   await admin.getByText("That account was not taken").waitFor();
@@ -249,6 +284,16 @@ try {
   check("reading them is on record, with the account and no token", (await records("service.read")).length === 1 && !tokenLike.test(JSON.stringify(await audit())));
   await shot(admin, "3-reading-account");
   check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "3-reading-account"));
+  check(
+    "nor with larger text and a long account name",
+    await withALongAccountName(
+      admin,
+      aboutAService,
+      readingAccountRenamed,
+      () => panel(admin, "Reading account").getByText("Connected as"),
+      () => fitsAPhone(admin, "3-reading-account-long-name", true),
+    ),
+  );
 
   // ---- The review. Whoever stored the setting or connected the reading account is not the one to approve.
   const revision = await must("GET", `/revisions/${page1.pending.id}`);
@@ -287,6 +332,16 @@ try {
   check("she comes back connected, and the page says as which account", (await page.locator("main").innerText()).includes("Connected as erin.desk"));
   check("on a phone the page is not wider than the screen", await fits(page));
   await shot(page, "5-connected-phone");
+  check(
+    "nor with larger text and an account name as long as an e-mail address",
+    await withALongAccountName(
+      page,
+      "**/api/connections/mine*",
+      (mine) => mine.services.forEach((s) => s.connected && (s.account_name = longName)),
+      () => page.getByRole("button", { name: "Disconnect" }),
+      () => fitsAPhone(page, "5-connected-long-name", true),
+    ),
+  );
 
   // ---- Dana connects her own account, in a window of its own: her first one is signed in at the server as the reading account.
   const danaContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
