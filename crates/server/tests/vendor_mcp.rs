@@ -1453,7 +1453,8 @@ async fn an_approval_writes_the_change_it_names_or_nothing() {
         unless_live: false,
         waiting: kronborg::db::Waiting::Is(first_mark.as_str().unwrap()),
     };
-    assert!(!g.app.db.change_credential(&svc, &write).await.unwrap(), "the first change was written though the second waits");
+    let written = g.app.db.change_credential(&svc, &write).await.unwrap();
+    assert_eq!(written, kronborg::db::Written::Gone, "the first change was written though the second waits");
     g.app.commit().await.unwrap();
     let page = service(&g, &svc).await;
     assert_eq!(page["identity"], before["identity"], "{page}");

@@ -1500,9 +1500,59 @@ async fn another_sign_in_setting_for_a_live_api_waits_for_a_second_person() {
     g.api("PUT", &put, json!({ "auth": { "type": "bearer" }, "secret": "one-for-all" })).await.ok();
     let now = page().await;
     assert!(now["identity"].is_null() && now.get("sign_in_change").is_none(), "{now}");
+    // Its end is a record of its own, by the one who replaced the setting.
+    let ended = records_of(&g, "sign_in.ended").await;
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(
+        (&ended[0]["detail"]["mark"], ended[0]["detail"]["reason"].as_str()),
+        (&mark, Some("the setting it was stored against was replaced")),
+        "{ended:?}"
+    );
     let r = g.api_as(&rita, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await;
     assert_eq!(r.status, 409, "{}", r.body);
     assert!(page().await["identity"].is_null());
+}
+
+/// A change that can no longer be put in effect holds nobody back. Here another version wrote the
+/// service's sign-in setting under the change that waited: the page says that the change fits no
+/// more, and people are signed in again where the service holds now.
+#[tokio::test]
+async fn a_change_that_fits_the_setting_no_more_holds_no_new_sign_in_back() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &["--two-person-review"]).await;
+    let new = json!({ "slug": "ledger", "name": "Ledger", "spec": spec().to_string(), "base_url": l.api });
+    let v = g.api("POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    let put = format!("/services/{svc}/credential");
+    g.api("PUT", &put, json!({ "identity": connects(&l), "secret": SECRET })).await.ok();
+    let accept = json!({ "overrides": { "archiveEntry": { "accept_effect": true }, "restoreEntry": { "accept_effect": true } } });
+    g.api("PATCH", &format!("/revisions/{rev}"), accept).await.ok();
+    let rita = g.operator("rita", &["reviewer"]).await;
+    let shown = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+    g.api_as(&rita, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": shown["content_hash"] })).await.ok();
+
+    let mut other = connects(&l);
+    other["client_id"] = "other-client".into();
+    let stored = g.api("PUT", &put, json!({ "identity": other, "secret": "another-secret" })).await;
+    assert_eq!((stored.status, &stored.body["waits"]), (202, &json!(true)), "{}", stored.body);
+    let mut bob = Browser::at(&g.url);
+    bob.sign_in(&g, &c, "bob").await;
+    let start = json!({ "service": "ledger" });
+    assert_eq!(bob.change(&g, "POST", "/api/connections/start", start.clone()).await.status, 409);
+
+    let mut narrower = connects(&l);
+    narrower["scope"] = "ledger.read".into();
+    let written: kronborg::domain::UpstreamIdentity = serde_json::from_value(narrower).unwrap();
+    let by_another_version = |s: &mut kronborg::domain::Service| {
+        s.identity = Some(written.clone());
+        true
+    };
+    g.app.db.modify(kronborg::db::Table::Services, &svc, by_another_version).await.unwrap();
+    g.app.commit().await.unwrap();
+    let page = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
+    assert_eq!(page["sign_in_change"]["lapsed"], true, "{page}");
+    let r = bob.change(&g, "POST", "/api/connections/start", start).await;
+    assert_eq!(r.status, 200, "{}", r.body);
 }
 
 // Token exchange in place of connected accounts sends every caller's company token to a token
