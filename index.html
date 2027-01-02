@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Kronborg | The open source control plane for AI agent actions</title>
+<meta name="description" content="Kronborg is a self-hosted, open source gateway between AI agents and your organization's APIs. Every action an agent can take is declared, reviewed and sealed before the agent sees it, and every call is on a signed record.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Kronborg: the open source control plane for AI agent actions">
+<meta property="og:description" content="Every action an AI agent can take is declared, reviewed and sealed before the agent sees it, and every call is on a signed record. Self-hosted, one binary.">
+<meta property="og:url" content="https://kronborg.ai/">
+<meta property="og:image" content="https://kronborg.ai/social-preview.png">
+<link rel="canonical" href="https://kronborg.ai/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script src="copy.js" defer></script>
+</head>
+<body>
+
+<div class="night">
+  <header class="top wrap">
+    <a class="brand" href="#top"><img src="logo.svg" width="30" height="30" alt="">Kronborg</a>
+    <nav aria-label="Sections">
+      <a href="#demo">Demo</a>
+      <a href="#start">Quick start</a>
+      <a href="#standards">Standards</a>
+      <a href="https://github.com/itguruhaseeb/kronborg#documentation">Docs</a>
+      <a class="gh" href="https://github.com/itguruhaseeb/kronborg">GitHub</a>
+    </nav>
+  </header>
+
+  <section class="hero wrap" id="top">
+    <p class="kicker">The open source control plane for AI agent actions</p>
+    <h1>Nothing passes undeclared.</h1>
+    <p class="lede">Kronborg sits between AI agents and your organization's APIs. You register an API, a person reviews what an agent may do with it, and agents get one endpoint where every action is declared, sealed and recorded.</p>
+    <div class="cta">
+      <a class="btn primary" href="#demo">Watch the 3-minute demo</a>
+      <a class="btn" href="#start">Run it in five commands</a>
+      <a class="btn quiet" href="https://github.com/itguruhaseeb/kronborg">Source on GitHub</a>
+    </div>
+    <p class="facts">Self-hosted. One Rust binary with a built-in console. Free software under the AGPL.</p>
+  </section>
+</div>
+
+<main>
+
+<section class="wrap three" aria-labelledby="how-h">
+  <h2 id="how-h">An agent's action needs three things before it is allowed</h2>
+  <ol class="steps">
+    <li>
+      <span class="num">1</span>
+      <h3>An action contract</h3>
+      <p>Each operation states what it changes, what leaves your systems, and whether it can be undone. The API's author can declare it, and the gateway treats that as a claim: it can make the gateway more careful at once, and less careful only after a reviewer accepts it.</p>
+    </li>
+    <li>
+      <span class="num">2</span>
+      <h3>A seal</h3>
+      <p>A person approves the exact definition an agent will read, and the approval is tied to its SHA-256 digest. When the API changes later, agents keep the approved version and the change waits for review.</p>
+    </li>
+    <li>
+      <span class="num">3</span>
+      <h3>A signed record</h3>
+      <p>Every call goes into an audit log with the digest of the definition the agent had read. Each record's signature covers the record before it, so an edited, removed or inserted record shows as a broken chain.</p>
+    </li>
+  </ol>
+</section>
+
+<section class="wrap demo" id="demo" aria-labelledby="demo-h">
+  <div class="head">
+    <h2 id="demo-h">See it stop a refund and catch a changed API</h2>
+    <p>In under three minutes: register an API, review and approve it, watch an agent's refund wait for a person, and see a definition that slipped in instructions for the model held back and rejected.</p>
+  </div>
+  <video controls preload="none" poster="img/demo-poster.jpg" width="1920" height="1080">
+    <source src="demo.mp4" type="video/mp4">
+    <a href="demo.mp4">Download the demo video (MP4, 7 MB)</a>
+  </video>
+  <p class="note">Recorded on version 0.1.1 with the sample order API from the repository. No sound, with captions. The agent's screen in the video is a scripted sample page made for the recording.</p>
+</section>
+
+<section class="wrap split" aria-labelledby="what-h">
+  <div>
+    <h2 id="what-h">What the gateway does</h2>
+    <ul class="list">
+      <li><strong>Any API becomes tools.</strong> Register OpenAPI 3, Swagger 2 or another MCP server. For an application with no definition, record its traffic in a browser and register the HAR file.</li>
+      <li><strong>Agents see only what a person approved.</strong> Every tool definition is treated as untrusted input that needs a decision.</li>
+      <li><strong>Risk is explicit.</strong> Each tool is read, write or destructive. Destructive calls ask a person, and one approval covers one call with those exact arguments.</li>
+      <li><strong>Credentials stay put.</strong> Upstream secrets are encrypted and bound to the host they were stored for. Agents never see them.</li>
+      <li><strong>Large APIs fit.</strong> Search mode replaces GitHub's 1,307 tools, about 565,000 tokens of definitions, with two tools of about 275 tokens.</li>
+    </ul>
+  </div>
+  <figure>
+    <img src="img/review-crop.jpg" width="1400" height="1050" loading="lazy" alt="The console's review page comparing an approved API definition with a changed one and marking a tool whose description now carries instructions for the model.">
+    <figcaption>An API changed its definition and slipped in instructions for the model. The gateway kept serving the approved version and shows the reviewer what is different.</figcaption>
+  </figure>
+</section>
+
+<section class="wrap start" id="start" aria-labelledby="start-h">
+  <div class="head">
+    <h2 id="start-h">Quick start</h2>
+    <p>You need Docker, <code>git</code> and Python 3, on Linux or macOS. This pulls the released image, about 21 MB, and starts two gateway replicas, PostgreSQL and a sample order API.</p>
+  </div>
+  <div class="code">
+    <button type="button" class="copy" data-copy="cmd">Copy</button>
+<pre id="cmd"><code>git clone https://github.com/itguruhaseeb/kronborg &amp;&amp; cd kronborg
+cat &gt; .env &lt;&lt;EOF
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+KRONBORG_MASTER_KEY=$(openssl rand -base64 32)
+KRONBORG_BOOTSTRAP_TOKEN=kbo_$(openssl rand -hex 24)
+EOF
+docker compose --profile demo up -d</code></pre>
+  </div>
+  <p>Then <a href="https://github.com/itguruhaseeb/kronborg#quick-start">fill it with sample data</a> and sign in at <code>http://localhost:8080</code> with the bootstrap token from <code>.env</code>. To register an API of your own, follow <a href="https://github.com/itguruhaseeb/kronborg/blob/main/docs/getting-started.md">Publish your first API</a>.</p>
+</section>
+
+<section class="wrap" aria-labelledby="measured-h">
+  <div class="head">
+    <h2 id="measured-h">Measured</h2>
+    <p>Every number can be reproduced from the repository. <a href="https://github.com/itguruhaseeb/kronborg/blob/main/docs/benchmarks.md">The benchmarks page</a> has the method, the machine and the caveats.</p>
+  </div>
+  <dl class="figures">
+    <div><dt>0.3 ms</dt><dd>added to a call at the median, one client</dd></div>
+    <div><dt>about 8,600</dt><dd>calls per second through one instance, load generator on the same 4 cores</dd></div>
+    <div><dt>0.6 s</dt><dd>to compile GitHub's 14.7 MB definition into 1,307 tools</dd></div>
+    <div><dt>0 lost</dt><dd>calls when one of two replicas is stopped or killed, at about 6 calls per second</dd></div>
+  </dl>
+</section>
+
+<section class="wrap split standards" id="standards" aria-labelledby="std-h">
+  <div>
+    <h2 id="std-h">Two open standards that work without this gateway</h2>
+    <p>Building Kronborg turned up two questions that every gateway, agent host and API team answers alone today. Both answers are short public drafts with test vectors and two independent implementations.</p>
+    <ul class="list">
+      <li><strong><a href="https://github.com/itguruhaseeb/kronborg/blob/main/standards/operation-effects.md">Operation Effects</a>.</strong> What does this operation do, and can it be taken back? <code>x-effect</code> on an OpenAPI operation.</li>
+      <li><strong><a href="https://github.com/itguruhaseeb/kronborg/blob/main/standards/tool-definition-digest.md">Tool Definition Digest</a>.</strong> Is this tool exactly the one that was approved? One SHA-256 over the canonical form of an MCP tool definition.</li>
+    </ul>
+  </div>
+  <aside class="study">
+    <p class="big">1.5%</p>
+    <p>In 2,628 public API definitions, 195 of 13,255 delete operations say anything about whether the deletion can be taken back. A language model assigned those labels and no person has checked them yet. <a href="https://github.com/itguruhaseeb/kronborg/tree/main/research/can-it-be-undone">The study, its data and its scripts</a> are public.</p>
+    <p><a class="btn small" href="https://itguruhaseeb.github.io/kronborg/">Check your own API in the browser</a></p>
+  </aside>
+</section>
+
+<section class="wrap honest" aria-labelledby="where-h">
+  <h2 id="where-h">Where it stands</h2>
+  <p>Kronborg is young. The current release is 0.1.2. It has automated tests and no production users yet, and its <a href="https://github.com/itguruhaseeb/kronborg/blob/main/docs/security.md#known-limits">known limits</a> are written down. If you mainly need to route model traffic, or you already run an API gateway with MCP features, the README <a href="https://github.com/itguruhaseeb/kronborg#when-to-use-something-else">names what to look at instead</a>.</p>
+  <p>It is free software under the GNU AGPL, version 3. Organizations that cannot accept those terms can <a href="https://github.com/itguruhaseeb/kronborg/blob/main/LICENSING.md">ask for a commercial license</a>.</p>
+</section>
+
+</main>
+
+<footer class="night foot">
+  <div class="wrap footgrid">
+    <div>
+      <p class="brand"><img src="logo.svg" width="26" height="26" alt="">Kronborg</p>
+      <p>For four centuries, ships passing between the North Sea and the Baltic stopped at Kronborg Castle to declare their cargo. The captain was held to his own declaration, and every passage went into the register.</p>
+    </div>
+    <nav aria-label="Project">
+      <a href="https://github.com/itguruhaseeb/kronborg">GitHub</a>
+      <a href="https://github.com/itguruhaseeb/kronborg#documentation">Documentation</a>
+      <a href="https://github.com/itguruhaseeb/kronborg/blob/main/standards/README.md">Standards</a>
+      <a href="https://github.com/itguruhaseeb/kronborg/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://doi.org/10.5281/zenodo.25641309">Cite (DOI)</a>
+      <a href="https://github.com/itguruhaseeb/kronborg/blob/main/CONTRIBUTING.md">Contribute</a>
+    </nav>
+  </div>
+  <p class="wrap small">Built by Haseeb Mohammed Afsar and contributors. This page sets no cookies and loads no analytics.</p>
+</footer>
+
+</body>
+</html>
