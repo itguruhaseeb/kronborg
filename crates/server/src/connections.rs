@@ -1118,14 +1118,18 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
              Nobody new is signed in until a reviewer has decided which addresses hold. Ask a reviewer to look at the service's page.",
         ));
     }
-    // Somebody stored another sign-in setting for this service, and a second person has not looked
-    // at it yet. Until that is decided nobody new is sent anywhere. Connections that exist go on.
-    // A change that can no longer be put in effect holds nobody back.
-    if let Some(waits) = app.db.watch(&svc.id).await?.sign_in_change.filter(|c| c.fits(&svc)) {
-        let what = if waits.identity.mode() == "token_exchange" {
-            "Somebody stored a setting that takes token exchange in place of people's own sign-in for this service"
-        } else {
-            "Somebody changed where people sign in for this service"
+    // Somebody stored another setting for this service, and a second person has not looked at it
+    // yet. Until that is decided nobody new is sent anywhere: a connection made now would end
+    // with the approval. Connections that exist go on. A change that can no longer be put in
+    // effect holds nobody back.
+    let bound = app.db.secret_stored(&svc.id).await?.map(|(o, _)| o);
+    if let Some(waits) = app.db.watch(&svc.id).await?.sign_in_change.filter(|c| c.fits(&svc, bound.as_deref())) {
+        let what = match waits.identity.as_ref().map(UpstreamIdentity::mode) {
+            Some("token_exchange") => {
+                "Somebody stored a setting that takes token exchange in place of people's own sign-in for this service"
+            }
+            Some(_) => "Somebody changed where people sign in for this service",
+            None => "Somebody stored a setting under which nobody signs in for this service any more",
         };
         return Err(conflict(format!(
             "{what}, and a second person has to approve that first. \
