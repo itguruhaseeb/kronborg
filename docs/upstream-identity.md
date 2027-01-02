@@ -2,7 +2,7 @@
 
 A service has one credential, and every caller shares it. Your API then sees the gateway, whoever asked: it cannot apply its own permissions, and its own log names one account for everybody.
 
-There are two ways to let the API see the person instead. Both are set for each service, and a service that sets neither works as before.
+There are two ways to let the API see the person instead. Both are set for each service, and a service that sets neither works as before. The second also works in front of [an MCP server that a vendor runs](#an-upstream-mcp-server-where-each-person-signs-in), where each person signs in with their own account.
 
 | | Use it when | What the person does |
 |---|---|---|
@@ -224,9 +224,104 @@ A call that reached the API and was refused there with 401 is recorded as a fail
 
 ### Limits of connected accounts
 
-- **HTTP APIs only.** A service that is an upstream MCP server is called with its own credential or none.
 - **One scope for everybody.** Every person is asked for the scopes written on the service. A person cannot connect with less.
 - **A client with a secret.** A public client, and a client that signs in with a key or a certificate, are not built. Neither is registering the gateway at the API by itself (dynamic client registration).
 - **The definition is read without the person.** `source_url` is fetched with no credential on such a service.
 - **Upgrade every replica before you choose it.** A replica that runs an earlier version does not know the setting, calls the API of such a service with no credential at all, and drops the setting when it rewrites the service.
 - **Which sign-in servers.** Run, in the project's CI on every change: Keycloak 26.4, as the API's own sign-in, with `scripts/connect_check.sh`. It walks the whole path in a browser: a person without a role connects an account, calls, is renewed after the token ran out, and disconnects; an administrator connects one for an agent. Not run: any other. An API that implements the authorization code flow with PKCE (S256), a client secret and refresh tokens should work with the settings above. Where an API gives no refresh token, a person connects again each time the token runs out.
+
+## An upstream MCP server where each person signs in
+
+Software that a company buys now often comes with an MCP server of the vendor's own. Many of these ask each person to sign in, as the [MCP authorization specification](https://modelcontextprotocol.io/specification/draft/basic/authorization) describes: the server answers a request without a token with 401 and says where to sign in. Put behind the gateway with one stored credential, such a server sees one account for everybody. With the setting of this section it sees each person, and applies what that person may do there. The gateway adds what it adds for every service: a reviewed list of tools, approvals, stops and one record.
+
+It is a [connected account](#a-connected-account), and everything in that section holds here too. This section says what is different.
+
+### What the gateway reads from the server
+
+The gateway asks the server once without a token. Where the answer is 401, it reads:
+
+1. the document the server names about itself ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728), Protected Resource Metadata), from the address in the refusal or else from the two well-known places;
+2. the document of the first authorization server that document names ([RFC 8414](https://www.rfc-editor.org/rfc/rfc8414) or OpenID Connect Discovery).
+
+From these come the address where a person signs in, the token address, the address to hand tokens back at, the issuer, the scopes and how the server takes a client secret. The gateway uses them only where all of this holds:
+
+- the first document is about this server: the `resource` it names is the server's address or an address above it;
+- the second document names the issuer that it was asked for, exactly;
+- the authorization server says that it supports PKCE with S256;
+- every address passes the same [network rules](security.md) as an API's address and starts with `https://`, unless it is inside the networks you opened with `KRONBORG_EGRESS_ALLOW`;
+- the authorization server takes a client secret in the Authorization header or in the form.
+
+Otherwise registering is refused with the reason, and you can write the addresses by hand. The scopes asked for are the ones the refusal names, or else the ones the first document lists. `offline_access` is added where the authorization server offers it, so that a token can be renewed.
+
+### Registering such a server
+
+**At the vendor**, register the gateway as a client of the authorization server: a client ID, a client secret, and the redirect address that the gateway names in the next step. The gateway does not register itself there (no dynamic client registration), and it does not yet publish a Client ID Metadata Document.
+
+**At the gateway**, register the server by its address, without a credential:
+
+```bash
+curl -X POST "$URL/api/services" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"slug": "desk", "name": "Desk", "kind": "mcp", "base_url": "https://desk.example.com/mcp"}'
+```
+
+Nothing is stored yet. The answer is 400 and says that the server asks each person to sign in. Under `sign_in` it carries what the gateway read: `found_at`, `resource`, `issuer`, `authorization_url`, `token_url`, `revocation_url`, `scope`, `client_auth`, `iss_required`, further authorization servers under `others`, the `redirect_uri` to register at the vendor, and a `mark` that stands for the addresses. Read the addresses: they are where your people will type their passwords.
+
+Then send the request again with the client:
+
+```bash
+curl -X POST "$URL/api/services" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{
+  "slug": "desk", "name": "Desk", "kind": "mcp", "base_url": "https://desk.example.com/mcp",
+  "identity": {"mode": "user_connection", "client_id": "kronborg"},
+  "secret": "<the client secret>",
+  "sign_in_mark": "<the mark from the first answer>"
+}'
+```
+
+The gateway reads the server once more. If it names other addresses now than the ones you were shown, nothing is stored and the answer is 409. Otherwise the service is stored with the addresses, and with no revision: nothing can be listed at such a server without an account.
+
+**The addresses can be written by hand** instead, as for any connected account: `authorization_url`, `token_url` and the rest in `identity`. Use this where the server publishes nothing the gateway can use. Addresses written by hand are never compared with what the server publishes later.
+
+### The reading account
+
+The gateway needs one account at the vendor to list the tools with. An administrator connects it: `POST /api/connections/start` with `{"service": "desk", "reader": true}`, signed in to the console with their company account, and then the vendor's own sign-in in the browser. Use an account that sees what your people are to be offered, such as a service account, and not a person's own.
+
+- **What the reading account lists becomes the first revision**, right after it is connected (recorded as `service.read`), and a reviewer decides about it like about any other. The [checks for changes](governance.md#when-a-source-changes) read with it from then on.
+- **Its token is never sent with a call.** No caller is the reading account, and a call that would go out with it is stopped in the gateway. A person who has not connected is told where to connect, also while the reading account is connected.
+- **A caller is offered the approved list and nothing beyond it**, whatever their own account would be shown at the vendor. A tool that their account may not use there is refused by the vendor, and the agent is told so in words: that the server answered 403, that the person's own account is not allowed to do this, which permission the server named, and the server's own words.
+- `GET /api/services/{id}` shows it as `reading_account`: `connected`, and where connected the `account`, `account_name`, `made_by`, `since`, `used` and `renews`. It ends like every connection, and the next check then says that an administrator has to connect one again.
+
+### What holds at such a server
+
+- **A token is asked for this server and sent to this server only.** Each request to sign in, to get a token and to renew one names the server's address as `resource` ([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707)), so that a vendor with several servers issues a token that only this one takes. Where the server's own document calls it by an address above its own, that name is used. The token is encrypted for that address, and it goes out to the address people signed in for and to no other. A revision that names another address gets no token, a caller's or the reading account's, until the sign-in setting is stored again for the new address.
+- **Each connection has its own session at the server.** A server that keeps sessions never gets one person's token in another person's session.
+- **A token the server refuses is renewed once, inside the same call.** Where the server answers 401, it did not run the call. The gateway renews that person's token and sends the same call once more, under the same approval if there was one. It does so once, and only after a 401. Where nothing can renew the token the connection ends, and the person is told where to connect again. Where the server refuses the renewed token too, the call has not run and the agent is told to end the connection and connect again.
+- **An approval is used up by a call that the server refused.** An approved call that met a 401 which could not be renewed away, or two of them, does not run, and the approval is spent. After the person connected again, the same call waits for a new yes.
+- **A server that says it names itself in every answer is held to it.** Where the authorization server's document has `authorization_response_iss_parameter_supported`, an answer from the sign-in without `iss` is refused ([RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)).
+- **What the server says reaches the agent cleaned.** Its error texts are cut, and characters that draw nothing or turn the direction of the text are taken out.
+- **An agent's key is nobody here too.** A call with one is refused with `no_person` before anybody is asked to approve it, until an administrator [connects an account for the agent](#accounts-for-agents). It never uses the reading account or its owner's.
+
+### When the server names other addresses to sign in at
+
+People type their passwords at the sign-in address, so it must not change without anybody looking. At each check of the source the gateway reads the server's two documents again. Where they name another issuer, sign-in, token or revocation address than the ones the service holds:
+
+- **Nobody new is signed in.** `POST /api/connections/start` answers 409 for a person, for an agent and for the reading account, and sends nobody to either set of addresses.
+- **Connections that exist go on**, and are renewed at the addresses the service holds. No token and no client secret goes to the new ones.
+- `GET /api/services/{id}` shows `sign_in_moved`: the `issuer`, `authorization_url`, `token_url` and `revocation_url` that the server names now, a `mark` for them, and `since`. The record is `sign_in.moved`, with both sets.
+
+Then somebody decides:
+
+- **The addresses the service holds stay.** A reviewer sends `POST /api/services/{id}/keep-sign-in` with `{"mark": "<the mark shown>", "note": "..."}`. New sign-ins go on at the addresses the service holds, `sign_in_moved` stays on the service with `kept_by`, and the record `sign_in.keep` names the reviewer. Should the server name yet other addresses later, it is asked again.
+- **The new addresses are taken.** An administrator stores the sign-in setting again (`PUT /api/services/{id}/credential` with `identity` and the client secret). As with every change of that setting, every connection ends, each person connects again at the new addresses, and the reading account is connected again.
+
+Where the server goes back to naming the addresses the service holds, the hold ends by itself (`sign_in.back`). A check that could not read the documents changes nothing in either direction.
+
+### Limits at an upstream MCP server
+
+- **A client with an ID and a secret, registered by hand.** A Client ID Metadata Document and dynamic client registration are not built.
+- **The first authorization server.** Where the server's document names several, the gateway uses the first and lists the others.
+- **Addresses written by hand are not watched.** Only addresses that the gateway read itself are compared with what the server publishes later.
+- **A check that cannot read the documents says nothing.** A server whose documents are unreachable for a while is not held, and not reported.
+- **Tools only.** The server's resources and prompts, and questions it asks the person during a call, are not passed on.
+- **Whether a call can be undone is not known.** MCP has no field for it, so an approver reads that the server does not say.
+- **Upgrade every replica before you choose it.** A replica that runs 0.2 does not know the setting. It sends calls to such a server with no credential at all, which the server refuses, and it drops the setting when it rewrites the service.
+- **What was run.** A stand-in MCP server with an authorization server of its own, in the project's tests on every change: two people as two accounts also under parallel calls, a server that keeps sessions, renewal after a refused token, moved addresses, the reading account. Not run: any vendor's own server.

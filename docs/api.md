@@ -18,10 +18,10 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `GET /api/sessions` | admin | The open console sessions from the provider: `person`, `name`, `issuer`, `subject`, `roles`, `since`, `until`. `roles` is empty for a person who is signed in only to [connect an account](upstream-identity.md#who-may-sign-in-to-connect) |
 | `POST /api/sessions/end` | admin | Ends every session of `person`, such as `user:alice`. Answers `ended` with their number |
 | `GET /api/connections/mine?service=` | a console session | The signed-in person's own [connected accounts](upstream-identity.md#a-connected-account): for each service that connects accounts, `service`, `service_name`, `connected`, and where connected `account`, `account_name`, `scope`, `since`, `used`, `renews`. A person without a role sees the services where they are connected, and the one that `service` names. `for` is what a connect address made for this person carries. Never a token |
-| `POST /api/connections/start` | a console session | `{"service"}` begins a connection for the signed-in person and answers `url`, the API's own sign-in address to send the browser to. `for` is what the connect address carried: 403 where it was made for another person. `agent` connects the account for an agent instead, and needs the admin role |
-| `GET /api/connections/callback/{service}` | none | Where the API sends the browser back. Leads to the console with `result=connected`, or with the reason why nothing was connected |
+| `POST /api/connections/start` | a console session | `{"service"}` begins a connection for the signed-in person and answers `url`, the API's own sign-in address to send the browser to. `for` is what the connect address carried: 403 where it was made for another person. `agent` connects the account for an agent instead, and needs the admin role. `"reader": true` connects the [reading account](upstream-identity.md#the-reading-account) of an upstream MCP server where people sign in, needs the admin role too, and works before the service has a revision. 409 while the server [names other sign-in addresses](upstream-identity.md#when-the-server-names-other-addresses-to-sign-in-at) and no reviewer has decided |
+| `GET /api/connections/callback/{service}` | none | Where the API sends the browser back. Leads to the console with `result=connected`, or with the reason why nothing was connected. For a reading account it leads to the service's page with `reading=connected`, with `reading=connected-unread` where the account is connected and the tools could not be listed with it, or with the reason |
 | `POST /api/connections/end` | a console session | `{"service"}` ends the signed-in person's own connection at that service and hands its tokens back to the API |
-| `GET /api/connections` | any role | Every connected account: `id`, `service`, `owner`, `agent`, `made_by`, `account`, `account_name`, `scope`, `since`, `used`, `renews`. Never a token |
+| `GET /api/connections` | any role | Every connected account: `id`, `service`, `owner`, `agent`, `reader` (true for the reading account of an upstream MCP server), `made_by`, `account`, `account_name`, `scope`, `since`, `used`, `renews`. Never a token |
 | `POST /api/connections/{id}/end` | admin | Ends one connection, whoever it belongs to |
 | `GET /api/settings/operator-tokens` | admin | Whether operator tokens are taken (`allowed`), the `emergency` token that works now (name, first characters, when it was made; never the token), and `kept_on_at_start` |
 | `PUT /api/settings/operator-tokens` | admin | `{"allowed": false}` [switches operator tokens off](sign-in.md#switching-operator-tokens-off), except the emergency token. 403 unless the request comes with a console session from the provider. 409 while there is no emergency token that works, or while the gateway runs with `KRONBORG_OPERATOR_TOKENS_ON`. `{"allowed": true}` takes them again |
@@ -29,14 +29,15 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `GET /api/overview` | any | The figures of the console's first page. Under `waiting`, what waits for a person: `approvals` and `reviews`. Under `active`, who called a tool or a model in the last 24 hours: `callers`, `agents`, and `busiest`, the five who called most. Under `stopped`, what the gateway itself stopped in that time, [by reason](#shapes), the most frequent first. Under `today`, what the UTC day cost so far: `tokens`, `cost_micro`, `requests` and `resets_in_seconds`. Under `hours`, the tool calls of the last 24 hours by hour and `outcome`, each with `stopped`, which is true where the gateway stopped the call. Beside them the totals of what is in service |
 | `POST /api/compile` | publisher | Compiles a definition without storing it |
 | `GET /api/services` | any | Lists services |
-| `POST /api/services` | publisher | Registers a service |
-| `GET /api/services/{id}` | any | One service with its revisions |
+| `POST /api/services` | publisher | Registers a service. An upstream MCP server that asks each person to sign in is answered 400 with `sign_in`, what the gateway read from it, and is registered by a second request with `identity`, `secret` and `sign_in_mark`: see [An upstream MCP server where each person signs in](upstream-identity.md#registering-such-a-server). That answer is 201 with `"revision": null`, the `identity` as stored and the `redirect_uri` |
+| `GET /api/services/{id}` | any | One service with its revisions. For an upstream MCP server where people sign in also `reading_account`, and `sign_in_moved` while the server names other sign-in addresses than the service holds |
 | `PATCH /api/services/{id}` | publisher | Changes `name`, `owner`, `source_url` or `settings` |
 | `DELETE /api/services/{id}` | admin | Removes a service that no server uses |
 | `PUT /api/services/{id}/credential` | publisher, or admin | Stores the upstream credential. With [two-person review](governance.md#reviews), storing, replacing or removing the credential of a service that has a live revision needs admin, and is 403 for anyone else In place of `auth`, `identity` makes the API see [each caller as themselves](upstream-identity.md), with the client secret as `secret` |
 | `POST /api/services/{id}/revisions` | publisher | Submits a new definition |
 | `POST /api/services/{id}/edit` | publisher or reviewer | Opens a copy of the live revision for changes |
 | `POST /api/services/{id}/check` | publisher | Checks the source for changes now |
+| `POST /api/services/{id}/keep-sign-in` | reviewer | `{"mark", "note"}` keeps the sign-in addresses the service holds while its MCP server [names others](upstream-identity.md#when-the-server-names-other-addresses-to-sign-in-at). `mark` is the one under `sign_in_moved`: 409 where the server names yet others by now, or somebody decided already |
 | `GET /api/revisions` | any | Lists revisions waiting for review |
 | `GET /api/revisions/{id}` | any | Tools, findings, comparison, the service's `credential` as a reviewer sees it, and `content_hash` |
 | `PATCH /api/revisions/{id}` | publisher or reviewer | Changes `overrides` of a pending revision |
@@ -137,6 +138,14 @@ For `basic`, the secret is `user:password`.
 ```json
 {"mode": "user_connection", "authorization_url": "https://...", "token_url": "https://...", "revocation_url": "https://...", "client_id": "...", "scope": "...", "issuer": "", "client_auth": "basic"}
 ```
+
+For an upstream MCP server where each person signs in, the second form has more fields, and the gateway fills them in itself where the addresses are left out:
+
+```json
+{"mode": "user_connection", "client_id": "...", "resource": "https://desk.example.com/mcp", "resource_as": "", "found_at": "https://desk.example.com/.well-known/oauth-protected-resource/mcp", "iss_required": true, "authorization_url": "https://...", "token_url": "https://...", "revocation_url": "https://...", "issuer": "https://...", "scope": "...", "client_auth": "basic"}
+```
+
+`resource` is the server's address, which every token is asked for and sent to. `resource_as` is the name the server's own document gives it where that is an address above its own. `found_at` says where the gateway read the addresses, and only the gateway sets it: sent with other addresses than the stored ones it is refused (400). The three are refused on a service that is an HTTP API, and an upstream MCP server takes no other `mode` than `user_connection`.
 
 The first is token exchange, the second an account that each person connects. For the second, `revocation_url`, `scope` and `issuer` may be empty, `client_auth` is `basic` or `post`, and the setting is refused (400) while the console has no [sign-in through your provider](sign-in.md). In both, an address with a fragment is refused, and so is a `client_id`, `audience` or `scope` with a control character or a character that draws nothing or turns the text. `authorization_url` may carry a query, but not one that sets `response_type`, `client_id`, `redirect_uri`, `scope`, `state`, `code_challenge`, `code_challenge_method` or `nonce`. An account can be connected once the service has a live revision: before that `POST /api/connections/start` answers 409. Changing anything in it but the secret ends the connections that people made.
 
