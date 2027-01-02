@@ -960,6 +960,81 @@ async fn where_callers_tokens_go_is_checked_and_shown() {
     assert!(seen["credential"]["tokens_sent_to"].is_null(), "{seen}");
 }
 
+/// A token address that is another name for the API's own machine is taken: a sign-in provider and
+/// an API behind one entry point are common. The reviewer is warned, an approval is taken only from
+/// somebody who was shown the warning, and its record says so.
+#[tokio::test]
+async fn another_name_for_the_apis_machine_is_warned_of() {
+    let idp = issuer().await;
+    // Plain http is taken for a name only where everything it leads to is inside the opened networks, and on some
+    // machines `localhost` leads to ::1 as well.
+    let g = start_with(&["--oidc-issuers", &idp.url, "--egress-allow", "127.0.0.0/8,::1/128"]).await;
+    let (seen, base, at) = stand_ins().await;
+    let port = base.rsplit(':').next().unwrap().to_string();
+    // The API at 127.0.0.1, and the token address at the name of the same machine, on the same port.
+    let named = format!("http://localhost:{port}");
+    let new = json!({ "slug": "who", "name": "Who", "spec": spec().to_string(), "base_url": base });
+    let v = g.api("POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": exchange_at(&named), "secret": SECRET })).await.ok();
+    let both = json!({ "api": base, "at": format!("127.0.0.1:{port}") });
+    let record = |action: &'static str, target: &'static str| {
+        let g = &g;
+        async move { g.audit("limit=100").await.into_iter().find(|r| r["action"] == action && r["target"] == target).unwrap_or_default() }
+    };
+    assert_eq!(record("service.credential", "who").await["detail"]["token_address_same_machine"], both, "the record of the setting");
+
+    // The reviewer reads it, with the address that both lead to.
+    let read = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+    assert_eq!(read["credential"]["tokens_sent_to"]["same_machine"], both, "{read}");
+    assert_eq!(read["credential"]["tokens_sent_to"]["address"], format!("{named}/token"));
+    // An approval that does not say the warning was read is refused, and nothing goes live.
+    let approve = format!("/revisions/{rev}/approve");
+    let r = g.api("POST", &approve, json!({ "content_hash": read["content_hash"] })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("same machine as its API"), "{}", r.body);
+    assert_eq!(g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok()["status"], "pending");
+    assert!(record("revision.approve", "who").await.is_null(), "a refused approval left a record of an approval");
+    // With it the revision is live, and the record of the approval names the warning and that it was shown.
+    g.api("POST", &approve, json!({ "content_hash": read["content_hash"], "same_machine_seen": true })).await.ok();
+    let mut shown = both.clone();
+    shown["warning_shown"] = json!(true);
+    assert_eq!(record("revision.approve", "who").await["detail"]["credential"]["token_address_same_machine"], shown);
+    // The service's page says it too, for as long as it is so.
+    let page = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
+    assert_eq!(page["tokens_sent_to"]["same_machine"], both, "{page}");
+    // It is a warning and not a refusal: a call is exchanged at that address and reaches the API.
+    g.api(
+        "POST",
+        "/servers",
+        json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "confirm_by": "client",
+        "access": [{ "subject": "authenticated", "max_risk": "destructive", "skip_confirmation": true }] }),
+    )
+    .await
+    .ok();
+    let r = tool(&g, &person(&idp, &g, "alice", json!({})), "who_whoami", json!({})).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(seen.exchanges.lock().unwrap().len(), 1, "one exchange, at the name that was approved");
+
+    // Two different machines: no warning anywhere, and an approval says nothing about one.
+    let new = json!({ "slug": "apart", "name": "Apart", "spec": spec().to_string(), "base_url": base });
+    let v = g.api("POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": exchange_at(&at), "secret": SECRET })).await.ok();
+    let read = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+    assert_eq!(
+        read["credential"]["tokens_sent_to"],
+        json!({ "address": format!("{at}/token"), "published": false, "encrypted": false }),
+        "{read}"
+    );
+    g.approve(&rev).await.ok();
+    let approved = record("revision.approve", "apart").await;
+    assert_eq!(approved["detail"]["revision"], 1, "{approved}");
+    assert!(approved["detail"]["credential"]["token_address_same_machine"].is_null(), "{approved}");
+    assert!(record("service.credential", "apart").await["detail"]["token_address_same_machine"].is_null());
+    assert!(g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok()["tokens_sent_to"]["same_machine"].is_null());
+}
+
 /// With no token address written, the one that the issuer publishes is used, under the same rules.
 #[tokio::test]
 async fn the_token_address_comes_from_the_issuer_where_none_is_set() {
