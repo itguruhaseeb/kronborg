@@ -6,14 +6,15 @@
 #   scripts/local.sh console  # fill it, walk through the console in a browser, then stop both
 #   scripts/local.sh story    # fill it, play the demo agent's job with an approval and a pause, then stop both
 #   scripts/local.sh shots    # fill it and take the screenshots in docs/images, then stop both
+#   scripts/local.sh dark     # fill it, measure the contrast of every text in light and dark, then stop both
 #
-# Needs Rust and Python 3, Node.js for the web console, and for "console" and "shots" also Playwright.
+# Needs Rust and Python 3, Node.js for the web console, and for "console", "shots" and "dark" also Playwright.
 # Set BIN=/path/to/kronborg to use a binary you already have. The web console is compiled into the binary:
 # this script builds it first when it is missing and Node.js is there, and leaves a built one as it is.
 set -euo pipefail
 mode="${1:-}"
-case "$mode" in e2e | demo | console | story | shots) ;; *)
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2
+case "$mode" in e2e | demo | console | story | shots | dark) ;; *)
+  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
   ;;
 esac
@@ -47,6 +48,12 @@ trap stop EXIT
 trap 'exit 130' INT TERM
 
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+# The contrast check adds a service whose callers are seen as themselves, which needs a trusted issuer.
+# Nothing is ever asked of this one: the name cannot be resolved.
+if [ "$mode" = dark ]; then
+  issuer="${KRONBORG_OIDC_ISSUERS:-https://sign-in.invalid/realms/check}"
+  export KRONBORG_OIDC_ISSUERS="$issuer"
+fi
 api="127.0.0.1:$(free_port)"
 gateway="127.0.0.1:${PORT:-$(free_port)}"
 token="kbo_$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
@@ -90,6 +97,7 @@ if [ "$mode" != demo ]; then
   console) node scripts/console_check.mjs "$token" "http://$gateway" || status=$? ;;
   story) python3 scripts/story_check.py --url "http://$gateway" --token "$token" --key "$key" --since "$began" || status=$? ;;
   shots) node scripts/screenshots.mjs "$token" "http://$gateway" docs/images "$key" || status=$? ;;
+  dark) node scripts/dark_check.mjs "$token" "http://$gateway" "${DARK_OUT:-target/dark-check}" || status=$? ;;
   esac
   if [ "$status" -ne 0 ]; then
     echo "Last lines of the gateway log:" >&2

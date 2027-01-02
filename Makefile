@@ -1,11 +1,12 @@
 # Shortcuts. Each target is one or two plain commands you can also run by hand.
-.PHONY: help build console test standards e2e story console-check signin-check exchange-check connect-check screenshots brand demo lint site
+.PHONY: help build console test standards e2e story console-check dark-check signin-check exchange-check connect-check screenshots brand demo lint site
 
 help:
 	@echo "make demo        run the gateway with a sample API and sample data, and print how to sign in"
 	@echo "make e2e         run the end-to-end test against a local gateway and the sample API"
 	@echo "make story       play the demo from a fresh start: the sample agent, an approval and a pause"
 	@echo "make console-check   walk through the console in a browser, from a phone to a desktop, and by keyboard"
+	@echo "make dark-check      measure the contrast of every text in the console, in light and in dark"
 	@echo "make signin-check    sign in to the console through Keycloak in a browser (needs Docker)"
 	@echo "make exchange-check  two Keycloak users call one tool and the API sees each as themselves (needs Docker)"
 	@echo "make connect-check   a person connects their own account at an API through Keycloak, in a browser (needs Docker)"
@@ -39,6 +40,11 @@ story:
 # The console in a browser, on a phone and a desktop size and by keyboard. Build the console first.
 console-check:
 	scripts/local.sh console
+
+# Measures the contrast of every text of the console against its background, in light and in dark, and
+# leaves a sheet of pictures of every page in both in target/dark-check. Build the console first.
+dark-check:
+	scripts/local.sh dark
 
 signin-check:
 	scripts/signin_check.sh
