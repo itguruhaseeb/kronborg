@@ -9,6 +9,7 @@ This project follows [semantic versioning](https://semver.org). Before 1.0, a mi
 - A person without a console role can now sign in to the console while at least one service connects accounts. Such a session reaches the person's own connections and nothing else: every other address of the management API answers 403. It is listed under **Signed in now** with no role, and an administrator can end it.
 - `GET /api/agents/{id}` carries `connections`, the accounts connected for the agent. `GET /api/me` carries `connects`, and `member` for a person without a role.
 - Upgrading: a replica that runs 0.2 does not know this setting and calls such a service without a credential, so that only the API itself would refuse. Upgrade every replica before you choose it. Services that do not use it are unchanged, and so is what their approvals are bound to.
+- Under **Settings, Sign-in**, a person with several sessions is listed with the newest name any of them has. Before, a person whose newest session had no name from the provider was listed without one.
 
 ## 0.2.1, 2027-01-02
 
