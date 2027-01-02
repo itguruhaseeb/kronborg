@@ -146,6 +146,14 @@ details.how p { margin-top: 0.6rem; max-width: 70ch; color: var(--soft); }
 #tip { position: fixed; z-index: 10; pointer-events: none; padding: 0.4rem 0.6rem; border-radius: 8px; background: var(--ink); color: var(--page); font-size: 0.85rem; line-height: 1.35; max-width: 16rem; box-shadow: 0 4px 14px rgb(0 0 0 / 0.18); }
 #tip b { font-variant-numeric: tabular-nums; }
 
+/* The page with the recording (demo/). The picture keeps its shape before the film is loaded. */
+.film { overflow: hidden; }
+.film video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; background: #0e1a2a; }
+.film .note { padding: 0.7rem clamp(1rem, 3vw, 1.4rem); }
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.steps { padding-left: 1.4rem; display: grid; gap: 0.55rem; max-width: 70ch; }
+.steps li { text-wrap: pretty; }
+
 .foot { padding-block: 1.5rem 3rem; display: grid; gap: 0.4rem; font-size: 0.88rem; color: var(--soft); border-top: 1px solid var(--line); }
 
 @media (max-width: 560px) {

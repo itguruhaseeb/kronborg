@@ -12,6 +12,7 @@ A static page. You paste an OpenAPI definition, or drop a file, or give an addre
 | `app.js` | Input, the result, the list of operations. Everything a definition contains is shown as text, never as HTML |
 | `worker.js` | Runs the check off the main thread, so a large definition does not freeze the page |
 | `declare.js` | The declaration the page offers for an operation that states nothing |
+| `demo/` | The page with the screen recording of the current version, at <https://itguruhaseeb.github.io/kronborg/demo/>: `index.html`, the film and its first picture. It runs no script |
 | [`../crates/playground`](../crates/playground) | The compiler's check as WebAssembly: one function that takes the text and returns a report |
 
 ## Build and look at it
