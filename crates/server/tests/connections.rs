@@ -668,8 +668,8 @@ async fn two_people_use_two_accounts() {
 async fn the_tokens_are_stored_sealed() {
     let (c, l) = (company().await, ledger().await);
     let g = gateway(&c, &[]).await;
-    ready(&g, &l, json!({})).await;
-    connected(&g, &c, &l, "alice", "a-100").await;
+    let (svc, _, agent) = ready(&g, &l, json!({})).await;
+    let mut alice = connected(&g, &c, &l, "alice", "a-100").await;
     g.call(&c.caller(&g, "alice"), "ledger_balance", json!({})).await;
     flush(&g.app).await;
     sqlx::any::install_default_drivers();
@@ -692,6 +692,36 @@ async fn the_tokens_are_stored_sealed() {
     assert!(tokens.len() >= 2, "an access token and a refresh token were issued");
     for secret in tokens.iter().map(String::as_str).chain([SECRET, "made-by-ledger"]) {
         assert!(!all.contains(secret), "the database holds {secret} in clear");
+    }
+
+    // Nor are they in any answer: to an administrator, to the person herself, or in the metrics.
+    let mut said = String::new();
+    let asked = [
+        "/connections".to_string(),
+        "/services".into(),
+        format!("/services/{svc}"),
+        format!("/agents/{agent}"),
+        "/sessions".into(),
+        "/audit?limit=200".into(),
+        "/me".into(),
+    ];
+    for path in asked {
+        let r = g.api("GET", &path, Value::Null).await;
+        assert_eq!(r.status, 200, "{path}: {}", r.body);
+        said.push_str(&r.body.to_string());
+    }
+    for path in ["/api/connections/mine", "/api/me"] {
+        let r = alice.get(&g, path).await;
+        assert_eq!(r.status, 200, "{path}: {}", r.body);
+        said.push_str(&r.body.to_string());
+    }
+    said.push_str(&g.http.get(format!("{}/metrics", g.url)).bearer_auth(ADMIN).send().await.unwrap().text().await.unwrap());
+    assert!(
+        said.contains("a-100") && said.contains("kronborg_"),
+        "the answers were read: they name the account, and the metrics are among them"
+    );
+    for secret in tokens.iter().map(String::as_str).chain([SECRET, "made-by-ledger"]) {
+        assert!(!said.contains(secret), "an answer of the management API or the metrics holds {secret}");
     }
 }
 
