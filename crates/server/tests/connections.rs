@@ -1505,6 +1505,63 @@ async fn another_sign_in_setting_for_a_live_api_waits_for_a_second_person() {
     assert!(page().await["identity"].is_null());
 }
 
+// Token exchange in place of connected accounts sends every caller's company token to a token
+// address. That waits in the same way. The accounts that people connected go on until a second
+// person approved it, and end then, as with every other setting.
+#[tokio::test]
+async fn token_exchange_in_place_of_connected_accounts_waits_and_then_ends_them() {
+    const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &["--two-person-review"]).await;
+    let new = json!({ "slug": "ledger", "name": "Ledger", "spec": spec().to_string(), "base_url": l.api });
+    let v = g.api("POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    let put = format!("/services/{svc}/credential");
+    g.api("PUT", &put, json!({ "identity": connects(&l), "secret": SECRET })).await.ok();
+    let accept = json!({ "overrides": { "archiveEntry": { "accept_effect": true }, "restoreEntry": { "accept_effect": true } } });
+    g.api("PATCH", &format!("/revisions/{rev}"), accept).await.ok();
+    let rita = g.operator("rita", &["reviewer"]).await;
+    let shown = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+    g.api_as(&rita, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": shown["content_hash"] })).await.ok();
+    let server = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "confirm_by": "client",
+                         "access": [{ "subject": "authenticated", "max_risk": "destructive", "skip_confirmation": true }] });
+    g.api("POST", "/servers", server).await.ok();
+    connected(&g, &c, &l, "alice", "a-100").await;
+    let alice = c.caller(&g, "alice");
+    let exchanges = || l.knows.lock().unwrap().forms.iter().filter(|f| f.get("grant_type").is_some_and(|t| t == EXCHANGE)).count();
+
+    let exchange = json!({ "mode": "token_exchange", "token_url": format!("{}/token", l.auth), "client_id": CLIENT, "audience": "ledger" });
+    let waits = g.api("PUT", &put, json!({ "identity": exchange, "secret": SECRET })).await;
+    assert_eq!((waits.status, &waits.body["waits"]), (202, &json!(true)), "{}", waits.body);
+    let page = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
+    assert_eq!(
+        (page["identity"]["mode"].as_str(), page["sign_in_change"]["identity"]["mode"].as_str()),
+        (Some("user_connection"), Some("token_exchange")),
+        "{page}"
+    );
+    // Her connection goes on, her call runs with her own account, and her company token went nowhere.
+    assert_eq!(g.call(&alice, "ledger_balance", json!({})).await["structuredContent"]["account"], "a-100");
+    assert_eq!(connection_rows(&g).await.len(), 1);
+    assert!(records_of(&g, "connection.end").await.is_empty());
+    assert_eq!(exchanges(), 0, "a caller's token was sent to an address that nobody approved");
+
+    let yes = json!({ "mark": waits.body["sign_in_change"]["mark"] });
+    g.api_as(&rita, "POST", &format!("/services/{svc}/approve-sign-in"), yes).await.ok();
+    assert!(connection_rows(&g).await.is_empty());
+    let ended = records_of(&g, "connection.end").await;
+    assert_eq!(
+        (ended[0]["actor"].as_str(), ended[0]["detail"]["reason"].as_str()),
+        (Some("operator:rita"), Some("the way this service connects accounts was changed")),
+        "{ended:?}"
+    );
+    let now = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
+    assert_eq!(now["identity"]["mode"], "token_exchange", "{now}");
+    assert!(now.get("sign_in_change").is_none_or(Value::is_null), "{now}");
+    // From then on her company token is what is exchanged, at the address that was approved.
+    g.call(&alice, "ledger_balance", json!({})).await;
+    assert_eq!(exchanges(), 1);
+}
+
 #[tokio::test]
 async fn a_held_call_runs_with_the_account_as_it_is_when_it_runs() {
     async fn waiting(g: &Gateway, ann: &str) -> Vec<Value> {
