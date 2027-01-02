@@ -677,6 +677,53 @@ async fn the_tokens_are_stored_sealed() {
     }
 }
 
+/// Somebody who can write to the database puts bob's stored tokens into alice's row, and hers into his.
+/// The tokens are sealed for their owner: the gateway cannot open them in the other row, sends nothing with them,
+/// and ends both connections.
+#[tokio::test]
+async fn stored_tokens_moved_to_another_persons_row_are_of_no_use() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({})).await;
+    connected(&g, &c, &l, "alice", "a-100").await;
+    connected(&g, &c, &l, "bob", "b-200").await;
+    let (alice, bob) = (c.caller(&g, "alice"), c.caller(&g, "bob"));
+    assert_eq!(g.call(&alice, "ledger_balance", json!({})).await["structuredContent"]["account"], "a-100");
+
+    sqlx::any::install_default_drivers();
+    let pool = sqlx::AnyPool::connect(&g.db).await.unwrap();
+    let rows = sqlx::query("SELECT id, owner, access, refresh FROM connections ORDER BY owner").fetch_all(&pool).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let read = |i: usize, col: &str| -> String {
+        use sqlx::Row;
+        rows[i].get::<String, _>(col)
+    };
+    assert!(read(0, "owner").ends_with("alice") && read(1, "owner").ends_with("bob"), "{} {}", read(0, "owner"), read(1, "owner"));
+    assert_ne!(read(0, "access"), read(1, "access"));
+    for (to, from) in [(0, 1), (1, 0)] {
+        let done = sqlx::query("UPDATE connections SET access = $1, refresh = $2 WHERE id = $3")
+            .bind(read(from, "access"))
+            .bind(read(from, "refresh"))
+            .bind(read(to, "id"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1);
+    }
+
+    let before = l.calls().len();
+    let r = g.call(&alice, "ledger_balance", json!({})).await;
+    assert!(needs_connection(&r), "alice's call went on with tokens stored for bob: {r}");
+    let r = g.call(&bob, "ledger_balance", json!({})).await;
+    assert!(needs_connection(&r), "bob's call went on with tokens stored for alice: {r}");
+    assert_eq!(l.calls().len(), before, "a call reached the API with a moved token: {:?}", l.calls());
+    assert!(l.forms("refresh_token").is_empty(), "a moved token was used to renew");
+    assert!(connection_rows(&g).await.is_empty(), "a connection with moved tokens was kept");
+    let ends = records_of(&g, "connection.end").await;
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert!(ends.iter().all(|e| e["actor"] == "gateway"), "{ends:?}");
+}
+
 #[tokio::test]
 async fn an_address_made_for_one_person_connects_nothing_for_another() {
     let (c, l) = (company().await, ledger().await);
@@ -991,6 +1038,67 @@ async fn a_token_is_renewed_and_a_refused_renewal_ends_the_connection() {
     assert!(needs_connection(&r), "{r}");
     let ended = records_of(&g, "connection.end").await;
     assert!(ended[0]["detail"]["reason"].as_str().unwrap().contains("gave nothing to renew it with"), "{ended:?}");
+}
+
+/// A connection that no call used for the days that are set ends, and its tokens go back to the API.
+/// One that is used stays, and with 0 days nothing ends for that reason.
+#[tokio::test]
+async fn a_connection_that_nobody_uses_ends_after_the_days_that_are_set() {
+    async fn last_used(g: &Gateway, owner_ends: &str, days_ago: i64) {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::AnyPool::connect(&g.db).await.unwrap();
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - days_ago * 86_400;
+        let done = sqlx::query("UPDATE connections SET used_at = $1 WHERE owner LIKE $2")
+            .bind(at)
+            .bind(format!("%#{owner_ends}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1, "{owner_ends}");
+    }
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({})).await;
+    connected(&g, &c, &l, "alice", "a-100").await;
+    connected(&g, &c, &l, "bob", "b-200").await;
+    let (alice, bob) = (c.caller(&g, "alice"), c.caller(&g, "bob"));
+
+    // 90 days is what the gateway starts with. Alice's was last used 91 days ago, bob's 89.
+    last_used(&g, "alice", 91).await;
+    last_used(&g, "bob", 89).await;
+    kronborg::connections::sweep(&g.app).await;
+    let rows = connection_rows(&g).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0]["owner"].as_str().unwrap().ends_with("bob"), "{rows:?}");
+    let ended = records_of(&g, "connection.end").await;
+    assert_eq!(
+        (ended.len(), ended[0]["actor"].as_str(), ended[0]["detail"]["reason"].as_str()),
+        (1, Some("gateway"), Some("it was not used for 90 days")),
+        "{ended:?}"
+    );
+    let handed = records_of(&g, "connection.revoke").await;
+    assert_eq!((handed.len(), handed[0]["outcome"].as_str()), (1, Some("ok")), "{handed:?}");
+    assert_eq!(l.revoked().len(), 2, "her refresh token and her access token went back to the API: {:?}", l.revoked());
+    assert!(needs_connection(&g.call(&alice, "ledger_balance", json!({})).await));
+
+    // A call counts as use: bob's connection is 89 days old no longer, and a later look leaves it.
+    assert_eq!(g.call(&bob, "ledger_balance", json!({})).await["structuredContent"]["account"], "b-200");
+    let used = connection_rows(&g).await[0]["used"].as_str().unwrap().to_string();
+    let since = connection_rows(&g).await[0]["since"].as_str().unwrap().to_string();
+    assert!(used >= since, "used {used}, connected {since}");
+    kronborg::connections::sweep(&g.app).await;
+    assert_eq!(connection_rows(&g).await.len(), 1);
+    assert_eq!(records_of(&g, "connection.end").await.len(), 1);
+
+    // With 0 days a connection stays however long nobody used it.
+    let kept = gateway(&c, &["--connection-idle-days", "0"]).await;
+    ready(&kept, &l, json!({})).await;
+    connected(&kept, &c, &l, "carol", "c-300").await;
+    last_used(&kept, "carol", 3000).await;
+    kronborg::connections::sweep(&kept.app).await;
+    assert_eq!(connection_rows(&kept).await.len(), 1);
+    assert!(records_of(&kept, "connection.end").await.is_empty());
+    assert_eq!(kept.call(&c.caller(&kept, "carol"), "ledger_balance", json!({})).await["structuredContent"]["account"], "c-300");
 }
 
 #[tokio::test]

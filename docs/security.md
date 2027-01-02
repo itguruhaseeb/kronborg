@@ -48,8 +48,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md).
 
 Version 0.2 does not have:
 
-- Single sign-on in the console. It accepts a token in its form instead.
-- Per-user access to upstream APIs. All callers of a service share its credential, so the API's own log shows the gateway. Token exchange (RFC 8693) is the likely way to add it.
+- Per-user access to an upstream MCP server. An HTTP API can see [each caller as themselves](upstream-identity.md); an upstream MCP server is called with the service's credential, for every caller.
 - MCP resources, prompts, completion, logging and progress. Requests from an upstream MCP server to the client, such as elicitation, are not relayed.
 - GraphQL, gRPC and multipart uploads.
 - OpenTelemetry metrics and logs, and traces over gRPC. Spans go out as OTLP over HTTP, see [deployment](deployment.md#traces). Metrics are Prometheus.

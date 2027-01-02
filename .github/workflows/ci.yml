@@ -69,6 +69,9 @@ jobs:
       - name: Token exchange with Keycloak, so that an API sees two Keycloak users as themselves
         run: scripts/exchange_check.sh
         env: { BIN: target/debug/kronborg }
+      - name: A person connects their own account at an API, with Keycloak as the API's sign-in, in a browser
+        run: NODE_PATH="$RUNNER_TEMP/browser/node_modules" scripts/connect_check.sh
+        env: { BIN: target/debug/kronborg }
 
   # The same checks with the tools of macOS are in macos.yml, which says why they are not here.
 

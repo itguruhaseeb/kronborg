@@ -266,8 +266,8 @@ pub async fn token_for(app: &App, svc: &LiveService, owner: &str) -> Result<Conn
         let at = now();
         if row.expires_at == 0 || row.expires_at - EARLY_SECONDS > at {
             let Ok(token) = app.keys.open(&ctx, &row.access).map(|b| String::from_utf8_lossy(&b).into_owned()) else {
-                // Sealed for another address of the API or another token endpoint: it is not sent to this one.
-                end(app, &row, "gateway", "the service's address or its token endpoint changed since the account was connected").await;
+                // Sealed for another address of the API, another token endpoint or another owner: it is not sent here.
+                end(app, &row, "gateway", "its stored tokens cannot be opened for this service, address and person: the service's address or its token endpoint changed since the account was connected, or the stored tokens were changed").await;
                 return Err(UpstreamError::ConnectionNeeded);
             };
             if let Err(e) = app.db.connection_used(&row.id, at).await {
@@ -297,7 +297,7 @@ pub async fn token_for(app: &App, svc: &LiveService, owner: &str) -> Result<Conn
             continue;
         }
         let Ok(refresh) = app.keys.open(&ctx, &row.refresh).map(|b| String::from_utf8_lossy(&b).into_owned()) else {
-            end(app, &row, "gateway", "the service's address or its token endpoint changed since the account was connected").await;
+            end(app, &row, "gateway", "its stored tokens cannot be opened for this service, address and person: the service's address or its token endpoint changed since the account was connected, or the stored tokens were changed").await;
             return Err(UpstreamError::ConnectionNeeded);
         };
         let tokens = match codeflow::refresh(&app.oidc, &app.egress, &set.provider(secret), &refresh, &[]).await {
