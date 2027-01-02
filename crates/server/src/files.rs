@@ -134,6 +134,9 @@ pub struct Setup {
     pub agents: BTreeMap<String, AgentFile>,
     /// What already waits for a person at a gateway, by service. Never in a file.
     pub waits: BTreeMap<String, Waits>,
+    /// For a directory: the hash of the tools in each definition that lies beside the files, by
+    /// service, computed as the gateway computes it.
+    pub definitions: BTreeMap<String, String>,
 }
 
 /// What of a service waits for a person's decision.
@@ -141,6 +144,8 @@ pub struct Setup {
 pub struct Waits {
     /// The number of a revision that waits for a reviewer.
     pub revision: Option<u64>,
+    /// The hash of the tools in that revision.
+    pub catalog: Option<String>,
     /// A change of how calls sign in waits for a second person.
     pub sign_in: bool,
 }
@@ -199,7 +204,9 @@ impl Gateway {
                 (None, None) => String::new(),
             };
             if !pending.is_null() || !s["sign_in_change"].is_null() {
-                out.waits.insert(slug.clone(), Waits { revision: pending["number"].as_u64(), sign_in: !s["sign_in_change"].is_null() });
+                let catalog = pending["catalog"].as_str().map(String::from);
+                out.waits
+                    .insert(slug.clone(), Waits { revision: pending["number"].as_u64(), catalog, sign_in: !s["sign_in_change"].is_null() });
             }
             // The hash of the reviewed tools is on the revision, not in the list.
             let reviewed = match live["id"].as_str() {
@@ -355,13 +362,37 @@ impl Setup {
             }
             Ok(out)
         }
+        let services = each(dir, "services", |s: &ServiceFile| &s.slug)?;
+        // A definition that was uploaded lies beside the files: the gateway keeps what was reviewed
+        // of it and not the document. What it holds is compared by the hash of its tools.
+        let mut definitions = BTreeMap::new();
+        for (slug, s) in services.iter().filter(|(_, s)| !s.definition.file.is_empty()) {
+            let path = definition_path(dir, slug, &s.definition.file)?;
+            if !path.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            let catalog =
+                kronborg_compiler::compile(&text).map_err(|e| anyhow::anyhow!("{}: the definition cannot be used: {e}", path.display()))?;
+            definitions.insert(slug.clone(), catalog.hash());
+        }
         Ok(Self {
-            services: each(dir, "services", |s: &ServiceFile| &s.slug)?,
+            services,
             servers: each(dir, "servers", |s: &ServerFile| &s.slug)?,
             agents: each(dir, "agents", |a: &AgentFile| &a.slug)?,
             waits: BTreeMap::new(),
+            definitions,
         })
     }
+}
+
+/// Where the definition of a service lies: beside its file, under the name the file gives. A name
+/// that leads anywhere else is refused, so that a file cannot have another document sent in its place.
+fn definition_path(dir: &Path, slug: &str, name: &str) -> anyhow::Result<std::path::PathBuf> {
+    if name.contains(['/', '\\']) || name.starts_with('.') {
+        bail!("services/{slug}: `definition.file` is the name of a file beside this one, not a path: {name:?}");
+    }
+    Ok(dir.join("services").join(name))
 }
 
 /// When a change would be in effect.
@@ -414,10 +445,17 @@ impl Plan {
     }
 
     pub fn text(&self) -> String {
-        if self.lines.is_empty() {
-            return "Nothing to do: the gateway has what the files say.\n".into();
-        }
+        let nothing = self.lines.iter().all(|l| l.when == When::Note);
         let mut out = String::new();
+        if nothing {
+            out.push_str("Nothing to do: the gateway has what the files say.\n");
+        }
+        if self.lines.is_empty() {
+            return out;
+        }
+        if nothing {
+            out.push('\n');
+        }
         for l in &self.lines {
             let sign = match l.action {
                 "add" => "+",
@@ -435,7 +473,9 @@ impl Plan {
         }
         let (changes, wide) =
             (self.lines.iter().filter(|l| l.when != When::Note).count(), self.lines.iter().filter(|l| l.widening).count());
-        out.push_str(&format!("\n{changes} change{}, {wide} of them let more through.\n", if changes == 1 { "" } else { "s" }));
+        if !nothing {
+            out.push_str(&format!("\n{changes} change{}, {wide} of them let more through.\n", if changes == 1 { "" } else { "s" }));
+        }
         out
     }
 }
@@ -485,7 +525,8 @@ impl Lines<'_> {
 
 /// What the files would change at the gateway. `review` says whether the gateway asks a second
 /// person before a change of a live service's sign-in is in effect.
-pub fn plan(files: &Setup, gateway: &Setup, review: bool, prune: bool) -> Plan {
+pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Plan {
+    let prune = allow.prune;
     let mut out = vec![];
     let whole = |object: String, action: &'static str, when: When, widening: bool, text: &str| Line {
         object,
@@ -499,13 +540,12 @@ pub fn plan(files: &Setup, gateway: &Setup, review: bool, prune: bool) -> Plan {
     for (slug, f) in &files.services {
         let object = format!("services/{slug}");
         let Some(g) = gateway.services.get(slug) else {
-            out.push(whole(
-                object,
-                "add",
-                When::Waits,
-                false,
-                "a new service. Its definition becomes a revision that a reviewer has to approve",
-            ));
+            let secret = match f.secret.as_str() {
+                "" => String::new(),
+                from => format!(". Its secret is read from {from} and stored"),
+            };
+            let text = format!("a new service. Its definition becomes a revision that a reviewer has to approve{secret}");
+            out.push(whole(object, "add", When::Waits, false, &text));
             continue;
         };
         let mut l = Lines { object, out: &mut out };
@@ -519,7 +559,21 @@ pub fn plan(files: &Setup, gateway: &Setup, review: bool, prune: bool) -> Plan {
                 format!("read from {:?} in place of {:?}. What is found there becomes a revision", f.definition.url, g.definition.url);
             l.change("definition.url", When::Waits, false, text);
         }
-        if !f.definition.reviewed.is_empty() && f.definition.reviewed != g.definition.reviewed {
+        // A definition beside the files is the source: what it holds is compared with what the gateway has.
+        let waiting = gateway.waits.get(slug).and_then(|w| w.catalog.as_ref());
+        if let Some(hash) = files.definitions.get(slug) {
+            let has = Some(&g.definition.reviewed).filter(|h| !h.is_empty()).or(waiting);
+            if has != Some(hash) && waiting != Some(hash) {
+                let text = format!("{} holds other tools than the gateway has. It becomes a revision for a reviewer", f.definition.file);
+                l.change("definition.file", When::Waits, false, text);
+            }
+        } else if !f.definition.file.is_empty() {
+            let text = format!(
+                "{} is not beside the files, so the definition is not compared. The gateway keeps what was reviewed and not the document",
+                f.definition.file
+            );
+            l.change("definition.file", When::Note, false, text);
+        } else if !f.definition.reviewed.is_empty() && f.definition.reviewed != g.definition.reviewed {
             let text =
                 "the files were taken from other reviewed content than the gateway has now. Nothing is changed by this line".to_string();
             l.change("definition.reviewed", When::Note, false, text);
@@ -532,22 +586,44 @@ pub fn plan(files: &Setup, gateway: &Setup, review: bool, prune: bool) -> Plan {
                 format!("calls go to {:?} in place of {:?}. A new revision, for a reviewer", f.base_url, g.base_url),
             );
         }
-        // How calls sign in. On a live service with two-person review, a second person decides.
-        let sign_in = if review && !g.base_url.is_empty() { When::Waits } else { When::AtOnce };
+        // How calls sign in. All of it is one change at the gateway: the setting, the secret, who stored it.
+        // On a live service with two-person review it needs the admin role, and a change of how each
+        // caller is seen waits for a second person even then.
+        let held = review.on && !g.definition.reviewed.is_empty();
+        let sign_in = if held && f.identity != g.identity { When::Waits } else { When::AtOnce };
+        let role = if held && !review.admin {
+            ". Two-person review is on and the service is live, so this needs the admin role, which this token does not have: the gateway will refuse it"
+        } else {
+            ""
+        };
         if f.auth != g.auth {
             let show = |a: &UpstreamAuth| serde_json::to_string(a).unwrap_or_default();
-            l.change("auth", sign_in, false, format!("{} becomes {}", show(&g.auth), show(&f.auth)));
+            l.change("auth", sign_in, false, format!("{} becomes {}{role}", show(&g.auth), show(&f.auth)));
         }
         if f.identity != g.identity {
-            l.change("identity", sign_in, false, "how each caller is seen by the API changes".into());
+            l.change("identity", sign_in, false, format!("how each caller is seen by the API changes{role}"));
         }
+        // For each secret the files name, whether this run sends it. Two references cannot be
+        // compared: the gateway does not know where its secret came from.
         match (g.secret.is_empty(), f.secret.is_empty()) {
             (true, false) => {
-                l.change("secret", sign_in, false, format!("a secret is stored, read from {}. Its value is never shown", f.secret))
+                l.change("secret", sign_in, false, format!("a secret is stored, read from {}. Its value is never shown{role}", f.secret))
             }
-            (false, true) => l.change("secret", sign_in, false, "the stored secret is removed".into()),
-            // Two references cannot be compared: the gateway does not know where its secret came from.
-            _ => {}
+            (false, true) => l.change("secret", sign_in, false, format!("the stored secret is removed{role}")),
+            (true, true) => {}
+            (false, false) if f.auth != g.auth || f.identity != g.identity => {
+                l.change("secret", sign_in, false, format!("sent with the change of how calls sign in, read from {}{role}", f.secret))
+            }
+            (false, false) if allow.set_secrets => {
+                l.change("secret", sign_in, false, format!("stored again, read from {}, because of --set-secrets{role}", f.secret))
+            }
+            (false, false) => {
+                let text = format!(
+                    "{} is not read and nothing is sent: a secret is sent when a service is added, when how its calls sign in changes, or with --set-secrets",
+                    f.secret
+                );
+                l.change("secret", When::Note, false, text);
+            }
         }
         let (a, b) = (&g.settings, &f.settings);
         l.plain("settings.timeout_ms", &a.timeout_ms, &b.timeout_ms, false);
@@ -647,7 +723,7 @@ pub fn plan(files: &Setup, gateway: &Setup, review: bool, prune: bool) -> Plan {
     for l in out.iter_mut().filter(|l| l.action == "change" && l.when != When::Note) {
         let Some(w) = l.object.strip_prefix("services/").and_then(|slug| gateway.waits.get(slug)) else { continue };
         let already = match (l.field.as_str(), w.revision, w.sign_in) {
-            ("definition.url" | "base_url", Some(n), _) => format!("Revision {n} already waits for a reviewer"),
+            ("definition.url" | "definition.file" | "base_url", Some(n), _) => format!("Revision {n} already waits for a reviewer"),
             ("auth" | "identity" | "secret", _, true) => "A change of how calls sign in already waits for a second person".to_string(),
             _ => continue,
         };
@@ -673,8 +749,19 @@ pub fn plan(files: &Setup, gateway: &Setup, review: bool, prune: bool) -> Plan {
 }
 
 /// Whether the gateway asks a second person before changes of a live service.
-pub async fn two_person_review(g: &Gateway) -> anyhow::Result<bool> {
-    Ok(g.get("/me").await?["two_person_review"].as_bool().unwrap_or(false))
+pub async fn two_person_review(g: &Gateway) -> anyhow::Result<Review> {
+    let me = g.get("/me").await?;
+    let admin = me["roles"].as_array().is_some_and(|r| r.iter().any(|r| r == "admin"));
+    Ok(Review { on: me["two_person_review"].as_bool().unwrap_or(false), admin })
+}
+
+/// What decides whether a change of a live service is for one person.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Review {
+    /// The gateway asks a second person before changes of a live service.
+    pub on: bool,
+    /// The token these commands run with has the admin role.
+    pub admin: bool,
 }
 
 /// `kronborg export`: writes the gateway's setup into a directory.
@@ -696,14 +783,14 @@ impl Setup {
 }
 
 /// `kronborg plan`: what the files in a directory would change at the gateway.
-pub async fn plan_for(g: &Gateway, dir: &Path, prune: bool) -> anyhow::Result<Plan> {
-    Ok(drawn(g, dir, prune).await?.2)
+pub async fn plan_for(g: &Gateway, dir: &Path, allow: Allow) -> anyhow::Result<Plan> {
+    Ok(drawn(g, dir, allow).await?.2)
 }
 
-async fn drawn(g: &Gateway, dir: &Path, prune: bool) -> anyhow::Result<(Setup, Setup, Plan)> {
+async fn drawn(g: &Gateway, dir: &Path, allow: Allow) -> anyhow::Result<(Setup, Setup, Plan)> {
     let (files, has, review) = (Setup::read(dir)?, g.setup().await?, two_person_review(g).await?);
-    let mut plan = plan(&files, &has, review, prune);
-    (plan.files, plan.gateway, plan.prune) = (files.digest(), sha256(&format!("{}{review}", has.digest())), prune);
+    let mut plan = plan(&files, &has, review, allow);
+    (plan.files, plan.gateway, plan.prune) = (files.digest(), sha256(&format!("{}{}", has.digest(), review.on)), allow.prune);
     Ok((files, has, plan))
 }
 
@@ -747,7 +834,7 @@ fn secret(reference: &str, at: &str) -> anyhow::Result<String> {
 /// and that was not allowed, where a secret it needs cannot be read, or where `saved` is a plan
 /// made from other files or from another state of the gateway.
 pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Value>) -> anyhow::Result<Applied> {
-    let (files, has, plan) = drawn(g, dir, allow.prune).await?;
+    let (files, has, plan) = drawn(g, dir, allow).await?;
     let run = plan.files.clone();
     let refused = |why: String| Ok(Applied { run: run.clone(), done: vec![], refused: Some(why) });
     if let Some(saved) = saved {
@@ -791,8 +878,8 @@ pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Val
         if touched && !f.secret.is_empty() {
             secrets.insert(slug.clone(), secret(&f.secret, &object)?);
         }
-        if adds(&object) && !f.definition.file.is_empty() {
-            let path = dir.join("services").join(&f.definition.file);
+        if (adds(&object) || fields(&object).contains("definition.file")) && !f.definition.file.is_empty() {
+            let path = definition_path(dir, slug, &f.definition.file)?;
             let spec =
                 std::fs::read_to_string(&path).with_context(|| format!("{object}: cannot read the definition {}", path.display()))?;
             secrets.insert(format!("{slug} definition"), spec);
@@ -843,14 +930,24 @@ pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Val
             done.push(format!("{object}: changed"));
             if changed.contains("definition.url") {
                 // Read now, so that what is found there waits for a reviewer and is not found by chance later.
-                g.send(Method::POST, &format!("/services/{slug}/check"), None).await.with_context(|| after(&done))?;
-                done.push(format!("{object}: the definition was read from its new address. A difference waits for a reviewer"));
+                let (_, found) = g.send(Method::POST, &format!("/services/{slug}/check"), None).await.with_context(|| after(&done))?;
+                done.push(match found["result"].as_str() {
+                    Some("unchanged") => format!("{object}: the definition was read from its new address and holds what was reviewed"),
+                    _ => format!("{object}: the definition was read from its new address. What differs waits for a reviewer"),
+                });
             }
         }
-        if changed.contains("base_url") {
-            let body = json!({ "base_url": f.base_url, "note": "kronborg apply" });
+        if changed.contains("base_url") || changed.contains("definition.file") {
+            let mut body = json!({ "base_url": f.base_url, "note": "kronborg apply" });
+            let what = match secrets.get(&format!("{slug} definition")).filter(|_| changed.contains("definition.file")) {
+                Some(spec) => {
+                    body["spec"] = spec.clone().into();
+                    "the definition beside the files"
+                }
+                None => "the new address",
+            };
             g.send(Method::POST, &format!("/services/{slug}/revisions"), Some(body)).await.with_context(|| after(&done))?;
-            done.push(format!("{object}: a revision with the new address waits for a reviewer"));
+            done.push(format!("{object}: a revision with {what} waits for a reviewer"));
         }
         let again = allow.set_secrets && secrets.contains_key(slug);
         if again || ["auth", "identity", "secret"].iter().any(|x| changed.contains(x)) {

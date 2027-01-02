@@ -76,6 +76,9 @@ enum Command {
         /// Plan to remove what the gateway has and the files do not.
         #[arg(long)]
         prune: bool,
+        /// Plan to store every secret the files name again.
+        #[arg(long)]
+        set_secrets: bool,
         /// Save the plan to this file, for `kronborg apply --plan`.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -141,8 +144,9 @@ async fn main() -> anyhow::Result<()> {
             println!("Wrote {} files to {}.", written.len(), f.dir.display());
             Ok(())
         }
-        Command::Plan { files: f, json, prune, out } => {
-            let plan = kronborg::files::plan_for(&kronborg::files::Gateway::new(&f.url, &f.token), &f.dir, prune).await?;
+        Command::Plan { files: f, json, prune, set_secrets, out } => {
+            let allow = kronborg::files::Allow { prune, set_secrets, ..Default::default() };
+            let plan = kronborg::files::plan_for(&kronborg::files::Gateway::new(&f.url, &f.token), &f.dir, allow).await?;
             let machine = serde_json::to_string_pretty(&kronborg::files::machine(&plan))?;
             if let Some(out) = out {
                 std::fs::write(&out, &machine).with_context(|| format!("cannot write {}", out.display()))?;

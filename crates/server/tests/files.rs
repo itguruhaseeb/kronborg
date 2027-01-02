@@ -8,6 +8,10 @@ use kronborg::files::{self, Plan, Setup, When};
 use serde_json::{Value, json};
 use std::path::Path;
 
+fn allow() -> files::Allow {
+    files::Allow::default()
+}
+
 fn read(dir: &Path, name: &str) -> String {
     std::fs::read_to_string(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
@@ -20,8 +24,10 @@ fn edit(dir: &Path, name: &str, from: &str, to: &str) {
 
 /// The lines of a plan as `object field: widening when`, for reading in a test.
 fn lines(p: &Plan) -> Vec<String> {
+    // The note that a named secret is not sent is on every plan of a service with one. It has its own test.
     p.lines
         .iter()
+        .filter(|l| !(l.field == "secret" && l.when == When::Note))
         .map(|l| format!("{} {} {}{}{:?}", l.action, l.object, l.field, if l.widening { " WIDENS " } else { " " }, l.when))
         .collect()
 }
@@ -68,7 +74,7 @@ async fn an_export_holds_the_setup_and_no_secret_and_a_plan_of_it_has_nothing_to
     assert_eq!(Setup::read(dir.path()).unwrap(), at.setup().await.unwrap());
 
     // So a plan of the export has nothing to do, and says so.
-    let plan = files::plan_for(&at, dir.path(), false).await.unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
     assert_eq!((lines(&plan), plan.exit_code()), (vec![], 0));
     assert!(plan.text().starts_with("Nothing to do"));
     // Neither command changed anything or left a record of a change.
@@ -77,7 +83,7 @@ async fn an_export_holds_the_setup_and_no_secret_and_a_plan_of_it_has_nothing_to
         |r: Vec<Value>| r.iter().filter_map(|r| r["action"].as_str().map(String::from)).filter(|a| a != "test.flush").collect::<Vec<_>>();
     let before = actions(g.audit("limit=1000").await);
     files::export(&at, again.path()).await.unwrap();
-    files::plan_for(&at, dir.path(), false).await.unwrap();
+    files::plan_for(&at, dir.path(), allow()).await.unwrap();
     assert_eq!(actions(g.audit("limit=1000").await), before);
 }
 
@@ -94,7 +100,7 @@ async fn a_plan_says_what_the_files_would_change_when_and_whether_it_lets_more_t
     edit(dir.path(), "servers/ops.yaml", "name: Ops", "name: Operations");
     edit(dir.path(), "servers/ops.yaml", "rate_per_minute: 30", "rate_per_minute: 10");
     edit(dir.path(), "agents/bot.yaml", "daily_quota: 0", "daily_quota: 500");
-    let plan = files::plan_for(&at, dir.path(), false).await.unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
     assert_eq!(
         lines(&plan),
         ["change agents/bot daily_quota AtOnce", "change servers/ops name AtOnce", "change servers/ops rate_per_minute AtOnce"],
@@ -112,7 +118,7 @@ async fn a_plan_says_what_the_files_would_change_when_and_whether_it_lets_more_t
     edit(dir.path(), "servers/ops.yaml", "redact:\n- personal", "redact: []");
     edit(dir.path(), "servers/ops.yaml", "access:\n", "access:\n- subject: group:everyone\n  max_risk: read\n");
     edit(dir.path(), "agents/bot.yaml", "daily_quota: 500", "daily_quota: 0");
-    let plan = files::plan_for(&at, dir.path(), false).await.unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
     let wide: Vec<String> = lines(&plan).into_iter().filter(|l| l.contains("WIDENS")).collect();
     assert_eq!(
         wide,
@@ -142,7 +148,7 @@ async fn a_plan_says_what_the_files_would_change_when_and_whether_it_lets_more_t
     // A new agent, and a server and a service that the files no longer have: listed, and they stay.
     std::fs::write(dir.path().join("agents/night.yaml"), "slug: night\nname: Night shift\n").unwrap();
     std::fs::remove_file(dir.path().join("servers/ops.yaml")).unwrap();
-    let plan = files::plan_for(&at, dir.path(), false).await.unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
     assert_eq!(
         lines(&plan),
         ["change services/shop definition.url Waits", "add agents/night  AtOnce", "remove servers/ops  Note"],
@@ -152,7 +158,7 @@ async fn a_plan_says_what_the_files_would_change_when_and_whether_it_lets_more_t
     assert_eq!(plan.exit_code(), 2);
     // Only what the gateway has and the files do not: nothing to do, and the line is still there to read.
     let only = tempfile::tempdir().unwrap();
-    let plan = files::plan_for(&at, only.path(), false).await.unwrap();
+    let plan = files::plan_for(&at, only.path(), allow()).await.unwrap();
     assert_eq!((plan.exit_code(), plan.lines.len(), plan.lines.iter().all(|l| l.when == When::Note)), (0, 3, true));
 
     // Nothing above changed the gateway.
@@ -175,17 +181,13 @@ async fn a_file_that_cannot_be_read_whole_stops_the_plan_and_names_the_file() {
         ("text that is not YAML", "slug: [ops".to_string()),
     ] {
         std::fs::write(dir.path().join("servers/ops.yaml"), text).unwrap();
-        let e = files::plan_for(&at, dir.path(), false).await.expect_err(what).to_string();
+        let e = files::plan_for(&at, dir.path(), allow()).await.expect_err(what).to_string();
         assert!(e.contains("servers/ops.yaml"), "{what}: {e}");
     }
     // A token that may not read the setup gets the gateway's refusal, not a plan.
     std::fs::write(dir.path().join("servers/ops.yaml"), good).unwrap();
-    let e = files::plan_for(&files::Gateway::new(&g.url, "kbo_not-a-token"), dir.path(), false).await.expect_err("no token").to_string();
+    let e = files::plan_for(&files::Gateway::new(&g.url, "kbo_not-a-token"), dir.path(), allow()).await.expect_err("no token").to_string();
     assert!(e.contains("401"), "{e}");
-}
-
-fn allow() -> files::Allow {
-    files::Allow::default()
 }
 
 /// The records of changes, newest first, as `action apply-digest-or-dash`.
@@ -216,7 +218,7 @@ async fn apply_makes_the_changes_of_the_plan_and_every_record_names_the_run() {
     edit(dir.path(), "servers/ops.yaml", "rate_per_minute: 30", "rate_per_minute: 10");
     edit(dir.path(), "servers/ops.yaml", "access:\n", "access:\n- subject: agent:bot\n  max_risk: read\n");
     std::fs::write(dir.path().join("agents/night.yaml"), "slug: night\nname: Night shift\nowner: Support\n").unwrap();
-    let plan = files::plan_for(&at, dir.path(), false).await.unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
     // A rule for one more subject lets more through, so nothing at all is done without the word for it.
     assert_eq!(plan.exit_code(), 3);
     let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
@@ -258,7 +260,7 @@ async fn apply_makes_the_changes_of_the_plan_and_every_record_names_the_run() {
     assert_eq!(changes(&g).await[..2], ["consumer.update -", "consumer.update -"]);
 
     // What was applied is what the gateway has: the plan is empty now.
-    let plan = files::plan_for(&at, dir.path(), false).await.unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
     assert_eq!((lines(&plan), plan.exit_code()), (vec![], 0), "{}", plan.text());
 }
 
@@ -283,7 +285,7 @@ async fn apply_never_approves_and_never_sends_a_secret_it_was_not_given() {
 
     // Named from a variable that is set here. Its value is sent to the gateway and is in no output.
     std::fs::write(dir.path().join("services/books.yaml"), books.replace("env:SHOP_SECRET", "env:CARGO_MANIFEST_DIR")).unwrap();
-    let plan = files::plan_for(&at, dir.path(), false).await.unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
     assert_eq!(lines(&plan), ["add services/books  Waits"]);
     let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
     assert_eq!(did.done, ["services/books: added. Its first revision waits for a reviewer"]);
@@ -297,7 +299,7 @@ async fn apply_never_approves_and_never_sends_a_secret_it_was_not_given() {
     assert_eq!((&created["actor"], &created["detail"]["apply"]), (&json!("operator:bootstrap"), &json!(did.run)));
 
     // Asked again, nothing is sent a second time: what waits is not stacked.
-    let plan = files::plan_for(&at, dir.path(), false).await.unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
     assert_eq!((lines(&plan), plan.exit_code()), (vec![], 0), "{}", plan.text());
     let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
     assert!(did.done.is_empty(), "{did:?}");
@@ -305,14 +307,14 @@ async fn apply_never_approves_and_never_sends_a_secret_it_was_not_given() {
     // Another address for a live service is a revision for a reviewer, once. While it waits, the
     // plan says so and a second run sends no second revision.
     edit(dir.path(), "services/shop.yaml", &format!("base_url: {}", g.demo_url), &format!("base_url: {}/v2", g.demo_url));
-    let plan = files::plan_for(&at, dir.path(), false).await.unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
     assert_eq!(lines(&plan), ["change services/shop base_url Waits"]);
     let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
     assert_eq!(did.done, ["services/shop: a revision with the new address waits for a reviewer"]);
     let shop = |all: Value| all.as_array().unwrap().iter().find(|s| s["slug"] == "shop").unwrap().clone();
     let waiting = shop(g.api("GET", "/services", Value::Null).await.ok());
     assert_eq!((&waiting["live"]["base_url"], &waiting["pending"]["number"]), (&json!(g.demo_url), &json!(2)), "{waiting}");
-    let plan = files::plan_for(&at, dir.path(), false).await.unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
     assert_eq!((lines(&plan), plan.exit_code()), (vec!["change services/shop base_url Note".to_string()], 0), "{}", plan.text());
     assert!(plan.text().contains("Revision 2 already waits for a reviewer"), "{}", plan.text());
     let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
@@ -334,7 +336,7 @@ async fn apply_removes_only_when_told_twice_and_applies_only_the_plan_that_was_s
     let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
     assert_eq!((did.done.len(), did.refused), (0, None));
     // With --prune alone an agent is not removed: it needs the second word.
-    let plan = files::plan_for(&at, dir.path(), true).await.unwrap();
+    let plan = files::plan_for(&at, dir.path(), files::Allow { prune: true, ..allow() }).await.unwrap();
     assert_eq!(lines(&plan), ["remove agents/night  AtOnce"]);
     let did = files::apply(&mut at, dir.path(), files::Allow { prune: true, ..allow() }, None).await.unwrap();
     assert!(did.refused.as_deref().is_some_and(|w| w.contains("--allow-remove") && w.contains("agents/night")), "{did:?}");
@@ -357,5 +359,157 @@ async fn apply_removes_only_when_told_twice_and_applies_only_the_plan_that_was_s
     let did = files::apply(&mut at, dir.path(), both, Some(&saved)).await.unwrap();
     assert_eq!(did.done, ["agents/night: removed"], "{did:?}");
     assert_eq!(changes(&g).await[0], format!("consumer.delete {}", did.run));
-    assert_eq!(files::plan_for(&at, dir.path(), true).await.unwrap().exit_code(), 0);
+    assert_eq!(files::plan_for(&at, dir.path(), files::Allow { prune: true, ..allow() }).await.unwrap().exit_code(), 0);
+}
+
+#[tokio::test]
+async fn what_one_gateway_has_is_applied_to_an_empty_one_and_the_plan_says_what_is_left_out() {
+    let (a, b) = (start().await, start().await);
+    a.ready(json!({ "rate_per_minute": 30 })).await;
+    let dir = tempfile::tempdir().unwrap();
+    files::export(&files::Gateway::new(&a.url, ADMIN), dir.path()).await.unwrap();
+    // The export proposes a name for the secret. Here it is read from a variable that is set.
+    edit(dir.path(), "services/shop.yaml", "env:SHOP_SECRET", "env:CARGO_MANIFEST_DIR");
+
+    let mut at = files::Gateway::new(&b.url, ADMIN);
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    // A server that somebody may call is a new way in, and the plan marks it.
+    assert_eq!(lines(&plan), ["add services/shop  Waits", "add agents/bot  AtOnce", "add servers/ops  WIDENS AtOnce"], "{}", plan.text());
+    assert!(plan.text().contains("Its secret is read from env:CARGO_MANIFEST_DIR and stored"), "{}", plan.text());
+    let did = files::apply(&mut at, dir.path(), files::Allow { widening: true, ..allow() }, None).await.unwrap();
+    assert_eq!(did.done.len(), 3, "{did:?}");
+
+    // The second gateway has the setup. What the files cannot carry is left out, and the plan says it:
+    // the tools were reviewed at the first gateway and wait for a reviewer at this one, the agent has no key.
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!((lines(&plan), plan.exit_code()), (vec!["change services/shop definition.reviewed Note".to_string()], 0), "{}", plan.text());
+    let services = b.api("GET", "/services", Value::Null).await.ok();
+    assert!(services[0]["live"].is_null() && services[0]["pending"]["number"] == 1, "{services}");
+    let server = b.api("GET", "/servers", Value::Null).await.ok()[0].clone();
+    assert_eq!((&server["rate_per_minute"], &server["members"][0]["service_id"]), (&json!(30), &services[0]["id"]));
+    assert_eq!(b.api("GET", "/agents", Value::Null).await.ok()[0]["keys"], json!([]));
+    // Exported again from the second gateway, the files are the same but for what was reviewed there.
+    let again = tempfile::tempdir().unwrap();
+    files::export(&at, again.path()).await.unwrap();
+    for f in ["servers/ops.yaml", "agents/bot.yaml"] {
+        assert_eq!(read(dir.path(), f), read(again.path(), f), "{f}");
+    }
+}
+
+#[tokio::test]
+async fn apply_is_held_to_the_role_of_its_token_and_to_two_person_review() {
+    let g = common::start_with(&["--two-person-review"]).await;
+    // Under two-person review one person registers the API and another approves it.
+    let sam = g.operator("sam", &["publisher"]).await;
+    let shop = json!({ "slug": "shop", "name": "Shop", "source_url": format!("{}/openapi.json", g.demo_url),
+        "auth": { "type": "header", "name": "X-Api-Key" }, "secret": demo::API_KEY });
+    let v = g.api_as(&sam, "POST", "/services", shop).await.ok();
+    g.approve(v["revision"].as_str().unwrap()).await.ok();
+    g.api("POST", "/servers", json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": v["id"] }], "access": [] })).await.ok();
+    let dir = tempfile::tempdir().unwrap();
+    files::export(&files::Gateway::new(&g.url, ADMIN), dir.path()).await.unwrap();
+
+    // A publisher may change a service and may not change a server: exactly as by hand.
+    let publisher = g.operator("pia", &["publisher"]).await;
+    let mut at = files::Gateway::new(&g.url, &publisher);
+    edit(dir.path(), "services/shop.yaml", "name: Shop", "name: Shop, renamed");
+    edit(dir.path(), "servers/ops.yaml", "name: Ops", "name: Operations");
+    let e = format!("{:#}", files::apply(&mut at, dir.path(), allow(), None).await.expect_err("no role for servers"));
+    assert!(e.contains("403") && e.contains("servers/ops") && e.contains("services/shop: changed"), "{e}");
+    assert_eq!(g.api("GET", "/servers", Value::Null).await.ok()[0]["name"], "Ops");
+    assert_eq!(g.api("GET", "/services", Value::Null).await.ok()[0]["name"], "Shop, renamed");
+    edit(dir.path(), "servers/ops.yaml", "name: Operations", "name: Ops");
+
+    // Another way to sign in at a live service waits, and a secret is stored again only when asked.
+    let before = changes(&g).await;
+    let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
+    assert!(did.done.is_empty() && changes(&g).await == before, "{did:?}");
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert!(plan.text().contains("env:SHOP_SECRET is not read and nothing is sent"), "{}", plan.text());
+    edit(dir.path(), "services/shop.yaml", "env:SHOP_SECRET", "env:CARGO_MANIFEST_DIR");
+    let asked = files::Allow { set_secrets: true, ..allow() };
+    // Under two-person review the credential of a live service is not a publisher's to replace.
+    // The plan says so before, and the gateway refuses it exactly as by hand. The value is in neither.
+    let plan = files::plan_for(&at, dir.path(), asked).await.unwrap();
+    assert_eq!(lines(&plan), ["change services/shop secret AtOnce"], "{}", plan.text());
+    assert!(plan.text().contains("needs the admin role, which this token does not have"), "{}", plan.text());
+    let e = format!("{:#}", files::apply(&mut at, dir.path(), asked, None).await.expect_err("not a publisher's"));
+    assert!(e.contains("403") && e.contains("needs the admin role") && !e.contains(env!("CARGO_MANIFEST_DIR")), "{e}");
+    // An administrator's run stores it, and the record has the run and no value.
+    let mut admin = files::Gateway::new(&g.url, ADMIN);
+    let plan = files::plan_for(&admin, dir.path(), asked).await.unwrap();
+    assert!(!plan.text().contains("admin role") && !plan.text().contains(env!("CARGO_MANIFEST_DIR")), "{}", plan.text());
+    let did = files::apply(&mut admin, dir.path(), asked, None).await.unwrap();
+    assert_eq!(did.done, ["services/shop: how calls sign in was stored"]);
+    let stored = g.audit("limit=1000").await.into_iter().find(|r| r["action"] == "service.credential" && r["outcome"] == "ok").unwrap();
+    assert_eq!(stored["detail"]["apply"], json!(did.run), "{stored}");
+    assert!(!json!(g.audit("limit=1000").await).to_string().contains(env!("CARGO_MANIFEST_DIR")));
+
+    // The same definition at another address: read at once, and nothing waits because nothing differs.
+    edit(dir.path(), "services/shop.yaml", "env:CARGO_MANIFEST_DIR", "env:SHOP_SECRET");
+    edit(dir.path(), "services/shop.yaml", "/openapi.json", "/openapi.json?again=1");
+    let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
+    assert_eq!(did.done[1], "services/shop: the definition was read from its new address and holds what was reviewed", "{did:?}");
+    // Another address for the calls is a revision. It waits, and whoever applied it cannot approve it.
+    edit(dir.path(), "services/shop.yaml", &format!("base_url: {}", g.demo_url), &format!("base_url: {}/v2", g.demo_url));
+    let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
+    assert_eq!(did.done, ["services/shop: a revision with the new address waits for a reviewer"], "{did:?}");
+    let service = g.api("GET", "/services", Value::Null).await.ok()[0].clone();
+    let pending = service["pending"]["id"].as_str().unwrap_or_else(|| panic!("nothing waits: {service}"));
+    let r = g.api("GET", &format!("/revisions/{pending}"), Value::Null).await.ok();
+    let own = g.api_as(&publisher, "POST", &format!("/revisions/{pending}/approve"), json!({ "content_hash": r["content_hash"] })).await;
+    assert_eq!(own.status, 403, "{}", own.body);
+    assert!(!changes(&g).await.iter().any(|c| c.starts_with("revision.approve") && !c.ends_with('-')));
+}
+
+#[tokio::test]
+async fn a_definition_beside_the_files_is_the_source_and_a_change_of_it_becomes_a_revision() {
+    let g = start().await;
+    let mut at = files::Gateway::new(&g.url, ADMIN);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("services")).unwrap();
+    let document = g.http.get(format!("{}/openapi.json", g.demo_url)).send().await.unwrap().text().await.unwrap();
+    std::fs::write(dir.path().join("services/books.definition"), &document).unwrap();
+    let file = format!("slug: books\nname: Books\nkind: http\ndefinition:\n  file: books.definition\nbase_url: {}\n", g.demo_url);
+    std::fs::write(dir.path().join("services/books.yaml"), &file).unwrap();
+
+    // Added with the document that lies beside its file.
+    let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
+    assert_eq!(did.done, ["services/books: added. Its first revision waits for a reviewer"]);
+    let books = || async { g.api("GET", "/services", Value::Null).await.ok()[0].clone() };
+    let first = books().await;
+    assert!(first["pending"]["number"] == 1 && first["source_url"] == "", "{first}");
+    assert_eq!(files::plan_for(&at, dir.path(), allow()).await.unwrap().lines, vec![], "what waits holds exactly the document");
+    g.approve(first["pending"]["id"].as_str().unwrap()).await.ok();
+    assert_eq!(files::plan_for(&at, dir.path(), allow()).await.unwrap().lines, vec![]);
+
+    // The export names the file and what was reviewed of it, and cannot write the document: the gateway does not keep it.
+    let out = tempfile::tempdir().unwrap();
+    files::export(&at, out.path()).await.unwrap();
+    let exported = read(out.path(), "services/books.yaml");
+    assert!(exported.contains("file: books.definition") && exported.contains("reviewed: "), "{exported}");
+    assert!(!out.path().join("services/books.definition").exists());
+    let plan = files::plan_for(&at, out.path(), allow()).await.unwrap();
+    assert_eq!((lines(&plan), plan.exit_code()), (vec!["change services/books definition.file Note".to_string()], 0), "{}", plan.text());
+
+    // The document changes: the plan compares what it holds, and apply sends it as a revision that waits.
+    let changed = document.replacen("\"summary\":", "\"summary\": \"Changed in the repository\", \"x-was\":", 1);
+    assert_ne!(changed, document);
+    std::fs::write(dir.path().join("services/books.definition"), &changed).unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!(lines(&plan), ["change services/books definition.file Waits"], "{}", plan.text());
+    let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
+    assert_eq!(did.done, ["services/books: a revision with the definition beside the files waits for a reviewer"]);
+    let second = books().await;
+    assert_eq!((&second["live"]["number"], &second["pending"]["number"]), (&json!(1), &json!(2)), "{second}");
+    assert_eq!(files::plan_for(&at, dir.path(), allow()).await.unwrap().lines, vec![]);
+
+    // A name that leads out of the directory is not followed, and a document that cannot be used stops the plan.
+    std::fs::write(dir.path().join("services/books.yaml"), file.replace("file: books.definition", "file: ../../books.definition")).unwrap();
+    let e = files::plan_for(&at, dir.path(), allow()).await.expect_err("a path").to_string();
+    assert!(e.contains("not a path"), "{e}");
+    std::fs::write(dir.path().join("services/books.yaml"), &file).unwrap();
+    std::fs::write(dir.path().join("services/books.definition"), "not a definition").unwrap();
+    let e = files::plan_for(&at, dir.path(), allow()).await.expect_err("no definition").to_string();
+    assert!(e.contains("books.definition") && e.contains("cannot be used"), "{e}");
 }
