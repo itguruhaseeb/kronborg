@@ -302,7 +302,7 @@ impl Db {
         if db.sqlite {
             let _ = sqlx::query("ALTER TABLE sessions ADD COLUMN name TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
         } else {
-            db.prepare(&["ALTER TABLE sessions ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''"])
+            db.prepare(&["ALTER TABLE sessions ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''", "ALTER TABLE audit ADD COLUMN IF NOT EXISTS on_purpose TEXT NOT NULL"])
                 .await
                 .context("cannot prepare the database")?;
         }
