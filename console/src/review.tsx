@@ -63,6 +63,8 @@ function CredentialPanel({ r }: { r: Revision }) {
   const calls = <span className="mono">{hostOf(r.base_url)}</span>;
   let says: ReactNode;
   let warns: ReactNode = null;
+  // Said beside any other warning: the token address is another name for the machine of the API itself.
+  let sameMachine: ReactNode = null;
   const i = c.identity;
   if (i && i.mode === "token_exchange") {
     const to = c.tokens_sent_to;
@@ -98,6 +100,14 @@ function CredentialPanel({ r }: { r: Revision }) {
         <>
           The way to the token address is plain http. The gateway takes that only inside the networks it was opened for, and whoever can read
           that network can read every caller's sign-in token and the client secret.
+        </>
+      );
+    if (to?.same_machine)
+      sameMachine = (
+        <>
+          The token address leads to the same machine as the API: both reach <span className="mono">{to.same_machine.at}</span>. Every
+          caller's sign-in token is sent to the token address, and the API must never be given it. Approve only if what answers there is
+          your sign-in provider, and not the API under another name. The record of your approval will say that you were shown this.
         </>
       );
   } else if (i && i.mode === "user_connection") {
@@ -175,6 +185,11 @@ function CredentialPanel({ r }: { r: Revision }) {
       {warns && (
         <p className="notice bad" role="status">
           {warns}
+        </p>
+      )}
+      {sameMachine && (
+        <p className="notice bad" role="status">
+          {sameMachine}
         </p>
       )}
     </Panel>
@@ -416,7 +431,9 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
     });
   const decide = (what: "approve" | "reject") =>
     act.run(async () => {
-      await api("POST", `/revisions/${id}/${what}`, { note, content_hash: r.content_hash });
+      // An approval says that the warning about the token address was on the page it was given from.
+      const shown = what === "approve" && r.credential?.tokens_sent_to?.same_machine ? { same_machine_seen: true } : {};
+      await api("POST", `/revisions/${id}/${what}`, { note, content_hash: r.content_hash, ...shown });
       go(`/services/${r.service.id}`);
     });
   const on = r.effective.filter((e) => e.enabled);

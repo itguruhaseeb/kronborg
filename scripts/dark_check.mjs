@@ -54,15 +54,27 @@ async function own() {
     servers: [{ url: "http://127.0.0.1:9/" }],
     paths: { "/whoami": { get: { operationId: "whoami", summary: "Who am I", description: "Returns the person the API sees behind this call." } } },
   };
-  let [status, service] = await send("POST", "/services", { slug: "dark-check", name: "Orders, per person", owner: "Commerce team", spec: JSON.stringify(spec) });
-  if (status === 409) service = (await api("/services")).find((x) => x.slug === "dark-check") ?? {};
-  if (!service.id) return { pages: [], why: `the service could not be made (${status})` };
-  const identity = { mode: "token_exchange", token_url: "http://127.0.0.2:9/token", client_id: "kronborg-gateway", audience: "orders-api", scope: "orders" };
-  const [put, said] = await send("PUT", `/services/${service.id}/credential`, { identity, secret: "only-for-this-check" });
-  if (put >= 300) return { pages: [], why: `token exchange could not be set (${put}: ${said.error ?? ""})` };
-  const now = (await api(`/services/${service.id}`)) ?? {};
-  const revision = now.revision ?? service.revision;
-  return { pages: [["a service with token exchange", `services/${service.id}`], ...(revision ? [["its review", `revisions/${revision}`]] : [])] };
+  // Two services: one whose token address is another machine, and one whose token address is another name for the
+  // machine of the API itself, so that the warning about that is measured on the review and on the service's page.
+  const two = [
+    ["dark-check", "Orders, per person", "http://127.0.0.2:9/token", "a service with token exchange"],
+    ["dark-check-shared", "Orders, one entry point", "http://localhost:9/token", "a service whose token address leads to the API's own machine"],
+  ];
+  const pages = [];
+  for (const [slug, name, token_url, what] of two) {
+    let [status, service] = await send("POST", "/services", { slug, name, owner: "Commerce team", spec: JSON.stringify(spec) });
+    if (status === 409) service = (await api("/services")).find((x) => x.slug === slug) ?? {};
+    if (!service.id) return { pages, why: `the service ${slug} could not be made (${status})` };
+    const identity = { mode: "token_exchange", token_url, client_id: "kronborg-gateway", audience: "orders-api", scope: "orders" };
+    const [put, said] = await send("PUT", `/services/${service.id}/credential`, { identity, secret: "only-for-this-check" });
+    if (put >= 300) return { pages, why: `token exchange could not be set on ${slug} (${put}: ${said.error ?? ""})` };
+    const now = (await api(`/services/${service.id}`)) ?? {};
+    const revision = now.revision ?? service.revision;
+    if (slug === "dark-check-shared" && !now.tokens_sent_to?.same_machine)
+      return { pages, why: "the gateway did not find that localhost and 127.0.0.1 are one machine, so the warning about it is not measured" };
+    pages.push([what, `services/${service.id}`], ...(revision ? [[`the review of ${what}`, `revisions/${revision}`]] : []));
+  }
+  return { pages };
 }
 
 /** The pages that the menu names. */
@@ -378,7 +390,7 @@ for (const p of lines) {
 for (const p of problems) console.log(`FAIL ${p}`);
 const left = Object.entries(skipped).filter(([, n]) => n > 0).map(([why, n]) => `${n} ${why}`).join(", ");
 console.log(`\n${views} page views in light and dark at ${WIDTHS.join(" and ")} px, ${measured} texts and outlines measured${left ? `; left out: ${left}` : ""}.`);
-console.log(`Of these, ${dialogs} are dialogs and ${unfolded} are pages with a question unfolded on them. ${mine.pages.length ? "A service with token exchange and its review are among the pages." : `No service with token exchange was measured: ${mine.why}.`}`);
+console.log(`Of these, ${dialogs} are dialogs and ${unfolded} are pages with a question unfolded on them. ${mine.pages.length ? "A service with token exchange and its review are among the pages." : "No service with token exchange was measured."}${mine.why ? ` Left out: ${mine.why}.` : mine.pages.length ? " So are a service whose token address leads to the API's own machine and its review, with the warning about that." : ""}`);
 if (unopened.size) console.log(`Buttons not pressed, because they may act at once: ${[...unopened].sort().join(", ")}.`);
 console.log(`Pictures and the two sheets are in ${out}/ (sheet-390.png, sheet-1440.png).`);
 if (lines.length || problems.length) {

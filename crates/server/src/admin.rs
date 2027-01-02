@@ -432,6 +432,13 @@ async fn get_service(State(app): State<App>, _op: Operator, Path(id): Path<Strin
     let seen = credential_seen(&app, &s).await?;
     let mut v = summary(&app, &s, &watch, &revisions, seen.stored.as_ref().map(|(o, _)| o));
     v["credential_changed"] = credential_change(seen.noted.as_ref(), seen.stored.as_ref());
+    // Where callers' sign-in tokens go, as the review says it, for the API that is called now. A name
+    // can come to lead to the API's own machine after the review, and then this page says so.
+    if let Some(r) = revisions.iter().find(|r| r.status == Status::Live).or(revisions.first())
+        && let Some(to) = tokens_sent_to(&app, &seen, &r.base_url).await
+    {
+        v["tokens_sent_to"] = to;
+    }
     v["revisions"] = revisions
         .iter()
         .map(|r| {
@@ -765,11 +772,33 @@ fn credential_view(seen: &CredentialSeen, r: &Revision, reader: &str) -> Value {
 /// Where every caller's sign-in token is sent, for a service that exchanges it: the address, whether
 /// the issuer publishes it or an operator wrote it, and whether the way there is encrypted. A
 /// reviewer approves this address with everything else, so it is shown in words beside it.
-async fn tokens_sent_to(app: &App, seen: &CredentialSeen) -> Option<Value> {
+///
+/// `api` is the address of the API that the tokens are exchanged for. Where the token address leads
+/// to the same machine under another name, `same_machine` says so: see `same_machine`.
+async fn tokens_sent_to(app: &App, seen: &CredentialSeen, api: &str) -> Option<Value> {
     let Some(UpstreamIdentity::Known(PerCaller::TokenExchange { token_url, issuer, .. })) = &seen.identity else { return None };
     let address = crate::upstream::token_address(app, token_url, issuer).await.ok();
     let encrypted = address.as_deref().map(|a| a.starts_with("https://"));
-    Some(json!({ "address": address, "published": token_url.is_empty(), "encrypted": encrypted }))
+    let mut v = json!({ "address": address, "published": token_url.is_empty(), "encrypted": encrypted });
+    if let Some(same) = same_machine(app, seen.identity.as_ref(), api).await {
+        v["same_machine"] = same;
+    }
+    Some(v)
+}
+
+/// Whether the token address of a service that exchanges its callers' sign-in leads to the same
+/// machine as its API: the API's origin, and the address and port that both reach.
+///
+/// The API's own address is refused as token address, in every spelling. Another name that leads
+/// to the same listener is not, because a sign-in provider and an API behind one entry point are
+/// common. A reviewer is warned instead, and an approval says that the warning was read. Names are
+/// looked up when this is asked, so it can become true after a service went live: the service's
+/// page asks too.
+async fn same_machine(app: &App, identity: Option<&UpstreamIdentity>, api: &str) -> Option<Value> {
+    let Some(UpstreamIdentity::Known(PerCaller::TokenExchange { token_url, issuer, .. })) = identity else { return None };
+    let address = crate::upstream::token_address(app, token_url, issuer).await.ok()?;
+    let at = crate::egress::same_machine(&address, api).await?;
+    Some(json!({ "api": origin(api).unwrap_or_else(|| api.to_string()), "at": at }))
 }
 
 /// Whether `operator` made the last change of the credential as it is now.
@@ -958,6 +987,10 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         detail["identity"] = json!(identity);
         detail["identity_before"] = json!(s.identity);
     }
+    // On a live service nobody reviews this change, so the record of the change is where it is said.
+    if let Some(same) = same_machine(&app, identity.as_ref(), &target.base_url).await {
+        detail["token_address_same_machine"] = same;
+    }
     log(&app, &op, "service.credential", &s.slug, detail).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1140,7 +1173,7 @@ async fn get_revision(State(app): State<App>, op: Operator, Path(id): Path<Strin
     let watch = app.db.watch(&s.id).await?;
     let seen = credential_seen(&app, &s).await?;
     let mut v = revision_view(&r, &s.slug, &seen, &op.label);
-    if let Some(to) = tokens_sent_to(&app, &seen).await {
+    if let Some(to) = tokens_sent_to(&app, &seen, &r.base_url).await {
         v["credential"]["tokens_sent_to"] = to;
     }
     v["service"] = json!({ "id": s.id, "slug": s.slug, "name": s.name, "kind": s.kind, "source_set_by": watch.chosen(&s) });
@@ -1209,7 +1242,7 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
     log(&app, &op, "revision.edit", &s.slug, json!({ "revision": r.number, "overrides": r.overrides })).await?;
     let seen = credential_seen(&app, &s).await?;
     let mut v = revision_view(&r, &s.slug, &seen, &op.label);
-    if let Some(to) = tokens_sent_to(&app, &seen).await {
+    if let Some(to) = tokens_sent_to(&app, &seen, &r.base_url).await {
         v["credential"]["tokens_sent_to"] = to;
     }
     Ok(Json(v))
@@ -1223,6 +1256,10 @@ struct Decision {
     /// The `content_hash` of what was reviewed.
     #[serde(default)]
     content_hash: String,
+    /// That the warning was read which says that the token address leads to the API's own machine.
+    /// An approval of a revision that has this warning is taken only with it.
+    #[serde(default)]
+    same_machine_seen: bool,
 }
 
 async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<Decision>) -> Api {
@@ -1240,6 +1277,16 @@ async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, J
     }
     if credential != seen.hash() {
         return Err(conflict(CREDENTIAL_CHANGED));
+    }
+    // Asked now, because a name can lead somewhere else than when the page was opened. Whoever
+    // approves has read the warning, or is sent back to read it.
+    let same_machine = same_machine(&app, seen.identity.as_ref(), &r.base_url).await;
+    if same_machine.is_some() && !b.same_machine_seen {
+        return Err(conflict(
+            "The token address of this service leads to the same machine as its API, and this approval does not say that the \
+             warning about it was read. Open the review again and read what it says under Credential. An approval through \
+             the API says that it was read with same_machine_seen set to true.",
+        ));
     }
     // A revision that the gateway of 0.1.0 raised names nobody. Whoever chose its source still may not approve it.
     let unnamed = r.created_by == registry::GATEWAY && r.contributors.is_empty();
@@ -1287,6 +1334,11 @@ async fn approve(State(app): State<App>, op: Operator, Path(id): Path<String>, J
     app.refresh().await?;
     let mut detail = json!({ "revision": r.number, "catalog": r.catalog_hash, "content": r.content_hash(), "note": r.note,
                 "credential": { "version": seen.version, "type": json!(seen.auth)["type"], "origin": seen.stored.as_ref().map(|(o, _)| o) } });
+    if let Some(mut same) = same_machine {
+        // The approver was shown that both addresses lead to one machine, and approved knowing it.
+        same["warning_shown"] = json!(true);
+        detail["credential"]["token_address_same_machine"] = same;
+    }
     // An earlier decision against a change at the source that holds for this revision too, because it is
     // the same as the one before. It stays that person's decision, and the record says that it was taken over.
     if let Some(k) = app.db.watch(&s.id).await?.kept_over.filter(|k| k.carried_to.as_deref() == Some(r.id.as_str())) {

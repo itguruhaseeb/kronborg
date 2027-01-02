@@ -157,8 +157,20 @@ export interface Service {
   credential_origin: string | null;
   /** The last change of the credential. Nobody is named where 0.1.0 stored it. */
   credential_changed?: { by: string | null; at: string; stored: boolean } | null;
+  /** Where callers' sign-in tokens go, for a service that exchanges them, as it is for the API called now. */
+  tokens_sent_to?: TokensSentTo;
   breaker: string;
   revisions?: RevisionRow[];
+}
+/**
+ * Where every caller's sign-in token is sent. `same_machine` is there only where the token address leads to the
+ * same machine as the API under another name: the API's origin, and the address and port that both reach.
+ */
+export interface TokensSentTo {
+  address: string | null;
+  published: boolean;
+  encrypted: boolean | null;
+  same_machine?: { api: string; at: string };
 }
 export interface RevisionRow {
   id: string;
@@ -217,7 +229,7 @@ export interface Revision extends Omit<RevisionRow, "tools"> {
      * issuer publishes (none is written), and whether the way there is encrypted. The address is null while the
      * issuer's metadata cannot be read.
      */
-    tokens_sent_to?: { address: string | null; published: boolean; encrypted: boolean | null };
+    tokens_sent_to?: TokensSentTo;
     /** The host the secret is bound to. */
     origin: string | null;
     /** Who last stored or removed it. Nobody is named where 0.1 did. */
