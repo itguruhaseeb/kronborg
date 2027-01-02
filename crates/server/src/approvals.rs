@@ -181,10 +181,18 @@ pub fn effect_text(tool: &Exposed) -> (Option<&'static str>, String) {
 }
 
 /// Whose word a reviewer's declaration is. Wherever one is shown, this goes with it.
-pub fn declared_by(by: &str) -> String {
-    // The name without the word that says how the person signed in, as the console shows names.
-    let name = by.strip_prefix("operator:").or(by.strip_prefix("user:")).unwrap_or(by);
-    format!("Declared by the reviewer, not by the vendor: {}.", crate::show::label(name))
+pub fn declared_by(by: &str, name: Option<&str>) -> String {
+    format!("Declared by the reviewer, not by the vendor: {}.", reviewer(by, name))
+}
+
+/// The reviewer for display: the name they signed in with and, beside it, what the gateway knows
+/// them by, without the word that says how they signed in. Where no name is known, that alone.
+pub fn reviewer(by: &str, name: Option<&str>) -> String {
+    let known_by = crate::show::label(by.strip_prefix("operator:").or(by.strip_prefix("user:")).unwrap_or(by));
+    match name.map(crate::show::label).filter(|n| !n.trim().is_empty() && *n != known_by) {
+        Some(name) => format!("{name} ({known_by})"),
+        None => known_by,
+    }
 }
 
 /// The same for a tool of an upstream MCP server, where a reviewer at the gateway declared it.
@@ -209,7 +217,7 @@ fn declared_text(tool: &Exposed, d: &kronborg_compiler::Declared) -> (Option<&'s
             "The tool named as its undo is not within reach on this server, so treat it as something that cannot be undone.".to_string(),
         ),
     };
-    (Some(class.as_str()), format!("{text} {}", declared_by(&d.by)))
+    (Some(class.as_str()), format!("{text} {}", declared_by(&d.by, d.name.as_deref())))
 }
 
 /// A call that may run: an approver said yes to exactly this call, and that yes is now used up.

@@ -103,6 +103,12 @@ pub struct Declared {
     pub class: Class,
     /// The reviewer, as the gateway names them.
     pub by: String,
+    /// What the reviewer's sign-in called them, where it said. For display beside `by`, and nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The definition of the tool named as the undo, as the reviewer saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

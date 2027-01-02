@@ -264,6 +264,8 @@ export interface ReviewerDeclared {
   within?: string | null;
   within_spoken?: string | null;
   by: string;
+  /** The reviewer for display: the name they signed in with, and what the gateway knows them by. */
+  reviewer: string;
   at: string;
 }
 /** What the API definition declares a tool does. It is published to agents only while it is in force. */

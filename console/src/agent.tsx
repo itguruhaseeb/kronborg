@@ -312,7 +312,7 @@ export function AgentPage({ id, me, query = "" }: { id: string; me: Me; query?: 
                     <td>
                       <RiskBadge risk={t.risk} />
                     </td>
-                    <td>{t.effect && t.effect !== "read" ? <Badge tone={t.effect === "irreversible" ? "bad" : "warn"}>{t.effect}</Badge> : (t.effect ?? "not declared")}{t.effect_declared_by && <small> by the reviewer, not by the vendor: {who(t.effect_declared_by)}</small>}</td>
+                    <td>{t.effect && t.effect !== "read" ? <Badge tone={t.effect === "irreversible" ? "bad" : "warn"}>{t.effect}</Badge> : (t.effect ?? "not declared")}{t.effect_declared_by && <small> by the reviewer, not by the vendor: {t.effect_declared_by}</small>}</td>
                     <td>{t.asks_first ? ASKS[s.asks] : "Nothing"}</td>
                   </tr>
                 ))}

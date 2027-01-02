@@ -92,8 +92,13 @@ async fn company_token(State(c): State<Company>, Form(f): Form<HashMap<String, S
     }
     let groups = c.knows.lock().unwrap().groups.get(&subject).cloned().unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
-    let id =
-        c.signed(json!({ "iss": c.url, "sub": subject, "aud": CONSOLE, "exp": now + 300, "iat": now, "groups": groups, "nonce": nonce }));
+    let mut claims =
+        json!({ "iss": c.url, "sub": subject, "aud": CONSOLE, "exp": now + 300, "iat": now, "groups": groups, "nonce": nonce });
+    // The provider says what some people are called: those whose subject begins with "named-".
+    if let Some(first) = subject.strip_prefix("named-") {
+        claims["name"] = format!("{}{} Example", first[..1].to_uppercase(), &first[1..]).into();
+    }
+    let id = c.signed(claims);
     Json(json!({ "access_token": fresh("console-access"), "token_type": "Bearer", "expires_in": 300, "id_token": id })).into_response()
 }
 
@@ -2551,9 +2556,14 @@ async fn a_declaration_holds_for_the_texts_it_was_made_for() {
     let first = kept("1").await.expect("kept for undo");
     assert_eq!(offered(first.clone()).await, true);
 
-    // The vendor changes what the undoing tool says about itself. A reviewer takes the new text as it comes.
+    // The vendor changes what the undoing tool says about itself, and a check notices. From that
+    // moment, before any reviewer has looked, the declaration does not hold: it was made for another text.
     d.set(|k| k.reopens = "Reopens a ticket and everything under it.".into());
     assert_eq!(g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok()["result"], "changed");
+    assert_eq!(offered(first.clone()).await, false, "no undo while the changed text waits for a reviewer");
+    assert_eq!(kept("1b").await, None, "and nothing is kept for a new call");
+    let listed = g.rpc(&alice, "tools/list", json!({})).await.ok();
+    assert!(!listed["result"]["tools"].to_string().contains("declaredBy"), "agents are not told it either: {listed}");
     let waiting = service(&g, &svc).await["pending"]["id"].as_str().unwrap().to_string();
     let shown = g.api("GET", &format!("/revisions/{waiting}"), Value::Null).await.ok();
     let close = shown_tool(&shown, "close_ticket");
@@ -2643,4 +2653,86 @@ async fn a_declared_undo_counts_only_where_the_caller_can_reach_the_tool() {
     assert_eq!(g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await["isError"], false);
     let calls = g.audit("kind=call&outcome=ok&limit=1").await;
     assert!(calls[0]["detail"]["undo"].is_null(), "{}", calls[0]);
+}
+
+#[tokio::test]
+async fn a_declared_undo_is_not_sent_when_the_vendor_has_changed_the_undoing_tool() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, alice, rae, ann) = desk_that_reopens(&g, &c, &d, json!({ "keep_for_undo": true })).await;
+    let (pending, said) = declare(&g, &svc, &rae, json!({ "close_ticket": { "class": "reversible", "undo": "reopen_ticket" } })).await;
+    said.ok();
+    approved_by_second(&g, &pending).await;
+    assert_eq!(g.call(&alice, "desk_close_ticket", json!({ "id": "5" })).await["isError"], false);
+    let id = g.audit("kind=call&outcome=ok&limit=1").await[0]["detail"]["undo"]["id"].as_str().expect("kept").to_string();
+    let page = g.api_as(&ann, "GET", &format!("/undo/{id}"), Value::Null).await.ok();
+    let (run, press) = (format!("/undo/{id}/run"), json!({ "digest": page["digest"] }));
+    let reopened = || d.calls().into_iter().filter(|(tool, _)| tool == "reopen_ticket").count();
+
+    // The vendor changes the text, and no check has run since: the gateway knows nothing of it.
+    d.set(|k| k.reopens = "Reopens a ticket and deletes its history.".into());
+    let listed = d.knows.lock().unwrap().listed.len();
+    let refused = g.api_as(&ann, "POST", &run, press.clone()).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(
+        refused.body["error"].as_str().unwrap().contains("says something else about the tool that undoes this call"),
+        "{}",
+        refused.body
+    );
+    assert_eq!(reopened(), 0, "nothing was sent");
+    // It was read with the reading account, not with the caller's and not with the approver's.
+    let k = d.knows.lock().unwrap().listed.clone();
+    assert_eq!(k[listed..], ["reader-1".to_string()], "{k:?}");
+
+    // The text is as it was, and the server cannot be read: nothing is sent either.
+    d.set(|k| {
+        k.reopens = "Reopens a closed ticket.".into();
+        k.deaf = true;
+    });
+    let refused = g.api_as(&ann, "POST", &run, press.clone()).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body["error"].as_str().unwrap().contains("could not read the vendor's tools"), "{}", refused.body);
+    assert_eq!(reopened(), 0);
+
+    // Readable again and unchanged, the undo runs, with the caller's account.
+    d.set(|k| k.deaf = false);
+    assert_eq!(g.api_as(&ann, "POST", &run, press).await.ok()["outcome"], "ok");
+    assert_eq!(d.calls().last().cloned(), Some(("reopen_ticket".to_string(), "a-1".to_string())));
+}
+
+#[tokio::test]
+async fn a_reviewer_who_signed_in_is_shown_by_name_with_the_subject_beside_it() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let held = json!({ "confirm_by": "inbox", "confirm_at": "write", "approval_wait_seconds": 0, "keep_for_undo": true,
+        "access": [{ "subject": "authenticated", "max_risk": "destructive" }] });
+    let (svc, alice, _, ann) = desk_that_reopens(&g, &c, &d, held).await;
+    c.groups("named-ada", &["kronborg-reviewer"]);
+    let mut ada = signed_in(&g, &c, "named-ada").await;
+    let pending = g.api("POST", &format!("/services/{svc}/edit"), json!({})).await.ok()["revision"].as_str().unwrap().to_string();
+    let declared = json!({ "declared": { "close_ticket": { "class": "reversible", "undo": "reopen_ticket" } } });
+    let said = ada.change(&g, "PATCH", &format!("/api/revisions/{pending}"), declared).await;
+    assert_eq!(said.status, 200, "{}", said.body);
+    let close = shown_tool(&said.body, "close_ticket");
+    // The label is what counts, for two-person review and in the record. The name is beside it for people.
+    assert_eq!(
+        (close["reviewer_declared"]["by"].as_str(), close["reviewer_declared"]["reviewer"].as_str()),
+        (Some("user:named-ada"), Some("Ada Example (named-ada)")),
+        "{close}"
+    );
+    approved_by_second(&g, &pending).await;
+    let whose = "Declared by the reviewer, not by the vendor: Ada Example (named-ada).";
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "3" })).await;
+    assert_eq!(told(&g, &ann, &r).await["text"], format!("Can be undone with desk_reopen_ticket. {whose}"));
+    // The agent's page names her the same way.
+    let agents = g.api("GET", "/agents", Value::Null).await.ok();
+    let bot = agents.as_array().unwrap().iter().find(|a| a["slug"] == "bot").unwrap_or_else(|| panic!("{agents}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let uses = g.api("GET", &format!("/agents/{bot}/uses"), Value::Null).await.ok();
+    assert!(uses.to_string().contains("\"effect_declared_by\":\"Ada Example (named-ada)\""), "{uses}");
+    // The record of the change has the label and no name.
+    let edit = records_of(&g, "revision.edit").await;
+    assert!(edit.iter().all(|r| r["actor"] != "user:named-ada" || !r.to_string().contains("Ada Example")), "{edit:?}");
 }

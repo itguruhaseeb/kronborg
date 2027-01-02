@@ -66,6 +66,8 @@ struct Kept {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declared_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    declared_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     run: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trace: Option<String>,
@@ -200,6 +202,7 @@ pub async fn keep(
         by: kind(by).into(),
         within,
         declared_by: tool.tool.declared.as_ref().map(|d| d.by.clone()),
+        declared_name: tool.tool.declared.as_ref().and_then(|d| d.name.clone()),
         run: run.filter(|(by, _)| *by == "run").map(|(_, id)| id.to_string()),
         trace: run.filter(|(by, _)| *by == "trace").map(|(_, id)| id.to_string()),
         argument_names: args.keys().cloned().collect(),
@@ -494,7 +497,7 @@ async fn view(app: &App, row: &UndoRow, whole: bool) -> Result<Value, ApiError> 
         "server": doc.server, "service": doc.service, "tool": doc.tool, "title": show::label(&doc.title),
         "run": doc.run, "trace": doc.trace, "argument_names": doc.argument_names,
         "undo": { "tool": doc.undo_tool, "by": doc.by, "within": doc.within.as_deref().map(effect::spoken),
-                  "declared_by": doc.declared_by.as_deref().map(crate::approvals::declared_by) },
+                  "declared_by": doc.declared_by.as_deref().map(|by| crate::approvals::declared_by(by, doc.declared_name.as_deref())) },
         "last": doc.last, "tries": doc.tries, "offered": false,
     });
     let why_not = match st {
@@ -605,6 +608,28 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
         _ => return Err(conflict("The arguments of this call were erased, so it cannot be undone from here any more.")),
     }
     let (server, undo) = standing_now(&app, &row, &doc).await.map_err(|why| conflict(&why))?;
+    // A reviewer's declaration was made for one text of the undo tool. A vendor can change that text
+    // at any moment, so it is read again now, as the gateway reads the tools for a check, before
+    // anything is sent. Where it cannot be read, nothing is sent either.
+    if let Some(seen) = server.tools.get(&doc.tool).and_then(|t| t.tool.declared.as_ref()).and_then(|d| d.undo_hash.clone()) {
+        let service = &undo.service;
+        match crate::registry::fetch(&app, &service.service, &service.base_url).await {
+            Ok(read) if read.catalog.tools.iter().any(|t| t.name == undo.tool.name && t.hash == seen) => {}
+            Ok(_) => {
+                return Err(conflict(
+                    "The vendor's server now says something else about the tool that undoes this call than it did when the reviewer declared it. \
+                     Nothing was sent. A reviewer has to look at the new text and declare the undo again.",
+                ));
+            }
+            Err(e) => {
+                tracing::warn!(service = %service.service.slug, error = %e, "cannot read an MCP server's tools before a declared undo");
+                return Err(conflict(
+                    "The gateway could not read the vendor's tools just now, so it cannot tell whether the tool that undoes this call is still \
+                     the one the reviewer declared. Nothing was sent. Try again in a moment.",
+                ));
+            }
+        }
+    }
     let Some(original) = open(&app, &row) else { return Err(conflict("The kept arguments of this call cannot be read.")) };
     let (mut filled, missing, available) = fill(&original, &undo.tool.input_schema);
     if binding(&app, &row.id, &undo, &filled) != b.digest {

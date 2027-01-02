@@ -263,7 +263,6 @@ const rank = { read: 0, write: 1, destructive: 2 } as const;
 const claim = (d: Declared | null | undefined, risk: Risk) => !!d && !d.in_force && rank[d.risk] < rank[risk];
 /** A declared preview that no reviewer has accepted. It would let one form of the call skip the confirmation. */
 const previewClaim = (d: Declared | null | undefined) => !!d && !!d.preview && !d.preview_accepted;
-const who = (label: string) => label.replace(/^(operator|user):/, "");
 const classWords: Record<EffectClass, string> = {
   read: "Changes nothing",
   reversible: "Can be undone",
@@ -274,7 +273,7 @@ const classWords: Record<EffectClass, string> = {
 function said(d: ReviewerDeclared, names: Map<string, string>) {
   const undoes = d.undo ? ` with ${names.get(d.undo) ?? d.undo}${d.within_spoken ? ` for ${d.within_spoken}` : ""}` : "";
   const elsewhere = !d.undo && (d.class === "reversible" || d.class === "compensable") ? ", but not through the gateway" : "";
-  return `${classWords[d.class]}${undoes}${elsewhere}. Declared by the reviewer, not by the vendor: ${who(d.by)}.`;
+  return `${classWords[d.class]}${undoes}${elsewhere}. Declared by the reviewer, not by the vendor: ${d.reviewer}.`;
 }
 
 /**

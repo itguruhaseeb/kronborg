@@ -499,6 +499,9 @@ pub struct Declaration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub within: Option<String>,
     pub by: String,
+    /// What the reviewer's sign-in called them, where it said. Shown beside `by`; nothing is decided by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_name: Option<String>,
     pub at: String,
     pub tool_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -671,14 +674,23 @@ impl Revision {
 
     /// The tool as agents see it, with overrides applied.
     pub fn effective(&self, t: &Tool) -> Tool {
+        self.effective_while(t, &std::collections::HashSet::new())
+    }
+
+    /// The same while the source is known to say something else about the tools in `differing`: a
+    /// check found their text changed, or found them gone, and no reviewer has decided yet. A
+    /// reviewer's declaration for such a tool, or one that names such a tool as the undo, was made
+    /// for a text that the vendor no longer serves, so it does not hold in the meantime.
+    pub fn effective_while(&self, t: &Tool, differing: &std::collections::HashSet<String>) -> Tool {
         let mut t = t.clone();
         let o = self.overrides.get(&t.name);
         let mut changed = o.is_some();
         // Only the revision says what a reviewer declared, never the stored definition.
         t.declared = None;
-        if let Some(d) = self.declaration(&t.name) {
+        let holds = |d: &&Declaration| !differing.contains(&t.name) && d.undo.as_ref().is_none_or(|u| !differing.contains(u));
+        if let Some(d) = self.declaration(&t.name).filter(holds) {
             t.effect = d.effect(t.idempotent);
-            t.declared = Some(Declared { class: d.class, by: d.by.clone() });
+            t.declared = Some(Declared { class: d.class, by: d.by.clone(), name: d.by_name.clone(), undo_hash: d.undo_hash.clone() });
             // The declaration sets the risk as an accepted declaration of the API would, with one
             // exception: a tool rated destructive stays that, so that "changes nothing" from a
             // reviewer never takes the person's yes away from a tool the vendor marks destructive.
