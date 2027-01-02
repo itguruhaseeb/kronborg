@@ -277,6 +277,11 @@ pub struct SignInChange {
     pub at: String,
     /// Names exactly this change, so that a decision is about it and no other.
     pub mark: String,
+    /// The setting the service had when this was stored, as `setting_mark` names it. Whoever
+    /// decides sees what the service holds beside what it would hold, and that is only true
+    /// over this setting. Empty where a change was stored before this was kept: it fits nothing.
+    #[serde(default)]
+    pub against: String,
 }
 
 impl SignInChange {
@@ -284,6 +289,24 @@ impl SignInChange {
     pub fn shown(&self) -> serde_json::Value {
         serde_json::json!({ "identity": self.identity, "by": self.by, "at": self.at, "mark": self.mark })
     }
+
+    /// Whether the service still has the setting that this was stored against. If somebody
+    /// replaced it since, or an older version wrote the service during a way back and dropped
+    /// it, this change would go in effect over a setting that nobody saw beside it. So it
+    /// cannot be put in effect any more.
+    pub fn fits(&self, s: &Service) -> bool {
+        self.against == setting_mark(&s.auth, s.identity.as_ref())
+    }
+}
+
+/// Names how a service's calls reach its API: how a shared credential is sent, and the setting
+/// for each caller's own identity. Not the secret: a new secret alone is no other setting.
+///
+/// It is compared only with a mark that a gateway took before. A version that writes a setting
+/// in another way names it otherwise, and a change that waited is then one that fits no more,
+/// which is the careful side.
+pub fn setting_mark(auth: &UpstreamAuth, identity: Option<&UpstreamIdentity>) -> String {
+    crate::crypto::token_hash(&kronborg_compiler::canonical(&serde_json::json!([auth, identity])))
 }
 
 /// A sign-in for the reading account of an upstream MCP server, from the moment the browser came
