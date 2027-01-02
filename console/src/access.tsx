@@ -155,7 +155,7 @@ export function Audit({ search = "" }: { search?: string }) {
           {report.ok
             ? `Intact. ${num(report.records)} records in ${report.chains.length} ${report.chains.length === 1 ? "chain" : "chains"} match their signatures.` +
               (report.removed && removedThrough
-                ? ` ${num(report.removed)} older records were removed for their age, the last of them from ${new Date(removedThrough).toLocaleString()}, and the chains were checked from the signed checkpoints left in their place.`
+                ? ` ${num(report.removed)} older records were removed for their age, the last of them from ${new Date(removedThrough).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })}, and the chains were checked from the signed checkpoints left in their place.`
                 : "")
             : `Tampering or loss detected: ${report.chains.filter((c) => c.problem).map((c) => c.problem).join("; ")}.`}
         </p>
