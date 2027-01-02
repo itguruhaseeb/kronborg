@@ -123,7 +123,8 @@ jobs:
       # the last released chart with its image on a database of its own, then this chart with the image
       # built above over it, then back. The end-to-end test runs at each of the three, by the version
       # that serves, and it reads the whole audit log for its signatures. After the way back the
-      # released version serves a database that this version has created its tables and records in.
+      # released version serves a database that this version has created its tables and records in, and
+      # that holds a service only this version could make (deploy/helm/ci/newer.py).
       - name: The released version is installed, upgraded to this one and rolled back
         run: |
           set -euo pipefail
@@ -162,14 +163,19 @@ jobs:
           echo "::endgroup::"
 
           echo "::group::Upgraded to this version"
-          helm upgrade kronborg deploy/helm/kronborg -f deploy/helm/ci/values.yaml --wait --timeout 180s
+          # An issuer is trusted from here on, as a setting that the release did not have: without one this
+          # version does not take the setting that newer.py stores. Nothing signs in there.
+          helm upgrade kronborg deploy/helm/kronborg -f deploy/helm/ci/values.yaml --set 'oidc.issuers={https://sign-in.invalid/realms/ci}' --wait --timeout 180s
           serves kronborg:ci
           e2e .
+          # The test above leaves only what the release also knows. This leaves a service that it does not.
+          deploy/helm/ci/newer.py make --url http://127.0.0.1:8080 --token "$TOKEN" --api http://demo-api:9100 --token-url http://postgres:5432/token
           echo "::endgroup::"
 
           echo "::group::Rolled back to the released version"
           helm rollback kronborg 1 --wait --timeout 180s
           serves "$released"
+          deploy/helm/ci/newer.py check --url http://127.0.0.1:8080 --token "$TOKEN"
           e2e "$RUNNER_TEMP/was"
           echo "::endgroup::"
       - name: What the cluster says, when that failed
