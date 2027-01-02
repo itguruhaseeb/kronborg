@@ -842,11 +842,12 @@ pub async fn background(app: App) {
         n += 1;
         let now = chrono::Utc::now().timestamp();
         app.record_refused(now).await;
-        // The calls this replica has at upstreams, for an operator who stops an agent on another one.
-        let mine = app.at_upstreams();
-        if !mine.is_empty() || reported {
-            let _ = app.db.report(&app.replica, now, &json!({ "at_upstream": mine }).to_string()).await;
-            reported = !mine.is_empty();
+        // The calls this replica has at upstreams, for an operator who stops an agent or a service on another one.
+        let (mine, services) = (app.at_upstreams(), app.at_services());
+        let any = !mine.is_empty() || !services.is_empty();
+        if any || reported {
+            let _ = app.db.report(&app.replica, now, &json!({ "at_upstream": mine, "at_service": services }).to_string()).await;
+            reported = any;
         }
         // Requests that nobody decided in time are ended, by whichever replica gets to them first.
         if n.is_multiple_of(5) {
@@ -886,11 +887,17 @@ pub async fn background(app: App) {
     }
 }
 
-async fn check_all(app: App) {
+pub async fn check_all(app: App) {
     let Ok(services) = app.db.list::<Service>(Table::Services).await else { return };
     for s in services.iter().filter(|s| s.kind == ServiceKind::Mcp || !s.source_url.is_empty()) {
         if app.shutdown.is_cancelled() {
             return;
+        }
+        // A service is stopped because its API or its credential is in doubt. A check can carry
+        // the stored credential, or the reading account's token, to that API, so the gateway
+        // makes none on its own while the stop holds. A person who asks for a check gets one.
+        if app.service_stopped(&s.id) {
+            continue;
         }
         if let Err(e) = check_drift(&app, s, None).await {
             tracing::warn!(service = %s.slug, error = %e, "drift check failed");

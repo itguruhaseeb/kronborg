@@ -161,6 +161,8 @@ legend { margin-bottom: 0.4rem; }
 /* A name that came from elsewhere, such as an account at a vendor, can be one long word: an e-mail address. In running text it breaks where the line ends. A table chooses its own form. */
 p bdi, .notice bdi { overflow-wrap: anywhere; }
 .panel > .notice { margin: 0.8rem 1rem 0; }
+/* A notice that a panel ends with keeps its distance from the panel's edge. */
+.panel > .notice:last-child { margin-bottom: 1rem; }
 .empty { padding: 3rem 1.5rem; border: 1px dashed var(--edge); border-radius: 10px; color: var(--soft); display: grid; justify-items: center; text-align: center; }
 .empty p { max-width: 52ch; }
 .empty p + p { margin-top: 0.9rem; }

@@ -47,8 +47,12 @@ pub struct Inner {
     confirmed: std::sync::atomic::AtomicU64,
     /// Calls that are at an upstream right now, by caller. Nothing can take those back.
     pub in_flight: DashMap<String, Arc<std::sync::atomic::AtomicI64>>,
-    /// Refused calls of stopped callers, by caller, server, kind of stop and minute.
-    refused: DashMap<(String, String, &'static str, i64), Refused>,
+    /// The same calls by the service whose API they are at, with the undos that are there.
+    pub at_services: DashMap<String, Arc<std::sync::atomic::AtomicI64>>,
+    /// Refused calls of stopped callers and of stopped services.
+    /// By caller, place (`server/` for a stopped caller, `server/service` for a stopped service),
+    /// kind of stop and minute.
+    refused: DashMap<(String, String, Stopped, i64), Refused>,
     /// Names this process among the replicas, for as long as it runs.
     pub replica: String,
     /// Model providers, routes and budgets. Reloaded with the rest of the configuration.
@@ -197,11 +201,13 @@ pub struct Snapshot {
     pub credentials: HashMap<String, Credential>,
 }
 
-/// The stop that applies to a caller, and whether it is the caller's own or the one on everything.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The stop that applies to a call: the caller's own, the one on everything, or the one on the
+/// service whose tool is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stopped {
     Caller,
     Everything,
+    Service,
 }
 
 impl Stopped {
@@ -210,12 +216,22 @@ impl Stopped {
         match self {
             Self::Caller => "An operator paused this agent.",
             Self::Everything => "An operator stopped all agent traffic on this gateway.",
+            Self::Service => "An operator stopped this service.",
         }
     }
     pub fn scope(self) -> &'static str {
         match self {
             Self::Caller => "caller",
             Self::Everything => "everything",
+            Self::Service => "service",
+        }
+    }
+    /// How the record of a refused call ends. A stopped service is not a paused caller, and the
+    /// log keeps the two apart.
+    pub fn outcome(self) -> &'static str {
+        match self {
+            Self::Caller | Self::Everything => "paused",
+            Self::Service => "service_stopped",
         }
     }
 }
@@ -508,12 +524,20 @@ impl Drop for Held<'_> {
     }
 }
 
-/// A call that is at an upstream. Dropping it says that it is back.
-pub struct AtUpstream(Arc<std::sync::atomic::AtomicI64>);
+/// The counts that are above zero.
+fn out_now(of: &DashMap<String, Arc<std::sync::atomic::AtomicI64>>) -> HashMap<String, i64> {
+    of.iter().map(|e| (e.key().clone(), e.value().load(std::sync::atomic::Ordering::Relaxed))).filter(|(_, n)| *n > 0).collect()
+}
+
+/// A call that is at an upstream. Dropping it says that it is back. It is counted for its caller
+/// and for the service, and an undo, which has no caller, for the service alone.
+pub struct AtUpstream(Option<Arc<std::sync::atomic::AtomicI64>>, Arc<std::sync::atomic::AtomicI64>);
 
 impl Drop for AtUpstream {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.iter().chain([&self.1]).for_each(|n| {
+            n.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 }
 
@@ -542,6 +566,7 @@ impl App {
             started: Instant::now(),
             confirmed: std::sync::atomic::AtomicU64::new(0),
             in_flight: DashMap::new(),
+            at_services: DashMap::new(),
             refused: DashMap::new(),
             replica: new_id("rep"),
             models: crate::models::Models::start(&db, &keys).await?,
@@ -577,6 +602,18 @@ impl App {
         }
         let named = |s: &&String| s.starts_with("agent:") || s.starts_with("user:");
         caller.subjects.iter().filter(named).any(|s| pauses.contains_key(s)).then_some(Stopped::Caller)
+    }
+
+    /// Whether an operator has stopped this service: no call of it leaves, whoever asks.
+    pub fn service_stopped(&self, service: &str) -> bool {
+        let pauses = self.pauses.borrow();
+        !pauses.is_empty() && pauses.contains_key(&Pause::service(service))
+    }
+
+    /// The stop that holds for a call by this caller to a tool of this service. The caller's own
+    /// and the one on everything come first, as they do before the caller's access is looked at.
+    pub fn stopped_at(&self, caller: &Caller, service: &str) -> Option<Stopped> {
+        self.stopped(caller).or_else(|| self.service_stopped(service).then_some(Stopped::Service))
     }
 
     /// The stop on a caller that is known by name only, as a stored request names it.
@@ -666,14 +703,16 @@ impl App {
         self.pauses.send_modify(|_| {});
     }
 
-    /// Whether this refused call of a stopped caller gets a record of its own.
+    /// Whether this refused call gets a record of its own.
     ///
     /// An agent that is paused because it runs wild keeps calling, and a record for each refusal
     /// would fill the log without end. So the first ten of a caller on a server in a minute are
     /// recorded one by one, and the rest of that minute are counted here and recorded as one sum
-    /// when the minute is over. The metrics count every one of them.
-    pub fn record_refusal(&self, actor: &str, server: &str, scope: &'static str, now: i64) -> bool {
-        let mut minute = self.refused.entry((actor.to_string(), server.to_string(), scope, now.div_euclid(60))).or_default();
+    /// when the minute is over. The metrics count every one of them. The calls that a stopped
+    /// service refuses are counted for that service, apart from those of a stopped caller.
+    pub fn record_refusal(&self, actor: &str, server: &str, service: &str, stop: Stopped, now: i64) -> bool {
+        let place = if stop == Stopped::Service { format!("{server}/{service}") } else { format!("{server}/") };
+        let mut minute = self.refused.entry((actor.to_string(), place, stop, now.div_euclid(60))).or_default();
         if minute.recorded < REFUSALS_RECORDED {
             minute.recorded += 1;
             return true;
@@ -682,27 +721,27 @@ impl App {
         false
     }
 
-    /// Records the sums of the minutes that are over at `now`: one record for each caller, server
+    /// Records the sums of the minutes that are over at `now`: one record for each caller, place
     /// and kind of stop that had more refused calls than got a record of their own.
     pub async fn record_refused(&self, now: i64) {
         let over: Vec<_> = self.refused.iter().filter(|e| e.key().3 < now.div_euclid(60)).map(|e| e.key().clone()).collect();
         for key in over {
             // The place in the log comes first. If there is none now, the sum waits for the next round.
             let Ok(slot) = self.audit.reserve().await else { return };
-            let Some(((actor, server, scope, minute), refused)) = self.refused.remove(&key) else { continue };
+            let Some(((actor, place, stop, minute), refused)) = self.refused.remove(&key) else { continue };
             if refused.more == 0 {
                 continue;
             }
             let at =
                 |seconds: i64| chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-            let detail = serde_json::json!({ "stopped": scope, "sum": true, "calls": refused.more,
+            let detail = serde_json::json!({ "stopped": stop.scope(), "sum": true, "calls": refused.more,
                                              "from": at(minute * 60), "to": at(minute * 60 + 60) });
             slot.fill(crate::audit::Event {
                 kind: "call",
                 actor,
                 action: "(refused calls)".into(),
-                target: format!("{server}/"),
-                outcome: "paused".into(),
+                target: place,
+                outcome: stop.outcome().into(),
                 detail,
             });
         }
@@ -735,19 +774,25 @@ impl App {
         self.held.iter().map(|e| *e.value()).sum()
     }
 
-    /// Counts a call as being at an upstream until the returned guard is dropped.
-    pub fn at_upstream(&self, caller: &str) -> AtUpstream {
-        let n = self.in_flight.entry(caller.to_string()).or_default().clone();
-        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        AtUpstream(n)
+    /// Counts a call as being at the API of a service until the returned guard is dropped: for
+    /// its caller, if it has one, and for the service.
+    pub fn at_upstream(&self, caller: Option<&str>, service: &str) -> AtUpstream {
+        let one_more = |of: &DashMap<String, Arc<std::sync::atomic::AtomicI64>>, key: &str| {
+            let n = of.entry(key.to_string()).or_default().clone();
+            n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            n
+        };
+        AtUpstream(caller.map(|c| one_more(&self.in_flight, c)), one_more(&self.at_services, service))
     }
 
     /// The calls this replica has at upstreams right now, by caller.
     pub fn at_upstreams(&self) -> HashMap<String, i64> {
-        let count = |e: dashmap::mapref::multiple::RefMulti<'_, String, Arc<std::sync::atomic::AtomicI64>>| {
-            (e.key().clone(), e.value().load(std::sync::atomic::Ordering::Relaxed))
-        };
-        self.in_flight.iter().map(count).filter(|(_, n)| *n > 0).collect()
+        out_now(&self.in_flight)
+    }
+
+    /// What this replica has at upstreams right now, by the id of the service.
+    pub fn at_services(&self) -> HashMap<String, i64> {
+        out_now(&self.at_services)
     }
 
     /// Whether the key that a caller came with is still good: not revoked, not past its time, and
@@ -779,6 +824,20 @@ impl App {
         let mut changed = self.pauses.subscribe();
         loop {
             if let Some(s) = self.stopped(caller) {
+                return s;
+            }
+            if changed.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
+    /// Resolves once an operator has stopped this caller, everything, or this service. For a call
+    /// that is held open or at the upstream.
+    pub async fn until_stopped_at(&self, caller: &Caller, service: &str) -> Stopped {
+        let mut changed = self.pauses.subscribe();
+        loop {
+            if let Some(s) = self.stopped_at(caller, service) {
                 return s;
             }
             if changed.changed().await.is_err() {

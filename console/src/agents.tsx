@@ -7,7 +7,7 @@ export const may = (me: Me, role: Role) => me.roles.includes("admin") || me.role
 
 const STOPS = "stops-changed";
 /** Tells every part of the console that shows a stop to read it again. */
-const stopsChanged = () => dispatchEvent(new Event(STOPS));
+export const stopsChanged = () => dispatchEvent(new Event(STOPS));
 
 /** Reads again when a stop was set or lifted here, and every few seconds if asked to, since a colleague may have done it. */
 export function useFresh(reload: () => unknown, everyMs = 0) {
@@ -46,7 +46,7 @@ export const useStop = () => useSyncExternalStore(watchStop, () => stopState);
 const who = (label: string) => named(label, label.replace(/^operator:/, ""));
 
 /** What no stop can take back, with how much of it there is right now. */
-function AtUpstream({ n, whose }: { n: number | undefined; whose: string }) {
+export function AtUpstream({ n, whose }: { n: number | undefined; whose: string }) {
   const now =
     n === undefined ? "" : n === 0 ? `Right now ${whose} has none there.` : n === 1 ? `Right now ${whose} has 1 call there.` : `Right now ${whose} has ${num(n)} calls there.`;
   return (
@@ -56,7 +56,7 @@ function AtUpstream({ n, whose }: { n: number | undefined; whose: string }) {
   );
 }
 
-function Reason({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+export function Reason({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   return (
     <Field label="Reason" hint="For the audit log and your colleagues. Callers are not told the reason.">
       <input value={value} onChange={(e) => onChange(e.target.value)} maxLength={500} required autoFocus />
@@ -200,8 +200,25 @@ export function StopEverything({ onClose }: { onClose: () => void }) {
   );
 }
 
-/** Lifts a stop: on one agent, on one person, or on everything. */
-function Resume({ title, was, path, subject, onClose }: { title: string; was: Pause; path: string; subject?: string; onClose: () => void }) {
+/**
+ * Lifts a stop: on one agent, on one person, on one service, or on everything. A service is
+ * started again, and the dialog says so in the field and on the button.
+ */
+export function Resume({
+  title,
+  was,
+  path,
+  subject,
+  starts,
+  onClose,
+}: {
+  title: string;
+  was: Pause;
+  path: string;
+  subject?: string;
+  starts?: boolean;
+  onClose: () => void;
+}) {
   const [reason, setReason] = useState("");
   const act = useAction();
   return (
@@ -218,7 +235,7 @@ function Resume({ title, was, path, subject, onClose }: { title: string; was: Pa
         <p>
           {who(was.by)} stopped this on {when(was.at)}: {was.reason}
         </p>
-        <Field label="Reason for resuming" hint="For the audit log.">
+        <Field label={starts ? "Reason for starting it again" : "Reason for resuming"} hint="For the audit log.">
           <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={500} required autoFocus />
         </Field>
         <Problem text={act.error} />
@@ -227,7 +244,7 @@ function Resume({ title, was, path, subject, onClose }: { title: string; was: Pa
             Cancel
           </button>
           <button type="submit" className="primary" disabled={act.busy}>
-            Resume
+            {starts ? "Start again" : "Resume"}
           </button>
         </footer>
       </form>

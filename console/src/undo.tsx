@@ -177,7 +177,8 @@ export function UndoPage({ id }: { id: string }) {
                 <Values page={c.arguments} none="The call had no arguments." />
               ) : (
                 <p className="note">
-                  Arguments: <span className="mono">{c.argument_names.join(", ") || "none"}</span>. Their values are not kept any more.
+                  Arguments: <span className="mono">{c.argument_names.join(", ") || "none"}</span>.{" "}
+                  {c.state === "open" || c.state === "unknown" ? "Their values are shown only while the call can be undone." : "Their values are not kept any more."}
                 </p>
               )}
             </div>

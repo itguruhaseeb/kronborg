@@ -109,10 +109,10 @@ impl Recorder<'_> {
     async fn stopped(mut self, stop: crate::state::Stopped) -> Outcome {
         self.detail["stopped"] = stop.scope().into();
         let body = error(stop.message());
-        if self.app.record_refusal(&self.actor, &self.server, stop.scope(), chrono::Utc::now().timestamp()) {
-            return self.done("paused", body).await;
+        if self.app.record_refusal(&self.actor, &self.server, &self.service, stop, chrono::Utc::now().timestamp()) {
+            return self.done(stop.outcome(), body).await;
         }
-        let _ = self.event("paused");
+        let _ = self.event(stop.outcome());
         self.slot = None;
         Outcome::Result(body)
     }
@@ -249,6 +249,7 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
         let _ = rec.finish(outcome).await;
         return Outcome::UnknownTool;
     };
+    let service = tool.service.service.id.as_str();
     let args = Value::Object(rq.args);
     rec.detail["risk"] = tool.tool.risk.as_str().into();
     rec.detail["definition"] = tool.tool.hash[..16].into();
@@ -265,6 +266,15 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     }
     rec.detail["arguments"] = json!(args.as_object().map(|m| m.keys().collect::<Vec<_>>()));
     rec.detail["arguments_digest"] = app.keys.digest(&canonical(&args)).into();
+    // A stopped service comes after access: only a caller who may call the tool is told that its
+    // service is stopped, and everybody else gets the answer they always got. Its record says which
+    // tool, in which definition and with which argument names, as that of any call that access let
+    // in. It comes before the limits, the checks and a confirmation, so that a stopped service
+    // costs a caller no quota and a confirmation or approval given earlier is not used up while
+    // nothing can run.
+    if app.service_stopped(service) {
+        return rec.stopped(crate::state::Stopped::Service).await;
+    }
 
     macro_rules! stop {
         ($outcome:expr, $text:expr) => {{
@@ -419,15 +429,18 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
                     Look::Waiting { id, expires_at, created } => {
                         rec.detail["approval"] = json!({ "id": id });
                         rec.wait(if created { "approval_requested" } else { "waiting_for_approval" });
-                        let waited =
-                            if rounds > 4 { Waited::NotYet } else { approvals::wait(app, rq.caller, &id, until, &mut heard).await };
+                        let waited = if rounds > 4 {
+                            Waited::NotYet
+                        } else {
+                            approvals::wait(app, rq.caller, service, &id, until, &mut heard).await
+                        };
                         // A decision and a stop can arrive together, and then the stop holds: the
                         // approval is not used up. A replica that no longer knows whether it is
                         // current does not go on either, as it would take no new call.
                         // The same holds for the key that the call came with: revoked while the
                         // call waited, it runs nothing, whatever an approver says afterwards.
                         let waited = match waited {
-                            Waited::Decided => match app.stopped(rq.caller) {
+                            Waited::Decided => match app.stopped_at(rq.caller, service) {
                                 Some(stop) => Waited::Stopped(stop),
                                 None if app.stale() => Waited::NotYet,
                                 None if !app.admits_still(rq.caller) => Waited::Gone,
@@ -443,7 +456,7 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
                             Waited::Decided => {}
                             Waited::Stopped(stop) => {
                                 rec.detail["stopped"] = stop.scope().into();
-                                stop!("paused", stop.message())
+                                stop!(stop.outcome(), stop.message())
                             }
                             Waited::Gone => stop!("key_revoked", KEY_GONE),
                         }
@@ -508,21 +521,24 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     // Asked once more at the last moment before the call leaves: checking the arguments, a person's
     // confirmation and the limits all took time, and a stop may have arrived meanwhile. From here on
     // the call is at the upstream, and no stop can take it back.
-    if let Some(stop) = app.stopped(rq.caller) {
+    // The service is the one of the tool that runs now, which after a wait for an approver is the
+    // one served then.
+    let service = tool.service.service.id.as_str();
+    if let Some(stop) = app.stopped_at(rq.caller, service) {
         rec.detail["stopped"] = stop.scope().into();
-        stop!("paused", stop.message())
+        stop!(stop.outcome(), stop.message())
     }
-    let at_upstream = app.at_upstream(&rq.caller.label);
+    let at_upstream = app.at_upstream(Some(&rq.caller.label), service);
     let args = args.as_object().cloned().unwrap_or_default();
     let sent = tokio::select! {
         r = upstream::call(app, &tool.service, &tool.tool, &args, &traceparent, whom) => r,
-        stop = app.until_stopped(rq.caller) => {
+        stop = app.until_stopped_at(rq.caller, service) => {
             // The call is at the upstream, which may have acted on it or may yet. What it answers
             // is not passed on, and the record says that the call had left.
             drop(at_upstream);
             rec.detail["stopped"] = stop.scope().into();
             rec.detail["sent"] = true.into();
-            stop!("paused", stop.message())
+            stop!(stop.outcome(), stop.message())
         }
     };
     drop(at_upstream);

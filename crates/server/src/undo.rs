@@ -319,6 +319,12 @@ fn standing(app: &App, row: &UndoRow, doc: &Kept) -> Result<(Arc<LiveServer>, Ar
     let Some(undo) = server.tools.get(&doc.undo_tool) else {
         return Err("The tool that undoes this call is not served on this server any more.".into());
     };
+    // An undo is a call to the API like any other. An operator stops a service because its API or
+    // its credential is in doubt, and then nothing goes there, whoever asks. A paused agent is
+    // another matter: there the agent is in doubt, and what it did can still be undone.
+    if app.service_stopped(&undo.service.service.id) {
+        return Err(stopped(&undo.service.service.name));
+    }
     match &undo.service.service.identity {
         None => {}
         Some(i) if connections::settings(Some(i)).is_some() => {
@@ -333,6 +339,14 @@ fn standing(app: &App, row: &UndoRow, doc: &Kept) -> Result<(Arc<LiveServer>, Ar
         Some(_) => return Err(ONLY_AS_CALLER.into()),
     }
     Ok((server.clone(), undo.clone()))
+}
+
+/// Why nothing is undone at a stopped service.
+fn stopped(service: &str) -> String {
+    format!(
+        "{service} is stopped, so nothing is sent to its API, and an undo is a call to it. \
+         An administrator starts the service again on its page, and then this call can be undone."
+    )
 }
 
 /// `standing`, and where the undo is made with the caller's connected account, whether that
@@ -716,9 +730,17 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
         // never with an account of theirs. Where callers connect an account, it is the caller's.
         // And it is the account the call ran with: asked again of the connection whose token is about to be sent.
         let whom = upstream::Whom { person: None, owner: doc.owner.as_deref(), account: doc.account.as_ref() };
-        let sent = upstream::call(&app, &undo.service, &undo.tool, &filled, &traceparent, whom).await;
+        // Asked once more at the last moment: writing the start took time, and a stop on the
+        // service may have arrived meanwhile. Then nothing leaves, and the call stays open.
+        let sent = match app.service_stopped(&undo.service.service.id) {
+            true => None,
+            false => {
+                let _there = app.at_upstream(None, &undo.service.service.id);
+                Some(upstream::call(&app, &undo.service, &undo.tool, &filled, &traceparent, whom).await)
+            }
+        };
         let ms = (began.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
-        if let Ok(Some(who)) = sent.as_ref().map(|r| r.acted_as.as_deref()) {
+        if let Some(Ok(Some(who))) = sent.as_ref().map(|r| r.as_ref().map(|r| r.acted_as.as_deref())) {
             base["identity"]["upstream_subject"] = who.into();
         }
         let detail = |more: Value| {
@@ -729,7 +751,8 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
         // What the API said, masked like any result. An undo that did not surely fail or surely
         // work is one with no known end.
         let (outcome, status, http, answer) = match sent {
-            Ok(reply) => {
+            None => ("not_sent", "open", None, stopped(&undo.service.service.name)),
+            Some(Ok(reply)) => {
                 let (http, failed) = (reply.status, reply.is_error);
                 let (body, _, _) = crate::call::shape(reply, &server.server.redact);
                 let text: Vec<&str> = body["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect();
@@ -752,7 +775,7 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
                     text,
                 )
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 let mut red = crate::redact::Redactor::new(&server.server.redact);
                 let text = red.text(&e.to_string());
                 match e {
