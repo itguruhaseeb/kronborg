@@ -432,6 +432,9 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
   const editable = pending && can("publisher", "reviewer");
   const setCredential = !!r.credential?.set_by_you;
   const mine = me.two_person_review && ([r.created_by, ...r.edited_by, ...(r.contributors ?? [])].includes(me.label) || setCredential);
+  // An upstream MCP server where each person signs in lists its tools for the reading account, and
+  // whoever connected that account is among the authors of what was read.
+  const readsWithAccount = r.service.kind === "mcp" && r.credential?.identity?.mode === "user_connection";
   const changes = new Map(r.diff?.changed.map((c) => [c.name, c]));
   const added = new Set(r.diff?.added);
   const attention = (t: Tool) => {
@@ -468,7 +471,8 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
         <>
           {r.origin === "drift" ? "Found by the gateway" : `Submitted by ${r.created_by}`} on {when(r.created_at)}. Calls go to{" "}
           <span className="mono">{r.base_url}</span>.
-          {!!r.contributors?.length && ` Its content was read from an address chosen by, or in a check asked for by: ${r.contributors.join(", ")}.`}
+          {!!r.contributors?.length &&
+            ` Its content was read from an address chosen by, ${readsWithAccount ? "with a reading account connected by, " : ""}or in a check asked for by: ${r.contributors.join(", ")}.`}
           {r.origin === "drift" &&
             r.service.kind === "http" &&
             r.service.source_set_by?.length === 0 &&
