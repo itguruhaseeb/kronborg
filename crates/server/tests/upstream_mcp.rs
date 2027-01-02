@@ -16,12 +16,22 @@ struct Fake {
     session: u32,
     calls: Vec<HeaderMap>,
     description: String,
+    /// Answers every request with this status and body, as a server does that turns the gateway away.
+    refuse: Option<(StatusCode, Value)>,
 }
 type Shared = Arc<Mutex<Fake>>;
 
 async fn fake(State(s): State<Shared>, h: HeaderMap, b: Bytes) -> Response {
     let m: Value = serde_json::from_slice(&b).unwrap();
     let mut s = s.lock().unwrap();
+    if let Some((status, body)) = &s.refuse {
+        return (
+            *status,
+            [("www-authenticate", "Bearer resource_metadata=\"https://vendor.example/.well-known/oauth-protected-resource\"")],
+            Json(body.clone()),
+        )
+            .into_response();
+    }
     let id = m["id"].clone();
     let ok = |r: Value| Json(json!({ "jsonrpc": "2.0", "id": id, "result": r })).into_response();
     if s.legacy {
@@ -137,4 +147,63 @@ async fn stateless_upstream() {
 #[tokio::test]
 async fn session_based_upstream() {
     check(true).await;
+}
+
+/// A server that stops taking the gateway's credential answers in HTTP, with no JSON-RPC error.
+/// The agent is told what happened and who can mend it, and the record tells the two cases apart.
+#[tokio::test]
+async fn a_server_that_turns_the_gateway_away_is_named_in_plain_words() {
+    for legacy in [false, true] {
+        let shared: Shared = Arc::new(Mutex::new(Fake { legacy, description: "Finds a user by region.".into(), ..Default::default() }));
+        let url = serve(Router::new().route("/mcp", post(fake)).with_state(shared.clone())).await;
+        let g = start().await;
+        let v = g
+            .api(
+                "POST",
+                "/services",
+                json!({ "slug": "dir", "name": "Directory", "kind": "mcp", "base_url": format!("{url}/mcp"),
+                "auth": { "type": "bearer" }, "secret": "upstream-token" }),
+            )
+            .await
+            .ok();
+        g.approve(v["revision"].as_str().unwrap()).await.ok();
+        let (con, key) = g.consumer("bot").await;
+        g.api(
+            "POST",
+            "/servers",
+            json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": v["id"] }],
+            "access": [{ "subject": format!("consumer:{con}"), "max_risk": "write" }] }),
+        )
+        .await
+        .ok();
+        assert_eq!(g.call(&key, "dir_lookup_user", json!({ "region": "EU" })).await["isError"], false);
+
+        // The token ran out at the server.
+        shared.lock().unwrap().refuse = Some((StatusCode::UNAUTHORIZED, json!({ "error": "invalid_token" })));
+        let r = g.call(&key, "dir_lookup_user", json!({ "region": "EU" })).await;
+        assert_eq!(r["isError"], true, "{r}");
+        let told = text(&r);
+        assert!(told.contains("no longer accepts the credential") && told.contains("An operator has to store a new one"), "{told}");
+        assert!(!told.contains("unknown error") && !told.contains("upstream-token") && !told.contains("vendor.example"), "{told}");
+
+        // The account may not do this, and the server gives no words.
+        shared.lock().unwrap().refuse = Some((StatusCode::FORBIDDEN, json!({ "error": "insufficient_scope" })));
+        let told = g.call(&key, "dir_lookup_user", json!({ "region": "EU" })).await;
+        assert!(text(&told).contains("HTTP 403") && text(&told).contains("not allowed to do this"), "{told}");
+
+        // Where it has words of its own, the agent gets those.
+        let own = json!({ "jsonrpc": "2.0", "id": 2, "error": { "code": -32001, "message": "Only the ticket's group may close it." } });
+        shared.lock().unwrap().refuse = Some((StatusCode::FORBIDDEN, own));
+        let told = g.call(&key, "dir_lookup_user", json!({ "region": "EU" })).await;
+        assert!(text(&told).ends_with("Only the ticket's group may close it."), "{told}");
+
+        // An error with nothing in it is still not "unknown".
+        shared.lock().unwrap().refuse = Some((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": {} })));
+        let told = g.call(&key, "dir_lookup_user", json!({ "region": "EU" })).await;
+        assert!(text(&told).contains("HTTP 500, and it gave no reason"), "{told}");
+
+        let outcomes: Vec<String> =
+            g.audit("kind=call&limit=10").await.iter().rev().map(|r| r["outcome"].as_str().unwrap().to_string()).collect();
+        assert_eq!(outcomes, ["ok", "misconfigured", "upstream_error", "upstream_error", "upstream_error"], "legacy {legacy}");
+    }
 }
