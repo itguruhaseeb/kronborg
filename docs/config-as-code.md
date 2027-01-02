@@ -92,4 +92,5 @@ A change that lets more through then needs a person to add `--allow-widening` to
 - Model providers and routes were applied to a gateway in tests. No prompt was sent to a real provider through a route made this way.
 - Plan compares what the files can hold. What a reviewer decided about a revision at one gateway is not carried to another: a service applied to a second gateway waits there for its own review.
 - A setting for callers' own identity (`identity`) is written and sent as the API takes it. It has been run with an API key in a header only.
+- The run in a record is what the client said it was. It groups the records of one run and leads back to the files; it proves nothing about who ran what. Who made the change is the record's actor, as always.
 - Two runs at the same time are not kept apart by the gateway. A saved plan protects one run against a change made before it starts, not against one made while it runs.
