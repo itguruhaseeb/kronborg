@@ -4,7 +4,11 @@
 //   scripts/local.sh dark       starts a gateway with sample data, runs this, stops both
 //   node scripts/dark_check.mjs <operator token> [gateway URL] [directory for the pictures]
 //
-// It expects a gateway filled by scripts/demo.py. It changes nothing there: it only opens pages.
+// It expects a gateway filled by scripts/demo.py. Where the gateway trusts an issuer (scripts/local.sh
+// names one for this check) it adds one service of its own, whose callers are seen as themselves by
+// token exchange, so that the notes of that setting are on a page to be measured: the sample data has
+// no such service, because a first visitor has no identity provider. Beyond that it only opens pages
+// and dialogs, and closes each dialog without sending it.
 //
 // What it measures. Each piece of text that can be seen is taken with the colour it is drawn in and the
 // colours of everything behind it, laid over one another down to the page. The contrast of the two is
@@ -33,13 +37,42 @@ mkdirSync(out, { recursive: true });
 const SCHEMES = ["light", "dark"];
 const WIDTHS = [390, 1440];
 const api = async (path) => (await fetch(`${url}/api${path}`, { headers: { authorization: `Bearer ${token}` } })).json();
+const send = async (method, path, body) => {
+  const r = await fetch(`${url}/api${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+  return [r.status, await r.json().catch(() => ({}))];
+};
+// Buttons that open a dialog begin with one of these words, or end with "…", which says that more is asked
+// before anything happens. Others may act at the first press, so they are left alone.
+const OPENS = /^(add|new|set the|replace the|edit|change|register|pause|stop all|api key|daily budget)\b|^(set|replace)$|…$/i;
+
+/** A service of the check's own that uses token exchange, with a token address that is not encrypted,
+ *  which the review page says in red. Gives the pages to open, or none where it cannot be made. */
+async function own() {
+  const spec = {
+    openapi: "3.0.3",
+    info: { title: "Orders, per person", version: "1.0.0" },
+    servers: [{ url: "http://127.0.0.1:9/" }],
+    paths: { "/whoami": { get: { operationId: "whoami", summary: "Who am I", description: "Returns the person the API sees behind this call." } } },
+  };
+  let [status, service] = await send("POST", "/services", { slug: "dark-check", name: "Orders, per person", owner: "Commerce team", spec: JSON.stringify(spec) });
+  if (status === 409) service = (await api("/services")).find((x) => x.slug === "dark-check") ?? {};
+  if (!service.id) return { pages: [], why: `the service could not be made (${status})` };
+  const identity = { mode: "token_exchange", token_url: "http://127.0.0.2:9/token", client_id: "kronborg-gateway", audience: "orders-api", scope: "orders" };
+  const [put, said] = await send("PUT", `/services/${service.id}/credential`, { identity, secret: "only-for-this-check" });
+  if (put >= 300) return { pages: [], why: `token exchange could not be set (${put}: ${said.error ?? ""})` };
+  const now = (await api(`/services/${service.id}`)) ?? {};
+  const revision = now.revision ?? service.revision;
+  return { pages: [["a service with token exchange", `services/${service.id}`], ...(revision ? [["its review", `revisions/${revision}`]] : [])] };
+}
 
 /** The pages that the menu names. */
 const menu = (page) => page.evaluate(() => [...new Set([...document.querySelectorAll("nav a[href^='#/']")].map((a) => a.getAttribute("href").slice(2)))]);
-/** The first page that a list leads to: a server from the list of servers, a run from the runs, a request from the approvals. */
+/** The first page that a list leads to: a server from the list of servers, a run from the runs, a request from the
+ *  approvals. A list may lead to pages under another name, as Reviews leads to revisions: then the first line's link. */
 const firstOf = (page, path) =>
   page.evaluate((path) => {
-    const link = [...document.querySelectorAll("main a[href^='#/']")].find((a) => a.getAttribute("href").startsWith(`#/${path}/`));
+    const links = [...document.querySelectorAll("main a[href^='#/']")];
+    const link = links.find((a) => a.getAttribute("href").startsWith(`#/${path}/`)) ?? links.find((a) => a.closest("table") && a.getAttribute("href").split("/").length > 2);
     return link ? link.getAttribute("href").slice(2) : null;
   }, path);
 
@@ -178,8 +211,13 @@ const problems = [];
 const pictures = [];
 let measured = 0;
 let views = 0;
+let dialogs = 0;
+const unopened = new Set();
+let unfolded = 0;
+let mine = { pages: [], why: "the check stopped before" };
 try {
   let list = null;
+  mine = await own();
   for (const width of WIDTHS) {
     for (const scheme of SCHEMES) {
       const phone = width < 700;
@@ -208,6 +246,44 @@ try {
         pictures.push({ where, width, scheme, file });
       };
 
+      // Every dialog that the page offers, opened, measured and closed again without sending it.
+      const dialogsOf = async (where) => {
+        const names = await page.evaluate(() =>
+          [...document.querySelectorAll("main button")]
+            .filter((b) => !b.disabled && b.type !== "submit" && !b.closest("dialog, form") && b.getClientRects().length)
+            .map((b) => [(b.getAttribute("aria-label") || b.textContent || "").trim().replace(/\s+/g, " "), !!b.closest("table")]),
+        );
+        const seen = new Set();
+        for (const [name, row] of names) {
+          if (!OPENS.test(name)) {
+            // A line of a table that unfolds is named by what it holds: it is not a button to report.
+            if (name && !row) unopened.add(name.replace(/[“"].*$/, "").trim().slice(0, 40));
+            continue;
+          }
+          if (seen.has(name)) continue;
+          seen.add(name);
+          const button = page.locator("main button:not([type=submit])").filter({ hasText: name }).first();
+          if ((await button.count()) === 0) continue;
+          await button.click();
+          await page.waitForTimeout(150);
+          if ((await page.locator("dialog[open]").count()) === 0) {
+            // No dialog: the press unfolded a question on the page itself, which is text to measure as well.
+            unfolded += 1;
+            await look(`${where}, after "${name}"`);
+          }
+          if ((await page.locator("dialog[open]").count()) > 0) {
+            dialogs += 1;
+            await look(`${where}, the dialog of "${name}"`);
+            await page.keyboard.press("Escape");
+            await page.waitForTimeout(100);
+          }
+          // A press that opened no dialog may have unfolded a question on the page: the page is loaded again either way.
+          await page.reload();
+          await page.waitForSelector("main h1");
+          await settled();
+        }
+      };
+
       await page.goto(url);
       await page.waitForSelector("input");
       await look("sign-in");
@@ -222,11 +298,13 @@ try {
         await look(path || "overview");
         const one = path && (await firstOf(page, path));
         if (one) inside.push([`one of ${path}`, one]);
+        await dialogsOf(path || "overview");
       }
-      for (const [where, path] of inside) {
+      for (const [where, path] of [...inside, ...mine.pages]) {
         await page.goto(`${url}/#/${path}`);
         await page.waitForSelector("main h1");
         await look(where);
+        await dialogsOf(where);
       }
       // A record of the audit log, opened.
       await page.goto(`${url}/#/audit`);
@@ -300,6 +378,8 @@ for (const p of lines) {
 for (const p of problems) console.log(`FAIL ${p}`);
 const left = Object.entries(skipped).filter(([, n]) => n > 0).map(([why, n]) => `${n} ${why}`).join(", ");
 console.log(`\n${views} page views in light and dark at ${WIDTHS.join(" and ")} px, ${measured} texts and outlines measured${left ? `; left out: ${left}` : ""}.`);
+console.log(`Of these, ${dialogs} are dialogs and ${unfolded} are pages with a question unfolded on them. ${mine.pages.length ? "A service with token exchange and its review are among the pages." : `No service with token exchange was measured: ${mine.why}.`}`);
+if (unopened.size) console.log(`Buttons not pressed, because they may act at once: ${[...unopened].sort().join(", ")}.`);
 console.log(`Pictures and the two sheets are in ${out}/ (sheet-390.png, sheet-1440.png).`);
 if (lines.length || problems.length) {
   console.log(`${lines.length} pairs of colours fall short${problems.length ? `, and ${problems.length} other problems` : ""}. Every place is in ${out}/faults.json.`);

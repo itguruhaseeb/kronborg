@@ -92,7 +92,9 @@ th, td { padding: 0.6rem 1.1rem; border-top: 1px solid var(--line); vertical-ali
 .panel > table:first-child tr:first-child > *, .panel > .scroll:first-child tr:first-child > th { border-top: 0; }
 .n { text-align: right; font-variant-numeric: tabular-nums; }
 .nowrap { white-space: nowrap; }
-tr.off td:not(:first-child) { opacity: 0.6; }
+/* A line that is switched off, revoked or expired steps back by its colour. It was dimmed as a whole once,
+   which took its small text, its links and its marks below the contrast that text needs, in light and in dark. */
+tr.off td:not(:first-child) { color: var(--soft); }
 tr.open > td { background: var(--page); }
 .clip { max-width: 62ch; overflow: hidden; display: -webkit-box !important; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 

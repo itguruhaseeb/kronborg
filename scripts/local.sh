@@ -48,6 +48,12 @@ trap stop EXIT
 trap 'exit 130' INT TERM
 
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+# The contrast check adds a service whose callers are seen as themselves, which needs a trusted issuer.
+# Nothing is ever asked of this one: the name cannot be resolved.
+if [ "$mode" = dark ]; then
+  issuer="${KRONBORG_OIDC_ISSUERS:-https://sign-in.invalid/realms/check}"
+  export KRONBORG_OIDC_ISSUERS="$issuer"
+fi
 api="127.0.0.1:$(free_port)"
 gateway="127.0.0.1:${PORT:-$(free_port)}"
 token="kbo_$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
