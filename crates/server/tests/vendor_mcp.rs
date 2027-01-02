@@ -2732,6 +2732,14 @@ async fn a_reviewer_who_signed_in_is_shown_by_name_with_the_subject_beside_it() 
         .to_string();
     let uses = g.api("GET", &format!("/agents/{bot}/uses"), Value::Null).await.ok();
     assert!(uses.to_string().contains("\"effect_declared_by\":\"Ada Example (named-ada)\""), "{uses}");
+    // So does the page of her calls, although the call's record keeps the label alone.
+    let call = records_of(&g, "desk_close_ticket").await;
+    let by: Vec<&str> = call.iter().filter_map(|r| r["detail"]["effect_declared_by"].as_str()).collect();
+    assert!(!by.is_empty() && by.iter().all(|b| *b == "user:named-ada"), "{call:?}");
+    let caller = call[0]["actor"].as_str().unwrap();
+    let page = g.api("GET", &format!("/runs/outside?caller={caller}"), Value::Null).await.ok();
+    let shown: Vec<&str> = page["steps"].as_array().unwrap().iter().filter_map(|s| s["effect_declared_by"].as_str()).collect();
+    assert!(!shown.is_empty() && shown.iter().all(|b| *b == "Ada Example (named-ada)"), "{page}");
     // The record of the change has the label and no name.
     let edit = records_of(&g, "revision.edit").await;
     assert!(edit.iter().all(|r| r["actor"] != "user:named-ada" || !r.to_string().contains("Ada Example")), "{edit:?}");

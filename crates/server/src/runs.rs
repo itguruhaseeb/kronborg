@@ -409,10 +409,34 @@ async fn one(State(app): State<App>, op: Operator, Query(q): Query<OneQuery>) ->
     rows.sort_by(|a, b| (&a.at, &a.chain, a.seq).cmp(&(&b.at, &b.chain, b.seq)));
     let mut steps: Vec<Value> = rows.iter().filter_map(step).collect();
     crate::undo::mark(&app, &op, &mut steps).await;
+    name_reviewers(&app, &mut steps);
     let replicas: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.chain.as_str()).collect();
     let totals = sums.json();
     Ok(Json(json!({ "caller": q.caller, "by": by, "id": id, "first": first, "last": last, "totals": totals, "calls": calls,
                     "replicas": replicas.len(), "truncated": truncated, "uncounted": uncounted, "steps": steps })))
+}
+
+/// A call's record keeps the reviewer who declared its effect as the gateway knows them. The page
+/// shows the name they signed in with beside it, as every other page does, where a declaration in
+/// force still carries it. The record is not changed.
+fn name_reviewers(app: &App, steps: &mut [Value]) {
+    if !steps.iter().any(|s| s["effect_declared_by"].is_string()) {
+        return;
+    }
+    let snap = app.snap();
+    let names: BTreeMap<&str, Option<&str>> = snap
+        .servers
+        .values()
+        .flat_map(|s| s.tools.values())
+        .filter_map(|t| t.tool.declared.as_ref())
+        .map(|d| (d.by.as_str(), d.name.as_deref()))
+        .filter(|(_, name)| name.is_some())
+        .collect();
+    for s in steps.iter_mut() {
+        if let Some(by) = s["effect_declared_by"].as_str() {
+            s["effect_declared_by"] = crate::approvals::reviewer(by, names.get(by).copied().flatten()).into();
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -426,6 +450,7 @@ async fn outside(State(app): State<App>, op: Operator, Query(q): Query<OutsideQu
     let rows = app.db.calls_of(&q.caller, WINDOW).await?;
     let mut steps: Vec<Value> = rows.iter().filter(|r| run_of(&r.detail).is_none()).filter_map(step).take(LOOSE).collect();
     crate::undo::mark(&app, &op, &mut steps).await;
+    name_reviewers(&app, &mut steps);
     Ok(Json(json!({ "caller": q.caller, "steps": steps })))
 }
 
