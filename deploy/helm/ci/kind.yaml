@@ -1,4 +1,5 @@
-# The test cluster of CI. Two ports of its node are reachable from the runner: the gateway and the sample API.
+# The test cluster of CI. Three ports of its node are reachable from the runner: the gateway, the sample API
+# and Keycloak (keycloak.yaml).
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
@@ -6,3 +7,4 @@ nodes:
     extraPortMappings:
       - { containerPort: 30080, hostPort: 8080, listenAddress: 127.0.0.1 }
       - { containerPort: 30910, hostPort: 9100, listenAddress: 127.0.0.1 }
+      - { containerPort: 30181, hostPort: 18081, listenAddress: 127.0.0.1 }

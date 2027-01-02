@@ -1,0 +1,38 @@
+# Keycloak on the test cluster of CI, for the part of the way back that needs people: one realm is the
+# company's, where people sign in to the console, and one is the sign-in of an API that has accounts of
+# its own. The realms are those of examples/keycloak, with the gateway's address of this cluster.
+# Not for real use: development mode, no volume, and the passwords of the example.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: keycloak }
+spec:
+  selector: { matchLabels: { app: keycloak } }
+  template:
+    metadata: { labels: { app: keycloak } }
+    spec:
+      containers:
+        - name: keycloak
+          image: docker.io/keycloak/keycloak:26.4
+          imagePullPolicy: IfNotPresent
+          args: [start-dev, --import-realm]
+          env:
+            - { name: KC_HTTP_PORT, value: "18081" }
+            - { name: KC_BOOTSTRAP_ADMIN_USERNAME, value: admin }
+            - { name: KC_BOOTSTRAP_ADMIN_PASSWORD, value: admin-password }
+          ports: [{ containerPort: 18081 }]
+          readinessProbe:
+            httpGet: { path: /realms/ledger/.well-known/openid-configuration, port: 18081 }
+            periodSeconds: 3
+            failureThreshold: 100
+          volumeMounts: [{ name: realms, mountPath: /opt/keycloak/data/import, readOnly: true }]
+      volumes: [{ name: realms, configMap: { name: keycloak-realms } }]
+---
+# The same name and port from a pod and from the runner, where /etc/hosts leads `keycloak` to the port
+# that kind.yaml maps: the address is in every token and in every redirect, so it has to be one.
+apiVersion: v1
+kind: Service
+metadata: { name: keycloak }
+spec:
+  type: NodePort
+  selector: { app: keycloak }
+  ports: [{ port: 18081, nodePort: 30181 }]
