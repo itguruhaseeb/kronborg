@@ -288,8 +288,8 @@ impl Db {
             // `access` and `refresh` are sealed, and a connection that ends is removed with them.
             "CREATE TABLE IF NOT EXISTS connections (id TEXT PRIMARY KEY, service TEXT NOT NULL, owner TEXT NOT NULL, \
              made_by TEXT NOT NULL, access TEXT NOT NULL, refresh TEXT NOT NULL, expires_at BIGINT NOT NULL, scope TEXT NOT NULL, \
-             upstream_subject TEXT NOT NULL, account_name TEXT NOT NULL, created_at BIGINT NOT NULL, used_at BIGINT NOT NULL, \
-             renewing_until BIGINT NOT NULL)",
+             upstream_subject TEXT NOT NULL, account_name TEXT NOT NULL, account_key TEXT NOT NULL, created_at BIGINT NOT NULL, \
+             used_at BIGINT NOT NULL, renewing_until BIGINT NOT NULL)",
             "CREATE UNIQUE INDEX IF NOT EXISTS connections_owner ON connections (service, owner)",
             // 1 while operator tokens are refused, except an emergency token.
             "INSERT INTO meta (name, value) VALUES ('tokens_off', 0) ON CONFLICT (name) DO NOTHING",
@@ -1471,6 +1471,9 @@ pub struct ConnectionRow {
     /// What the API's authorization server calls the account, where it says: a user name or an address.
     /// For people to read on the pages that list connections. Not in any record.
     pub account_name: String,
+    /// A keyed digest of the account's id exactly as the API's token says it, or empty where the token names none.
+    /// Two connections at one service with the same value are the same account. Shown nowhere.
+    pub account_key: String,
     pub created_at: i64,
     pub used_at: i64,
     /// A replica is renewing the access token until this time at the latest.
@@ -1500,6 +1503,7 @@ fn connection_row(r: &sqlx::any::AnyRow) -> anyhow::Result<ConnectionRow> {
         scope: r.try_get("scope")?,
         upstream_subject: r.try_get("upstream_subject")?,
         account_name: r.try_get("account_name")?,
+        account_key: r.try_get("account_key")?,
         created_at: r.try_get("created_at")?,
         used_at: r.try_get("used_at")?,
         renewing_until: r.try_get("renewing_until")?,
@@ -1511,9 +1515,9 @@ impl Db {
     async fn connection_put(tx: &mut sqlx::Transaction<'_, sqlx::Any>, r: &ConnectionRow) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM connections WHERE service = $1 AND owner = $2").bind(&r.service).bind(&r.owner).execute(&mut **tx).await?;
         let q = "INSERT INTO connections (id, service, owner, made_by, access, refresh, expires_at, scope, upstream_subject, account_name, \
-                 created_at, used_at, renewing_until) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0)";
+                 account_key, created_at, used_at, renewing_until) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 0)";
         let q = sqlx::query(q).bind(&r.id).bind(&r.service).bind(&r.owner).bind(&r.made_by).bind(&r.access).bind(&r.refresh);
-        let q = q.bind(r.expires_at).bind(&r.scope).bind(&r.upstream_subject).bind(&r.account_name);
+        let q = q.bind(r.expires_at).bind(&r.scope).bind(&r.upstream_subject).bind(&r.account_name).bind(&r.account_key);
         q.bind(r.created_at).bind(r.used_at).execute(&mut **tx).await?;
         Ok(())
     }

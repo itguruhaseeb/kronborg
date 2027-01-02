@@ -324,7 +324,7 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     // at the issuer it names, or with the account that this caller connected. Asked here, before
     // anybody is asked to approve: a call that cannot be sent needs no approval.
     let owner = connections::owner_of(rq.caller);
-    let whom = upstream::Whom { person: rq.caller.person.as_ref(), owner: owner.as_deref() };
+    let whom = upstream::Whom { person: rq.caller.person.as_ref(), owner: owner.as_deref(), account: None };
     if let Some(identity) = &tool.service.service.identity {
         rec.detail["identity"] = json!({ "mode": identity.mode() });
         if let Err(e) = upstream::callable_as(identity, whom) {

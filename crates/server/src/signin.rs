@@ -269,15 +269,40 @@ fn display_name(claims: &Value) -> String {
     ["name", "preferred_username"]
         .iter()
         .filter_map(|c| claims[*c].as_str())
-        .map(|n| n.chars().filter(|c| !c.is_control() && !unseen(*c)).collect::<String>())
-        .map(|n| n.trim().chars().take(80).collect::<String>().trim_end().to_string())
+        .map(|n| shown(n, 80))
         .find(|n| !n.is_empty())
         .unwrap_or_default()
 }
 
-/// Zero-width characters, direction marks and direction overrides.
+/// Text from outside that a page shows beside what the gateway knows: a person's name, the id and
+/// the name of an account at an API, a scope. Control characters and characters that draw nothing
+/// or turn the direction of the text are taken out, so that it cannot be drawn as something it
+/// does not say, and it is cut to `most` characters. Nothing is decided by what is left.
+pub(crate) fn shown(text: &str, most: usize) -> String {
+    let kept: String = text.chars().filter(|c| !c.is_control() && !unseen(*c)).collect();
+    kept.trim().chars().take(most).collect::<String>().trim_end().to_string()
+}
+
+/// Characters that draw nothing or turn the direction of the text: zero-width characters,
+/// direction marks and overrides, the separators of lines and paragraphs, the soft hyphen, fillers
+/// and tag characters.
 pub(crate) fn unseen(c: char) -> bool {
-    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{061c}')
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 /// When a session has to be renewed next: when its ID token runs out, and after an hour at the latest.

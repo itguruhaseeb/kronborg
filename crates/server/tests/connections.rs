@@ -13,6 +13,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::*;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::Jwk};
+use kronborg::{connections, upstream};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -172,6 +173,8 @@ struct LedgerKnows {
     elsewhere: u32,
     /// The status the revocation address answers with instead of taking a token back.
     keeps: Option<u16>,
+    /// The scope the token address names in its answer, in place of the usual one.
+    scope: Option<String>,
 }
 
 #[derive(Clone)]
@@ -271,7 +274,8 @@ async fn ledger_token(State(l): State<Ledger>, headers: HeaderMap, Form(mut f): 
     let name = format!("\u{202e}{account}\n@ledger");
     let about =
         format!("{}.{}.x", named(json!({ "alg": "none" })), named(json!({ "sub": format!("acct-{account}"), "preferred_username": name })));
-    let mut v = json!({ "access_token": access, "token_type": "Bearer", "scope": "ledger.read ledger.write", "id_token": about });
+    let scope = k.scope.clone().unwrap_or_else(|| "ledger.read ledger.write".into());
+    let mut v = json!({ "access_token": access, "token_type": "Bearer", "scope": scope, "id_token": about });
     if k.lasts > 0 {
         v["expires_in"] = k.lasts.into();
     }
@@ -1269,7 +1273,153 @@ async fn an_undo_goes_out_with_the_callers_account() {
     let r = dana.change(&g, "POST", &format!("/api/undo/{id}/run"), json!({ "digest": offered["digest"] })).await;
     assert_eq!(r.status, 409, "{}", r.body);
     assert_eq!(l.calls().len(), before, "an undo reached the API without the caller's account");
+
+    // She connects another account. The undo would go out with an account that the call did not run with: it is
+    // not offered, the page says why, and a request that is sent all the same is refused before anything leaves.
+    connected(&g, &c, &l, "alice", "a-999").await;
+    let page = dana.get(&g, &format!("/api/undo/{id}")).await.body;
+    assert_eq!(page["offered"], false, "{page}");
+    assert!(page["why_not"].as_str().unwrap().contains("now connected as another account"), "{page}");
+    let r = dana.change(&g, "POST", &format!("/api/undo/{id}/run"), json!({ "digest": offered["digest"] })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("another account"), "{}", r.body);
+    // An account whose id reads the same on a page and is not the same is another account too.
+    connected(&g, &c, &l, "alice", "a-1\u{200b}00").await;
+    assert_eq!(connection_rows(&g).await.iter().find(|r| r["owner"] == "user:alice").unwrap()["account"], "acct-a-100");
+    let page = dana.get(&g, &format!("/api/undo/{id}")).await.body;
+    assert_eq!(page["offered"], false, "{page}");
+    let r = dana.change(&g, "POST", &format!("/api/undo/{id}/run"), json!({ "digest": offered["digest"] })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(l.calls().len(), before, "an undo reached the API with another account than the call's");
+    assert_eq!(records_of(&g, "undo.start").await.len(), 1, "a refused undo was recorded as started");
+
+    // The same is asked once more of the connection whose token is about to be sent, so that an account that
+    // changes between the page and the call does not get past it. Here the call is made as the gateway makes it.
+    let snap = g.app.snap();
+    let restore = snap.servers["ops"].tools["ledger_restoreEntry"].clone();
+    let owner = connections::person_owner(&c.url, "alice");
+    let args = json!({ "id": "8" }).as_object().unwrap().clone();
+    let now = connections::account_at(&g.app, &restore.service.service.id, &owner).await.ok().flatten().expect("she is connected");
+    let then = connections::Account { connection: "con_of_the_call".into(), key: "the-key-of-the-call's-account".into() };
+    let trace = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let whom = upstream::Whom { person: None, owner: Some(&owner), account: Some(&then) };
+    let sent = upstream::call(&g.app, &restore.service, &restore.tool, &args, trace, whom).await;
+    assert!(matches!(sent, Err(upstream::UpstreamError::AnotherAccount)), "{:?}", sent.map(|r| r.status));
+    assert_eq!(l.calls().len(), before, "a call that had to go out with another account reached the API");
+    // With the account it names, the same call goes out.
+    let whom = upstream::Whom { person: None, owner: Some(&owner), account: Some(&now) };
+    let sent = upstream::call(&g.app, &restore.service, &restore.tool, &args, trace, whom).await;
+    assert_eq!(sent.ok().and_then(|r| r.status), Some(200));
+    assert_eq!(l.calls().len(), before + 1);
+
+    // She connects the account of the call again. It is a new connection of the same account, and the undo is offered.
+    connected(&g, &c, &l, "alice", "a-100").await;
+    let page = dana.get(&g, &format!("/api/undo/{id}")).await.body;
+    assert_eq!(page["offered"], true, "{page}");
+    let r = dana.change(&g, "POST", &format!("/api/undo/{id}/run"), json!({ "digest": page["digest"] })).await;
+    assert_eq!((r.status, r.body["outcome"].as_str()), (200, Some("ok")), "{}", r.body);
+    assert_eq!(l.calls().last().unwrap(), &("POST /entries/8/restore".to_string(), "a-100".to_string()));
     assert!(l.calls().iter().all(|(_, account)| account != "d-400"), "the approver's own account was used: {:?}", l.calls());
+}
+
+/// What the API's authorization server says about an account is text from outside, and pages and
+/// records show it: the account's id, its name and the scope. Each is cleaned before it is stored,
+/// so that nothing can be drawn as something it does not say, on any page and in any record.
+#[tokio::test]
+async fn what_the_api_says_about_an_account_is_cleaned_before_it_is_stored() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _) = ready(&g, &l, json!({})).await;
+    // Characters that turn the text, draw nothing, ring a bell, break the line or hide in a tag.
+    let unseen = ['\u{202e}', '\u{200b}', '\u{2066}', '\u{0007}', '\u{2028}', '\u{e0041}', '\u{feff}', '\u{00ad}'];
+    l.set(|k| k.scope = Some("\u{202e}ledger.read\u{200b}\n\tledger.write\u{0007} \u{2066}all\u{e0041}\u{2028}".into()));
+    let mut alice = connected(&g, &c, &l, "alice", "a\u{202e}-1\u{200b}0\u{0007}0\u{feff}\u{00ad}").await;
+    let r = g.call(&c.caller(&g, "alice"), "ledger_balance", json!({})).await;
+    assert_eq!(r["isError"], false, "{r}");
+    flush(&g.app).await;
+
+    let row = connection_rows(&g).await[0].clone();
+    assert_eq!((row["account"].as_str(), row["scope"].as_str()), (Some("acct-a-100"), Some("ledger.read ledger.write all")), "{row}");
+    let mine = alice.get(&g, "/api/connections/mine").await.body;
+    assert_eq!(
+        (mine["services"][0]["account"].as_str(), mine["services"][0]["scope"].as_str()),
+        (Some("acct-a-100"), Some("ledger.read ledger.write all"))
+    );
+    let made = &records_of(&g, "connection.create").await[0]["detail"];
+    assert_eq!((made["account"].as_str(), made["scope"].as_str()), (Some("acct-a-100"), Some("ledger.read ledger.write all")), "{made}");
+    let call = &g.audit("kind=call&limit=1").await[0];
+    assert_eq!(call["detail"]["identity"]["upstream_subject"], "acct-a-100", "{call}");
+
+    // Nowhere else either: every answer that could carry one of them, and the table itself.
+    fn texts(v: &Value, out: &mut String) {
+        match v {
+            Value::String(s) => out.push_str(s),
+            Value::Array(a) => a.iter().for_each(|x| texts(x, out)),
+            Value::Object(o) => o.iter().for_each(|(k, x)| {
+                out.push_str(k);
+                texts(x, out);
+            }),
+            _ => {}
+        }
+    }
+    let mut said = String::new();
+    for path in ["/connections".to_string(), format!("/services/{svc}"), "/services".into(), "/sessions".into(), "/audit?limit=200".into()]
+    {
+        texts(&g.api("GET", &path, Value::Null).await.ok(), &mut said);
+    }
+    texts(&mine, &mut said);
+    sqlx::any::install_default_drivers();
+    let pool = sqlx::AnyPool::connect(&g.db).await.unwrap();
+    for column in ["upstream_subject", "scope", "account_name"] {
+        let stored: String =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {column} FROM connections"))).fetch_one(&pool).await.unwrap();
+        said.push_str(&stored);
+    }
+    assert!(said.contains("acct-a-100") && said.contains("ledger.write"), "the answers were read");
+    for c in unseen {
+        assert!(!said.contains(c), "U+{:04X} is stored or shown", c as u32);
+    }
+    assert!(!said.chars().any(char::is_control), "a control character is stored or shown");
+}
+
+/// A setting that somebody saved on a service that no reviewer approved opens nothing. Nobody
+/// without a role is let in for it, and nobody is sent to an authorization address that no
+/// reviewer has seen.
+#[tokio::test]
+async fn a_setting_that_nobody_approved_lets_nobody_in() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    c.groups("erin", &["kronborg-admin"]);
+    let new = json!({ "slug": "ledger", "name": "Ledger", "spec": spec().to_string(), "base_url": l.api });
+    let v = g.api("POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": connects(&l), "secret": SECRET })).await.ok();
+
+    // Saved and not approved: a person without a role gets no session.
+    let mut alice = Browser::at(&g.url);
+    let end = alice.sign_in(&g, &c, "alice").await;
+    assert_eq!(end.location, "/?signin=nothing-to-connect");
+    assert!(!alice.cookies.contains_key(SESSION));
+    // An administrator is in by her role. She is offered nothing to connect there, and cannot begin.
+    let mut erin = Browser::at(&g.url);
+    erin.sign_in(&g, &c, "erin").await;
+    let me = erin.get(&g, "/api/me").await.body;
+    assert_eq!(me["connects"], false, "{me}");
+    assert_eq!(erin.get(&g, "/api/connections/mine").await.body["services"], json!([]));
+    let r = erin.change(&g, "POST", "/api/connections/start", json!({ "service": "ledger" })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("approved"), "{}", r.body);
+    assert!(l.knows.lock().unwrap().asked.is_empty(), "somebody was sent to an authorization address that nobody approved");
+
+    // Approved, it is offered, and she is let in and connects.
+    let accept = json!({ "overrides": { "archiveEntry": { "accept_effect": true }, "restoreEntry": { "accept_effect": true } } });
+    g.api("PATCH", &format!("/revisions/{rev}"), accept).await.ok();
+    g.approve(&rev).await.ok();
+    let end = alice.sign_in(&g, &c, "alice").await;
+    assert_eq!((end.status, end.location.as_str()), (303, "/#/connections"));
+    assert_eq!(erin.get(&g, "/api/me").await.body["connects"], true);
+    let done = alice.connect(&g, &l, "a-100").await;
+    assert_eq!((done.status, done.location.as_str()), (303, "/#/connections?service=ledger&result=connected"), "{}", done.body);
 }
 
 #[tokio::test]
@@ -1383,7 +1533,28 @@ async fn the_setting_is_checked() {
             json!({ "revocation_url": "http://login.example.com/revoke" }),
             "Revocation URL",
         ),
+        ("a token address with a fragment", json!({ "token_url": "https://login.example.com/token#x" }), "fragment"),
+        ("a revocation address with a fragment", json!({ "revocation_url": "https://login.example.com/revoke#x" }), "fragment"),
+        (
+            "an authorization address that sets where the answer goes",
+            json!({ "authorization_url": "https://login.example.com/authorize?redirect_uri=https%3A%2F%2Felsewhere.example%2F" }),
+            "must not set redirect_uri",
+        ),
+        (
+            "an authorization address that sets the state",
+            json!({ "authorization_url": "https://login.example.com/authorize?tenant=t1&state=fixed" }),
+            "must not set state",
+        ),
+        (
+            "an authorization address that sets the client",
+            json!({ "authorization_url": "https://login.example.com/authorize?client_id=other" }),
+            "must not set client_id",
+        ),
         ("no client ID", json!({ "client_id": " " }), "client ID"),
+        ("a client ID with a line break", json!({ "client_id": "kronborg\nx" }), "cannot be seen"),
+        ("a client ID with a character that turns the text", json!({ "client_id": "kron\u{202e}borg" }), "cannot be seen"),
+        ("a scope with a character that draws nothing", json!({ "scope": "ledger.read\u{200b} ledger.write" }), "cannot be seen"),
+        ("a scope with a bell", json!({ "scope": "ledger.read\u{0007}" }), "cannot be seen"),
         ("a client without a secret", json!({ "client_auth": "none" }), "client_auth"),
         ("a setting that nobody knows", json!({ "resource": "x" }), ""),
     ] {
@@ -1395,6 +1566,15 @@ async fn the_setting_is_checked() {
     let r = g.api("PUT", &put, json!({ "identity": connects(&l), "secret": SECRET, "auth": { "type": "bearer" } })).await;
     assert_eq!(r.status, 400, "a shared credential beside it: {}", r.body);
     assert!(g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok()["identity"].is_null(), "a refused setting was stored");
+    // What an authorization server needs besides stays on its address, and the scopes are stored with one space between them.
+    let tenant = format!("{}/authorize?tenant=t1", l.auth);
+    g.api("PUT", &put, with(json!({ "authorization_url": tenant, "scope": " ledger.read\n\tledger.write " }))).await.ok();
+    let stored = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok()["identity"].clone();
+    assert_eq!(
+        (stored["authorization_url"].as_str(), stored["scope"].as_str()),
+        (Some(tenant.as_str()), Some("ledger.read ledger.write")),
+        "{stored}"
+    );
 
     // Stored, it is what a reviewer reads and what an approval is bound to.
     g.api("PUT", &put, with(json!({ "issuer": "https://ledger.example" }))).await.ok();

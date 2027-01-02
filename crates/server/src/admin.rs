@@ -504,6 +504,22 @@ fn check_auth(app: &App, a: &UpstreamAuth) -> Result<(), ApiError> {
 
 /// Checks whose identity the API is to see, and fills in the issuer where only one can be meant.
 /// `apis` are the addresses of the service's API, as its revisions name them.
+/// A setting that is sent to an authorization server and read by a reviewer. It holds nothing that
+/// cannot be seen: no line break or other control character, and nothing that draws nothing or
+/// turns the direction of the text.
+fn seen(name: &str, value: &str) -> Result<(), ApiError> {
+    if value.chars().any(|c| c.is_control() || crate::signin::unseen(c)) {
+        return Err(bad(format!(
+            "{name}: it contains a character that cannot be seen, such as a line break or a zero-width character. Type it again."
+        )));
+    }
+    Ok(())
+}
+
+/// What the gateway sets itself on the address a person is sent to for sign-in (`codeflow::start`).
+const SET_AT_SIGN_IN: [&str; 8] =
+    ["response_type", "client_id", "redirect_uri", "scope", "state", "code_challenge", "code_challenge_method", "nonce"];
+
 async fn check_identity(
     app: &App,
     s: &Service,
@@ -538,6 +554,14 @@ async fn check_identity(
             if parsed.fragment().is_some() {
                 return Err(bad("Authorization URL: it must not contain a fragment."));
             }
+            // An address may carry what this authorization server needs besides, such as a tenant. What the gateway
+            // sets on every sign-in is not for the address to set: it would be sent twice, and which one counts is the server's choice.
+            if let Some((name, _)) = parsed.query_pairs().find(|(k, _)| SET_AT_SIGN_IN.contains(&k.as_ref())) {
+                return Err(bad(format!(
+                    "Authorization URL: it must not set {name}. The gateway sets response_type, client_id, redirect_uri, scope, state, \
+                     the code challenge and nonce itself on every sign-in."
+                )));
+            }
             crate::upstream::encrypted_way(app, parsed.as_str(), "The person signs in there and the answer comes back through it")
                 .await
                 .map_err(|e| bad(format!("Authorization URL: {e}.")))?;
@@ -554,11 +578,14 @@ async fn check_identity(
             if client_id.trim().is_empty() {
                 return Err(bad("The client ID is missing."));
             }
+            let scope = scope.split_whitespace().collect::<Vec<_>>().join(" ");
+            seen("Client ID", client_id.trim())?;
+            seen("Scope", &scope)?;
             if client_auth == crate::codeflow::ClientAuth::None {
                 return Err(bad("This version connects people through a client that has a secret. Set client_auth to basic or post."));
             }
             let issuer = issuer.trim().to_string();
-            if issuer.chars().count() > 300 || issuer.chars().any(char::is_control) {
+            if issuer.chars().count() > 300 || issuer.chars().any(|c| c.is_control() || crate::signin::unseen(c)) {
                 return Err(bad(
                     "Issuer: it is the identifier that the API's authorization server names itself by, an address of up to 300 characters.",
                 ));
@@ -571,7 +598,7 @@ async fn check_identity(
                 authorization_url: parsed.to_string(),
                 token_url,
                 client_id: client_id.trim().to_string(),
-                scope: scope.split_whitespace().collect::<Vec<_>>().join(" "),
+                scope,
                 revocation_url,
                 issuer,
                 client_auth,
@@ -607,7 +634,11 @@ async fn check_identity(
         }
     };
     crate::upstream::token_address_allowed(app, &address, apis).await.map_err(|e| bad(format!("Token URL: {e}.")))?;
-    let (audience, scope) = (audience.trim().to_string(), scope.trim().to_string());
+    let (client_id, audience, scope) =
+        (client_id.trim().to_string(), audience.trim().to_string(), scope.split_whitespace().collect::<Vec<_>>().join(" "));
+    seen("Client ID", &client_id)?;
+    seen("Audience", &audience)?;
+    seen("Scope", &scope)?;
     Ok(Some(UpstreamIdentity::Known(PerCaller::TokenExchange { token_url, client_id, issuer, audience, scope })))
 }
 

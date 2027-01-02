@@ -1,5 +1,5 @@
 // Checks the built page without a browser: loads the page's own worker script, hands it definitions
-// and compares what comes back.
+// and compares what comes back. Then looks at the page with the screen recording and its files.
 //   node scripts/site_check.mjs [directory]     the default directory is target/site
 import { readFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -77,6 +77,21 @@ for (const [what, text] of [["nothing", ""], ["plain words", "hello there"], ["h
   ({ report, failure } = await check(text));
   expect(`${what} is refused with a reason`, [failure, report?.ok, typeof report?.error], [undefined, false, "string"]);
 }
+
+// The page with the screen recording: what it names is there, a phone can begin to play it before it
+// has all of it, and the page runs no script.
+const demo = await readFile(path.join(site, "demo/index.html"), "utf8");
+const named = [...demo.matchAll(/(?:src|poster|href)="([^":]+\.(?:mp4|jpg))"/g)].map((m) => m[1]);
+expect("the demo page names one film and its first picture", [...new Set(named)].sort(), ["kronborg-0.2.1.jpg", "kronborg-0.2.1.mp4"]);
+const film = await readFile(path.join(site, "demo/kronborg-0.2.1.mp4"));
+const picture = await readFile(path.join(site, "demo/kronborg-0.2.1.jpg"));
+expect("the film is an MP4 of at most 5 MB", [film.subarray(4, 8).toString("latin1"), film.length <= 5_000_000], ["ftyp", true]);
+expect("its index comes before its pictures, so it plays while it loads", film.indexOf("moov") > 0 && film.indexOf("moov") < film.indexOf("mdat"), true);
+expect("the first picture is a JPEG of at most 300 KB", [picture[0], picture[1], picture.length <= 300_000], [0xff, 0xd8, true]);
+expect("the film is asked for only when somebody plays it", /<video[^>]*\bcontrols\b[^>]*\bplaysinline\b[^>]*preload="none"/.test(demo), true);
+expect("the demo page runs no script and loads nothing from elsewhere", [/<script/i.test(demo), /media-src 'self'/.test(demo), /(?:src|poster)="https?:/.test(demo)], [false, true, false]);
+const first = await readFile(path.join(site, "index.html"), "utf8");
+expect("the first page leads to the demo", first.includes('href="demo/"'), true);
 
 if (failed) {
   console.error(`${failed} ${failed === 1 ? "check" : "checks"} failed.`);
