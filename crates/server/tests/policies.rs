@@ -486,3 +486,89 @@ async fn both_replicas_hold_what_was_approved_and_count_together() {
     let approved = g.audit("limit=50").await.into_iter().find(|r| r["action"] == "policy.approved").unwrap();
     assert_eq!(approved["detail"]["would"]["seen"], 2);
 }
+
+/// A rule that comes into effect while a call is held open for its approver refuses that call:
+/// a person's yes does not outweigh a rule that refuses.
+#[tokio::test]
+async fn a_held_call_is_refused_by_a_rule_that_came_meanwhile() {
+    let g = start().await;
+    let (_, key) = shop(&g, json!({ "approval_wait_seconds": 20 })).await;
+    in_effect(&g, json!([over_100()])).await;
+    let eve = g.operator("eve", &["approver"]).await;
+    let before = received(&g);
+    let held = refund(&g, &key, json!({ "id": 1003, "body": { "reason": "r", "amount": 500 } }));
+    let approver = async {
+        let mut request = String::new();
+        let started = std::time::Instant::now();
+        while request.is_empty() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the request did not show up");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            request = g.api("GET", "/approvals", Value::Null).await.ok()["waiting"][0]["id"].as_str().unwrap_or("").to_string();
+        }
+        in_effect(&g, json!([over_100(), rule("none-over-300", "args.body.amount > 300", "refuse")])).await;
+        g.api_as(&eve, "POST", &format!("/approvals/{request}/approve"), json!({})).await.ok();
+    };
+    let (r, ()) = tokio::join!(held, approver);
+    assert_eq!((r["isError"].clone(), received(&g)), (json!(true), before), "{r}");
+    assert!(text(&r).contains("A rule of this server refuses this call"), "{r}");
+    let record = last_call(&g).await;
+    assert_eq!(
+        (record["outcome"].as_str(), record["detail"]["policy"]["rules"][1]["outcome"].as_str()),
+        (Some("policy_refused"), Some("refuse")),
+        "{record}"
+    );
+}
+
+/// Rules are a server's own. The same tool on another server is not held by them.
+#[tokio::test]
+async fn the_rules_of_one_server_hold_nothing_on_another() {
+    let g = start().await;
+    let (svc, key) = shop(&g, json!({})).await;
+    let bot = g.api("GET", "/consumers", Value::Null).await.ok()[0]["id"].as_str().unwrap().to_string();
+    let free = json!({ "slug": "free", "name": "Free", "members": [{ "service_id": svc }], "confirm_by": "inbox", "approval_wait_seconds": 0,
+                       "confirm_at": null, "access": [{ "subject": format!("consumer:{bot}"), "max_risk": "destructive" }] });
+    g.api("POST", "/servers", free).await.ok();
+    in_effect(&g, json!([over_100()])).await;
+    let params = json!({ "name": TOOL, "arguments": { "id": 1003, "body": { "reason": "r", "amount": 500 } },
+                         "_meta": { "io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "1" },
+                                    "io.modelcontextprotocol/clientCapabilities": {} } });
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params }).to_string();
+    let headers = [("mcp-protocol-version", MODERN), ("mcp-method", "tools/call"), ("mcp-name", TOOL)];
+    let before = received(&g);
+    let r = g.send("free", &key, &headers, body.clone()).await.ok()["result"].clone();
+    assert_eq!((r["isError"].clone(), received(&g)), (json!(false), before + 1), "{r}");
+    let r = g.send("ops", &key, &headers, body).await.ok()["result"].clone();
+    assert!(waits(&r), "{r}");
+    assert_eq!(g.api("GET", "/servers/free/policies", Value::Null).await.ok()["live"], Value::Null);
+}
+
+/// A reviewer accepted the API's claim that a form of the call only previews, so that form is not
+/// confirmed for its risk. A rule holds it all the same: the claim is the API's.
+#[tokio::test]
+async fn a_rule_holds_the_preview_form_of_a_call_too() {
+    let g = start().await;
+    let new = json!({ "slug": "shop", "name": "Shop", "spec": spec(true).to_string(), "base_url": g.demo_url,
+                      "auth": { "type": "header", "name": "X-Api-Key" }, "secret": kronborg::demo::API_KEY });
+    let v = g.api("POST", "/services", new).await.ok();
+    let revision = v["revision"].as_str().unwrap();
+    g.api(
+        "PATCH",
+        &format!("/revisions/{revision}"),
+        json!({ "overrides": { "refundOrder": { "accept_effect": true, "accept_preview": true } } }),
+    )
+    .await
+    .ok();
+    g.approve(revision).await.ok();
+    let (agent, key) = g.consumer("bot").await;
+    let server = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": v["id"] }], "confirm_by": "inbox", "approval_wait_seconds": 0,
+                         "access": [{ "subject": format!("consumer:{agent}"), "max_risk": "destructive" }] });
+    g.api("POST", "/servers", server).await.ok();
+    let preview = json!({ "id": 1003, "dry_run": true, "body": { "reason": "r", "amount": 500 } });
+    let r = refund(&g, &key, preview.clone()).await;
+    assert_eq!(r["isError"], json!(false), "{r}");
+    assert!(!waits(&r), "a preview is not confirmed for its risk: {r}");
+    assert_eq!(last_call(&g).await["detail"]["preview"], true);
+    in_effect(&g, json!([over_100()])).await;
+    let r = refund(&g, &key, preview).await;
+    assert!(waits(&r), "{r}");
+}

@@ -873,6 +873,12 @@ mod tests {
                 json!({ "lines": (0..200).collect::<Vec<u32>>() }),
                 Outcome::Unevaluated(Why::Limit),
             ),
+            // A little over the most rounds a condition may make, and far from the limit of time.
+            (
+                "args.lines.all(a, args.lines.all(b, a + b >= 0))",
+                json!({ "lines": (0..101).collect::<Vec<u32>>() }),
+                Outcome::Unevaluated(Why::Limit),
+            ),
         ] {
             let s = set(vec![rule("r", when, Effect::Refuse)]);
             assert_eq!(outcomes(&s.judge("t", &args)), vec![("r", expected)], "{when} with {args}");
@@ -900,6 +906,11 @@ mod tests {
         assert!(took < Duration::from_millis(500), "took {took:?}");
         assert!(v.hits.iter().any(|h| h.outcome == Outcome::Unevaluated(Why::Limit)), "{:?}", outcomes(&v));
         assert_eq!(v.hits.len(), MAX_RULES, "every rule either held the call or could not be evaluated");
+    }
+
+    #[test]
+    fn the_limits_are_set_on_the_engine() {
+        assert_eq!(env().options().max_iterations(), MAX_ITERATIONS);
     }
 
     #[test]
