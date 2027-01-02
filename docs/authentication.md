@@ -21,6 +21,8 @@ The gateway acts as an OAuth resource server. It publishes [protected resource m
 
 The user's groups come from the `groups` claim (`KRONBORG_OIDC_GROUPS_CLAIM`), for rules such as `group:support`.
 
+By default the API behind a tool does not learn who the person is: every caller shares the service's credential. A service can exchange the person's token for one of their own at the API instead. [Each caller as themselves at your API](upstream-identity.md) has the settings.
+
 The issuer's signing keys are kept for an hour. They are read again when a token names a key that is not among them, at most every 30 seconds for each issuer. While an issuer does not answer, the keys it gave last stay valid, and nobody who signs in elsewhere waits for it.
 
 ### More than one issuer

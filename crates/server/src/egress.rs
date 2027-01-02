@@ -125,6 +125,45 @@ impl Egress {
             _ => Ok(u),
         }
     }
+
+    /// Whether a request to `url` stays inside the networks that the operator opened with
+    /// `KRONBORG_EGRESS_ALLOW`: every address it can be connected to is in one of them. A name is
+    /// looked up for this, and a name that is not found is not inside.
+    ///
+    /// Asked before something that must not travel in the open is sent without encryption.
+    pub async fn inside(&self, url: &url::Url) -> bool {
+        let within = |ip: IpAddr| {
+            let ip = ip.to_canonical();
+            !forbidden(ip) && self.allow.iter().any(|n| n.contains(&ip))
+        };
+        match url.host() {
+            Some(url::Host::Ipv4(v)) => within(IpAddr::V4(v)),
+            Some(url::Host::Ipv6(v)) => within(IpAddr::V6(v)),
+            Some(url::Host::Domain(name)) => {
+                let Ok(found) = tokio::net::lookup_host((name, 0)).await else { return false };
+                // The addresses the client would connect to are the permitted ones. All of them have to be inside.
+                let reachable: Vec<IpAddr> = found.map(|a| a.ip()).filter(|ip| permitted(*ip, &self.allow)).collect();
+                !reachable.is_empty() && reachable.into_iter().all(within)
+            }
+            None => false,
+        }
+    }
+}
+
+/// The host and the port that an address leads to, in one spelling: lower case, without a dot at
+/// the end of the name, the port written out, and an IPv4 address that is written as IPv6 as IPv4.
+/// Two addresses with the same answer reach the same listener, whatever their scheme and path say.
+pub fn host_and_port(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    let host = match u.host()? {
+        url::Host::Domain(d) => d.trim_end_matches('.').to_ascii_lowercase(),
+        url::Host::Ipv4(v) => v.to_string(),
+        url::Host::Ipv6(v) => match IpAddr::V6(v).to_canonical() {
+            IpAddr::V4(v4) => v4.to_string(),
+            v6 => format!("[{v6}]"),
+        },
+    };
+    Some(format!("{host}:{}", u.port_or_known_default()?))
 }
 
 /// Reads a body but stops at `limit` bytes. The flag says whether it was cut.
@@ -163,6 +202,34 @@ pub fn explain(e: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_listener_has_one_spelling() {
+        let same = |a: &str, b: &str| host_and_port(a).is_some() && host_and_port(a) == host_and_port(b);
+        assert!(same("https://api.example.com", "https://API.Example.COM:443/oauth/token"));
+        assert!(same("https://api.example.com", "https://api.example.com./x?y=1"));
+        assert!(same("https://api.example.com", "http://api.example.com:443"), "the scheme does not make another listener");
+        assert!(same("http://127.0.0.1:8080/v1", "http://[::ffff:127.0.0.1]:8080"));
+        assert!(same("http://127.0.0.1/", "http://2130706433:80/"));
+        assert!(!same("https://api.example.com", "https://login.example.com"));
+        assert!(!same("https://api.example.com", "https://api.example.com:8443"));
+        assert!(!same("https://api.example.com", "https://api.example.com.evil.test"));
+        assert_eq!(host_and_port("not an address"), None);
+    }
+
+    #[tokio::test]
+    async fn inside_means_every_address_is_in_an_opened_network() {
+        let at = |u: &str| url::Url::parse(u).unwrap();
+        let none = Egress::new(vec![]).unwrap();
+        let loopback = Egress::new(vec!["127.0.0.0/8".parse().unwrap()]).unwrap();
+        assert!(!none.inside(&at("http://127.0.0.1:9/token")).await);
+        assert!(loopback.inside(&at("http://127.0.0.1:9/token")).await);
+        assert!(loopback.inside(&at("http://[::ffff:127.0.0.1]:9/token")).await);
+        assert!(!loopback.inside(&at("http://10.0.0.8/token")).await);
+        assert!(!loopback.inside(&at("http://93.184.216.34/token")).await, "a public address is not inside, it is merely reachable");
+        assert!(!loopback.inside(&at("http://169.254.169.254/token")).await);
+        assert!(!loopback.inside(&at("http://no-such-name.invalid/token")).await);
+    }
 
     #[test]
     fn blocks_private_space_and_never_allows_metadata() {

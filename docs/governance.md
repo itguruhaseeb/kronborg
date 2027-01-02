@@ -262,7 +262,7 @@ The undo tool gets the parameters it requires, with the call's value where the c
 
 A replica that stops while an undo is at the API leaves it without an end. After eleven minutes, which is longer than any API is given to answer, that counts as an end that is not known.
 
-**When it is not offered.** The page says why: the time is over, the arguments were erased, the server is turned off, the tool changed since the call or is withheld after a [change at the source](#when-a-source-changes), the tool no longer declares this undo or a reviewer no longer accepts the declaration, or the undo tool is not served on that server any more.
+**When it is not offered.** The page says why: the time is over, the arguments were erased, the server is turned off, the tool changed since the call or is withheld after a [change at the source](#when-a-source-changes), the tool no longer declares this undo or a reviewer no longer accepts the declaration, or the undo tool is not served on that server any more. It is never offered for a call on a service whose API sees [each caller as themselves](upstream-identity.md): nothing is kept of such a call, because the gateway could only take it back as somebody else.
 
 **On record.** The start (`undo.start`) and the end (`undo.end`, with the outcome `ok`, `refused`, `not_sent` or `unknown`) are in the [audit log](#audit-log) under the approver's name, with the call they belong to, the names of the arguments, a keyed digest of them and the API's status. The start is stored in the same transaction that takes the call, before anything is sent. The run's page says who undid the call. An undo is not a step of the agent's run and does not count in its totals.
 

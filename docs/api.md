@@ -27,7 +27,7 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `GET /api/services/{id}` | any | One service with its revisions |
 | `PATCH /api/services/{id}` | publisher | Changes `name`, `owner`, `source_url` or `settings` |
 | `DELETE /api/services/{id}` | admin | Removes a service that no server uses |
-| `PUT /api/services/{id}/credential` | publisher, or admin | Stores the upstream credential. With [two-person review](governance.md#reviews), storing, replacing or removing the credential of a service that has a live revision needs admin, and is 403 for anyone else |
+| `PUT /api/services/{id}/credential` | publisher, or admin | Stores the upstream credential. With [two-person review](governance.md#reviews), storing, replacing or removing the credential of a service that has a live revision needs admin, and is 403 for anyone else In place of `auth`, `identity` makes the API see [each caller as themselves](upstream-identity.md), with the client secret as `secret` |
 | `POST /api/services/{id}/revisions` | publisher | Submits a new definition |
 | `POST /api/services/{id}/edit` | publisher or reviewer | Opens a copy of the live revision for changes |
 | `POST /api/services/{id}/check` | publisher | Checks the source for changes now |
@@ -122,6 +122,14 @@ api POST /servers "$(jq -n --arg s "$(jq -r .id <<<"$service")" --arg c "agent:$
 
 For `basic`, the secret is `user:password`.
 
+**Each caller as themselves** (`identity`), in place of `auth`, with the gateway's client secret given separately. [Each caller as themselves at your API](upstream-identity.md) says what the fields mean:
+
+```json
+{"mode": "token_exchange", "token_url": "https://...", "client_id": "...", "issuer": "https://...", "audience": "...", "scope": "..."}
+```
+
+`issuer` may be left out where the gateway trusts one issuer, and `audience` and `scope` may be empty. `token_url` may be left out too, and the `token_endpoint` that the issuer publishes is then used. It has to start with `https://` unless it is inside the networks of `KRONBORG_EGRESS_ALLOW`, and it is refused (400) where it has the host and port of the service's API. A service shows it as `identity`, and a revision shows it under `credential.identity`, where it is part of what an approval names. Beside it, `credential.tokens_sent_to` says where every caller's sign-in token goes: `address`, `published` (true where the issuer's address is used) and `encrypted`. A record of a call on such a service has `detail.identity`: `mode`, `issuer` and `subject` of the caller, and `upstream_subject`, which is the subject of the token the API was sent where that token says one. No token is in any record.
+
 **Overrides** of a revision, by tool name:
 
 ```json
@@ -142,8 +150,8 @@ For `basic`, the secret is `user:password`.
 | `asked` | `confirmation_requested`, `confirmation_unavailable`, `approval_requested`, `waiting_for_approval` |
 | `limit` | `rate_limited`, `quota_exceeded`, `too_many`, `approval_inbox_full` |
 | `budget` | `budget_exceeded` |
-| `check` | `invalid_arguments`, `bad_arguments`, `misconfigured`, `confirmation_rejected`, `approval_outdated`, `approval_too_large` |
-| `unavailable` | `quota_unavailable`, `budget_unavailable`, `approval_unavailable`, `not_current` |
+| `check` | `invalid_arguments`, `bad_arguments`, `misconfigured`, `confirmation_rejected`, `approval_outdated`, `approval_too_large`, `no_person`, `identity_refused` |
+| `unavailable` | `quota_unavailable`, `budget_unavailable`, `approval_unavailable`, `not_current`, `identity_unavailable` |
 
 Every other outcome but `ok` is of a call that got past the gateway and failed there, or that the client ended. To read the records behind a group, pass its outcomes to `GET /api/audit` as `outcome`, with commas between them.
 

@@ -70,6 +70,9 @@ jobs:
       - name: Sign-in to the console through Keycloak, in a browser, and a tool call as a Keycloak user
         run: NODE_PATH="$RUNNER_TEMP/browser/node_modules" scripts/signin_check.sh
         env: { BIN: target/debug/kronborg }
+      - name: Token exchange with Keycloak, so that an API sees two Keycloak users as themselves
+        run: scripts/exchange_check.sh
+        env: { BIN: target/debug/kronborg }
 
   # The same checks with the tools of macOS are in macos.yml, which says why they are not here.
 

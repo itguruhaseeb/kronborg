@@ -292,6 +292,21 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
         stop!("invalid_arguments", format!("The arguments do not match the tool's schema:\n- {}", problems.join("\n- ")));
     }
 
+    // A service where the API sees each caller as themselves is called for a person who signed in
+    // at the issuer it names. Asked here, before anybody is asked to approve: a call that cannot be
+    // sent needs no approval.
+    if let Some(identity) = &tool.service.service.identity {
+        rec.detail["identity"] = json!({ "mode": identity.mode() });
+        match upstream::callable_as(identity, rq.caller.person.as_ref()) {
+            Ok(()) => {
+                let p = rq.caller.person.as_ref().expect("a person was found");
+                rec.detail["identity"]["issuer"] = p.issuer.as_str().into();
+                rec.detail["identity"]["subject"] = p.subject.as_str().into();
+            }
+            Err(e) => stop!(e.code(), e.to_string()),
+        }
+    }
+
     // The declared preview form changes nothing, so it needs no confirmation. The tool carries a
     // preview only if a reviewer accepted the declaration; otherwise this is the full call.
     let preview = tool.tool.effect_in_force().is_some_and(|e| args.as_object().is_some_and(|a| e.is_preview(a)));
@@ -452,7 +467,7 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     let at_upstream = app.at_upstream(&rq.caller.label);
     let args = args.as_object().cloned().unwrap_or_default();
     let sent = tokio::select! {
-        r = upstream::call(app, &tool.service, &tool.tool, &args, &traceparent) => r,
+        r = upstream::call(app, &tool.service, &tool.tool, &args, &traceparent, rq.caller.person.as_ref()) => r,
         stop = app.until_stopped(rq.caller) => {
             // The call is at the upstream, which may have acted on it or may yet. What it answers
             // is not passed on, and the record says that the call had left.
@@ -478,6 +493,10 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     };
     if let Some(s) = reply.status {
         rec.detail["status"] = s.into();
+    }
+    if let Some(who) = &reply.acted_as {
+        // The subject that the exchanged token names: who the API saw. Never the token.
+        rec.detail["identity"]["upstream_subject"] = who.as_str().into();
     }
     rec.detail["bytes"] = reply.bytes.into();
     let is_error = reply.is_error;

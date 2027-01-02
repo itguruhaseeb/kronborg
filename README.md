@@ -193,6 +193,7 @@ Where Kronborg stands today, and what it does not promise, is said [above](#why-
 | [Configuration](docs/configuration.md) | Every setting |
 | [Sign-in and OAuth](docs/authentication.md) | API keys, OpenID Connect, roles |
 | [Sign-in to the console](docs/sign-in.md) | People sign in with their company account: Keycloak, Microsoft Entra ID, Okta |
+| [Each caller as themselves at your API](docs/upstream-identity.md) | Token exchange, so that your API applies each person's own permissions |
 | [Management API](docs/api.md) | Automate everything the console does |
 | [Architecture](docs/architecture.md) | How it works and why |
 | [Security](docs/security.md) | Threat model and known limits |

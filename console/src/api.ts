@@ -7,6 +7,18 @@ export type Auth =
   | { type: "header" | "query"; name: string }
   | { type: "client_credentials"; token_url: string; client_id: string; scope: string };
 
+/** Whose identity the API sees, where that is each caller's own. Absent: every caller shares the credential. */
+export type Identity = {
+  /** `token_exchange`, or a mode of a later version, which this console names and cannot set. */
+  mode: string;
+  token_url?: string;
+  client_id?: string;
+  /** The issuer whose sign-ins are exchanged. */
+  issuer?: string;
+  audience?: string;
+  scope?: string;
+};
+
 export interface Me {
   label: string;
   roles: Role[];
@@ -85,6 +97,7 @@ export interface Service {
   owner: string;
   source_url: string;
   auth: Auth;
+  identity?: Identity;
   settings: Settings;
   last_check: { at: string; result: string; message: string } | null;
   /** Who chose the source URL. They count as authors of what is read from it. Empty if nobody is on record. */
@@ -156,6 +169,14 @@ export interface Revision extends Omit<RevisionRow, "tools"> {
     version: number;
     stored: boolean;
     auth: Auth;
+    /** Set where the API sees each caller as themselves. */
+    identity?: Identity;
+    /**
+     * Where every caller's sign-in token is sent, for token exchange: the address in use, whether it is the one the
+     * issuer publishes (none is written), and whether the way there is encrypted. The address is null while the
+     * issuer's metadata cannot be read.
+     */
+    tokens_sent_to?: { address: string | null; published: boolean; encrypted: boolean | null };
     /** The host the secret is bound to. */
     origin: string | null;
     /** Who last stored or removed it. Nobody is named where 0.1 did. */
