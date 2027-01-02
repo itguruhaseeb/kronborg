@@ -1114,3 +1114,249 @@ fn unset_again(at: &str) -> Value {
     i.as_object_mut().unwrap().remove("token_url");
     i
 }
+
+// ---------- Another token exchange setting on a live service waits for a second person ----------
+
+/// The service "who" with token exchange, live, under two-person review: the administrator
+/// stored the setting, so another person approved the revision. Every signed-in person may use
+/// it on the server "ops". Returns the service's id and that reviewer's token.
+async fn reviewed(g: &Gateway, base: &str, credential: Value) -> (String, String) {
+    let rae = g.operator("rae", &["reviewer"]).await;
+    let new = json!({ "slug": "who", "name": "Who", "spec": spec().to_string(), "base_url": base });
+    let v = g.api("POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    g.api("PUT", &format!("/services/{svc}/credential"), credential).await.ok();
+    let r = g.api_as(&rae, "GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+    g.api_as(&rae, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": r["content_hash"] })).await.ok();
+    let s = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "confirm_by": "client",
+        "access": [{ "subject": "authenticated", "max_risk": "destructive", "skip_confirmation": true }] });
+    g.api("POST", "/servers", s).await.ok();
+    (svc, rae)
+}
+
+/// Who the API sees when this person calls, with a token that the gateway has not seen before,
+/// so that nothing kept from an earlier exchange answers.
+async fn seen_as(g: &Gateway, idp: &Issuer, sub: &str) -> Value {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let token = person(idp, g, sub, json!({ "jti": format!("call-{}", NEXT.fetch_add(1, Ordering::SeqCst)) }));
+    tool(g, &token, "who_whoami", json!({})).await["structuredContent"]["you_are"].clone()
+}
+
+async fn shown(g: &Gateway, svc: &str) -> Value {
+    g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok()
+}
+
+/// The newest record of an action.
+async fn newest(g: &Gateway, action: &str) -> Value {
+    g.audit("limit=1000").await.into_iter().find(|r| r["action"] == action).unwrap_or_else(|| panic!("no record of {action}"))
+}
+
+/// Every caller's company token is sent to the token address. So with two-person review another
+/// one under tools that are in use is not for one person to decide, an administrator included.
+#[tokio::test]
+async fn another_token_address_on_a_live_service_waits_for_a_second_person() {
+    let idp = issuer().await;
+    let g = start_with(&["--oidc-issuers", &idp.url, "--two-person-review"]).await;
+    let (seen, base, at) = stand_ins().await;
+    // Another token endpoint, which writes down what it is asked in a list of its own.
+    let (other, _, there) = stand_ins().await;
+    let (svc, rae) = reviewed(&g, &base, json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
+    let put = format!("/services/{svc}/credential");
+    assert_eq!(seen_as(&g, &idp, "erin").await, "up-erin");
+    assert_eq!(seen.exchanges.lock().unwrap().len(), 1);
+
+    // An administrator stores another token address. It is taken, and nothing of it is in effect.
+    let r = g.api("PUT", &put, json!({ "identity": exchange_at(&there), "secret": SECRET })).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(r.body["waits"], true, "{}", r.body);
+    let mark = r.body["sign_in_change"]["mark"].as_str().unwrap().to_string();
+    let page = shown(&g, &svc).await;
+    assert_eq!(page["identity"]["token_url"], format!("{at}/token"), "{page}");
+    assert_eq!(page["sign_in_change"]["identity"]["token_url"], format!("{there}/token"), "{page}");
+    assert_eq!(page["sign_in_change"]["stored_by_you"], true, "{page}");
+    assert!(!page.to_string().contains(SECRET), "the page shows the client secret");
+    for who in ["erin", "frank"] {
+        assert_eq!(seen_as(&g, &idp, who).await, format!("up-{who}"));
+    }
+    assert_eq!(seen.exchanges.lock().unwrap().len(), 3, "calls go on with the approved setting");
+    assert!(other.exchanges.lock().unwrap().is_empty(), "a caller's token went to an address that nobody approved");
+
+    // The one who stored it cannot approve it. A publisher decides nothing, and stores nothing.
+    let decide = json!({ "mark": mark, "note": "the provider moved" });
+    let approve = format!("/services/{svc}/approve-sign-in");
+    let r = g.api("POST", &approve, decide.clone()).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(r.body.to_string().contains("Every caller's sign-in token is sent to the address it names"), "{}", r.body);
+    let pat = g.operator("pat", &["publisher"]).await;
+    for what in ["approve", "reject"] {
+        let r = g.api_as(&pat, "POST", &format!("/services/{svc}/{what}-sign-in"), decide.clone()).await;
+        assert_eq!(r.status, 403, "{}", r.body);
+    }
+    let r = g.api_as(&pat, "PUT", &put, json!({ "identity": exchange_at(&there), "secret": SECRET })).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(shown(&g, &svc).await["sign_in_change"]["mark"], mark, "the change that waits is the administrator's");
+    assert_eq!(seen_as(&g, &idp, "erin").await, "up-erin");
+    assert!(other.exchanges.lock().unwrap().is_empty());
+
+    // Another person approves. From then on callers' tokens are exchanged at the new address, and only there.
+    g.api_as(&rae, "POST", &approve, decide.clone()).await.ok();
+    let page = shown(&g, &svc).await;
+    assert_eq!(page["identity"]["token_url"], format!("{there}/token"), "{page}");
+    assert!(page["sign_in_change"].is_null(), "{page}");
+    let before = seen.exchanges.lock().unwrap().len();
+    assert_eq!(seen_as(&g, &idp, "gina").await, "up-gina");
+    assert_eq!(other.exchanges.lock().unwrap().len(), 1);
+    assert_eq!(seen.exchanges.lock().unwrap().len(), before, "the address that was replaced was asked again");
+    // The decision is gone with it: nobody decides twice.
+    let r = g.api_as(&rae, "POST", &approve, decide).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+
+    // On record: who stored it, what it was and would be, and who approved. No secret and no token.
+    let proposed = newest(&g, "sign_in.proposed").await;
+    assert_eq!(proposed["detail"]["identity"]["token_url"], format!("{there}/token"), "{proposed}");
+    assert_eq!(proposed["detail"]["identity_before"]["token_url"], format!("{at}/token"), "{proposed}");
+    assert_eq!(proposed["detail"]["mark"], mark);
+    let approved = newest(&g, "sign_in.approved").await;
+    assert_eq!(approved["actor"], "operator:rae", "{approved}");
+    assert_eq!(approved["detail"]["stored_by"], proposed["actor"], "{approved}");
+    assert_eq!(approved["detail"]["note"], "the provider moved");
+    let all = serde_json::to_string(&g.audit("limit=1000").await).unwrap();
+    for secret in [SECRET, "made-by-the-stand-in"] {
+        assert!(!all.contains(secret), "the audit log holds {secret}");
+    }
+}
+
+/// The audience, the scope and the client decide what the exchanged token can do, so each of
+/// them waits like the address. A new client secret for the same setting is no other setting.
+#[tokio::test]
+async fn every_part_of_the_setting_waits_and_a_new_secret_alone_does_not() {
+    let idp = issuer().await;
+    let g = start_with(&["--oidc-issuers", &idp.url, "--two-person-review"]).await;
+    let (seen, base, at) = stand_ins().await;
+    let (svc, rae) = reviewed(&g, &base, json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
+    let put = format!("/services/{svc}/credential");
+    let mut marks = vec![];
+    for (part, value) in [("audience", "another-api"), ("scope", "things.read things.write"), ("client_id", "another-client")] {
+        let mut wider = exchange_at(&at);
+        wider[part] = value.into();
+        let r = g.api("PUT", &put, json!({ "identity": wider, "secret": SECRET })).await;
+        assert_eq!((r.status, &r.body["waits"]), (202, &json!(true)), "another {part}: {}", r.body);
+        let page = shown(&g, &svc).await;
+        assert_eq!(page["identity"][part], exchange_at(&at)[part], "another {part} is in effect: {page}");
+        assert_eq!(page["sign_in_change"]["identity"][part], value, "{page}");
+        // One waits at a time: the later one took the earlier one's place, and the record says which.
+        let proposed = newest(&g, "sign_in.proposed").await;
+        assert_eq!(proposed["detail"]["replaces"], json!(marks.last()), "{proposed}");
+        marks.push(page["sign_in_change"]["mark"].as_str().unwrap().to_string());
+    }
+    // Calls are still asked for as approved: the audience, the scope and the client.
+    assert_eq!(seen_as(&g, &idp, "erin").await, "up-erin");
+    let asked = seen.exchanges.lock().unwrap().last().cloned().unwrap();
+    assert_eq!((asked["audience"].as_str(), asked["scope"].as_str()), ("who-api", "things.read"));
+    assert_eq!(asked["authorization"], format!("Basic {}", STANDARD.encode(format!("{CLIENT}:{SECRET}"))));
+
+    // The setting as it is, with its secret once more: in effect at once, and what waits stays.
+    let r = g.api("PUT", &put, json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.get("waits").is_none(), "{}", r.body);
+    assert_eq!(shown(&g, &svc).await["sign_in_change"]["mark"], marks[2]);
+
+    // A reviewer turns it down. The service keeps what it has, and an earlier mark decides nothing.
+    let reject = format!("/services/{svc}/reject-sign-in");
+    let r = g.api_as(&rae, "POST", &reject, json!({ "mark": marks[1] })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    g.api_as(&rae, "POST", &reject, json!({ "mark": marks[2], "note": "not our client" })).await.ok();
+    let page = shown(&g, &svc).await;
+    assert!(page["sign_in_change"].is_null(), "{page}");
+    assert_eq!(page["identity"]["client_id"], CLIENT, "{page}");
+    let rejected = newest(&g, "sign_in.rejected").await;
+    assert_eq!(rejected["detail"]["identity"]["client_id"], "another-client", "{rejected}");
+    assert_eq!(rejected["detail"]["kept"]["client_id"], CLIENT, "{rejected}");
+    assert_eq!(seen_as(&g, &idp, "erin").await, "up-erin");
+}
+
+/// The issuer says whose sign-ins are exchanged at all. Another one waits like the address.
+#[tokio::test]
+async fn another_issuer_on_a_live_service_waits_for_a_second_person() {
+    let (one, two) = (issuer().await, issuer().await);
+    let both = format!("{},{}", one.url, two.url);
+    let g = start_with(&["--oidc-issuers", &both, "--two-person-review"]).await;
+    let (seen, base, at) = stand_ins().await;
+    let from = |idp: &Issuer| {
+        let mut i = exchange_at(&at);
+        i["issuer"] = idp.url.clone().into();
+        i
+    };
+    let (svc, rae) = reviewed(&g, &base, json!({ "identity": from(&one), "secret": SECRET })).await;
+    let r = g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": from(&two), "secret": SECRET })).await;
+    assert_eq!((r.status, &r.body["waits"]), (202, &json!(true)), "{}", r.body);
+    // Until somebody else approved, the sign-ins of the approved issuer are exchanged and no others.
+    assert_eq!(seen_as(&g, &one, "erin").await, "up-erin");
+    assert!(seen_as(&g, &two, "mallory").await.is_null());
+    assert_eq!(seen.exchanges.lock().unwrap().len(), 1, "a token of the issuer that waits was sent to the token address");
+
+    let mark = r.body["sign_in_change"]["mark"].clone();
+    g.api_as(&rae, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await.ok();
+    assert_eq!(seen_as(&g, &two, "frank").await, "up-frank");
+    assert!(seen_as(&g, &one, "erin").await.is_null(), "a sign-in of the issuer that was replaced is still exchanged");
+    assert_eq!(seen.exchanges.lock().unwrap().len(), 2);
+}
+
+/// A service whose callers share one credential is changed to token exchange: from then on
+/// every caller's token would go to the token address. That waits as well, and until it is
+/// approved calls carry the shared credential and no caller's token goes anywhere.
+#[tokio::test]
+async fn a_live_service_changed_to_token_exchange_keeps_its_credential_until_a_second_person_approves() {
+    const SHARED: &str = "one-for-all-5d2e91";
+    let idp = issuer().await;
+    let g = start_with(&["--oidc-issuers", &idp.url, "--two-person-review"]).await;
+    let (seen, base, at) = stand_ins().await;
+    let (svc, rae) = reviewed(&g, &base, json!({ "auth": { "type": "bearer" }, "secret": SHARED })).await;
+    let sent = || seen.api.lock().unwrap().last().map(|(auth, _)| auth.clone()).unwrap();
+    seen_as(&g, &idp, "erin").await;
+    assert_eq!(sent(), format!("Bearer {SHARED}"));
+
+    let r = g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
+    assert_eq!((r.status, &r.body["waits"]), (202, &json!(true)), "{}", r.body);
+    let page = shown(&g, &svc).await;
+    assert!(page.get("identity").is_none_or(Value::is_null), "{page}");
+    assert_eq!(page["sign_in_change"]["identity"]["mode"], "token_exchange", "{page}");
+    seen_as(&g, &idp, "erin").await;
+    assert_eq!(sent(), format!("Bearer {SHARED}"), "the credential that was approved is no longer sent");
+    assert!(seen.exchanges.lock().unwrap().is_empty(), "a caller's token went to an address that nobody approved");
+
+    let mark = page["sign_in_change"]["mark"].clone();
+    g.api_as(&rae, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await.ok();
+    assert_eq!(seen_as(&g, &idp, "erin").await, "up-erin");
+    assert_eq!(seen.exchanges.lock().unwrap().len(), 1);
+    assert!(sent().ends_with(".made-by-the-stand-in"), "{}", sent());
+    for request in seen.carried.lock().unwrap().iter().rev().take(1) {
+        assert!(!request.contains(SHARED), "the shared credential went out with a caller's own token:\n{request}");
+    }
+}
+
+/// Without two-person review one administrator changes it, as everything else. The record says
+/// that one person decided where every caller's token goes.
+#[tokio::test]
+async fn without_two_person_review_one_person_changes_it_and_the_record_says_so() {
+    let idp = issuer().await;
+    let g = start_with(&["--oidc-issuers", &idp.url]).await;
+    let (seen, base, at) = stand_ins().await;
+    let (other, _, there) = stand_ins().await;
+    let (svc, ..) = ready(&g, &base, &at, json!({})).await;
+    let put = format!("/services/{svc}/credential");
+    // A new client secret for the setting as it is: nobody decided anything about where tokens go.
+    g.api("PUT", &put, json!({ "identity": exchange_at(&at), "secret": SECRET })).await.ok();
+    let same = newest(&g, "service.credential").await;
+    assert!(same["detail"].get("decided_by_one_person").is_none(), "{same}");
+
+    let r = g.api("PUT", &put, json!({ "identity": exchange_at(&there), "secret": SECRET })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.get("waits").is_none(), "{}", r.body);
+    assert_eq!(seen_as(&g, &idp, "erin").await, "up-erin");
+    assert_eq!((seen.exchanges.lock().unwrap().len(), other.exchanges.lock().unwrap().len()), (0, 1));
+    let changed = newest(&g, "service.credential").await;
+    assert_eq!(changed["detail"]["decided_by_one_person"], true, "{changed}");
+    assert_eq!(changed["detail"]["identity"]["token_url"], format!("{there}/token"), "{changed}");
+    assert_eq!(changed["detail"]["identity_before"]["token_url"], format!("{at}/token"), "{changed}");
+}

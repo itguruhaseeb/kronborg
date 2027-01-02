@@ -77,7 +77,26 @@ curl -X PUT "$URL/api/services/$SERVICE/credential" -H "Authorization: Bearer $T
 
 `auth` is left out or `none`: the API gets the exchanged token and no other credential. To go back to a shared credential, store one with `auth` and without `identity`.
 
-**It is part of what a reviewer approves.** The review page says in words that every caller's sign-in token is sent to the token address, and shows the address that is in use, also where it is the issuer's published one. It shows the mode, the client, the audience, the scope and the issuer, and the approval is bound to them: if any of them changes after a reviewer read the page, the approval is answered with 409 until the page is read again. With [two-person review](governance.md#reviews), whoever set them cannot approve the service, and on a service that is live only an admin may change them.
+**It is part of what a reviewer approves.** The review page says in words that every caller's sign-in token is sent to the token address, and shows the address that is in use, also where it is the issuer's published one. It shows the mode, the client, the audience, the scope and the issuer, and the approval is bound to them: if any of them changes after a reviewer read the page, the approval is answered with 409 until the page is read again. With [two-person review](governance.md#reviews), whoever set them cannot approve the service, and on a service that is live only an administrator may store another setting, which then [waits for a second person](#another-setting-on-a-live-service-waits-for-a-second-person).
+
+### Another setting on a live service waits for a second person
+
+Every caller's company sign-in token is sent to the token address, and the client, the audience and the scope decide what comes back for it. So on a service with a live revision, another token exchange setting is not for one person to put under tools that are in use. That is every change of the setting but a new client secret: the token address, the client, the audience, the scope, the issuer, and also giving token exchange to a live service that had another credential.
+
+With [two-person review](governance.md#reviews) on:
+
+- **Storing it puts nothing in effect.** `PUT /api/services/{id}/credential` by an administrator answers 202 with `"waits": true`. Calls go out as they did: exchanged at the address the service holds, as the client, for the audience and with the scope it holds, or with the shared credential it had. No caller's token is sent to the address that waits.
+- **The page shows both.** The service's page says at its top that another token exchange setting waits, who stored it and when, and each part that differs: what the service holds, and what it would hold. `GET /api/services/{id}` carries the same as `sign_in_change`. The client secret that was stored with it is kept encrypted and is shown nowhere.
+- **Somebody else approves.** A reviewer sends `POST /api/services/{id}/approve-sign-in` with `{"mark": "<the mark shown>", "note": "..."}`. The person who stored the change gets 403, whatever their role. From the approval on, callers' tokens are exchanged as the new setting says. Nothing that was exchanged under the old one is used again. Where people had connected accounts at the service before, those connections end. The record `sign_in.approved` names who stored it and who approved it.
+- **Or it is turned down.** `POST /api/services/{id}/reject-sign-in` with the same body, by a reviewer, or by the person who stored it to take it back. Nothing changes (`sign_in.rejected`).
+
+These are the requests and the records of [a changed sign-in setting](#a-change-on-a-live-service-waits-for-a-second-person), and the same holds here: one setting waits at a time, a later one replaces it (`sign_in.proposed` says which), and a new client secret alone takes effect at once and leaves a waiting change where it is.
+
+With two-person review off, an administrator changes the setting alone and it takes effect at once. The record `service.credential` then carries `"decided_by_one_person": true`.
+
+Going back to one shared credential does not wait. It needs an administrator, takes effect at once, and takes a waiting change away: from then on no caller's token is sent anywhere.
+
+Run in the project's CI on every change, in a browser with Keycloak 26.4 (`scripts/vendor_check.sh`): an administrator stores another token address on a live service, the page shows the address held and the one that waits, she cannot approve it herself, and a second person does. That no caller's token reaches an address that waits is run in the project's tests with a stand-in token endpoint.
 
 ### When a call is refused
 
@@ -98,6 +117,7 @@ A call without a person, or with a token of another issuer, is refused before an
 - **Undo is not offered** for a call on such a service. An [undo](governance.md#undo) is made later, by an operator, and the gateway keeps nothing of the caller's that it could act with. It does not act as the operator instead.
 - **A call that waited for approval runs in a request of its caller,** with the token the caller holds then. An approval given to one person runs nothing for another, and nothing is exchanged for a call that is still waiting.
 - **The definition is read without the person.** `source_url` is fetched with no credential on such a service, so publish the definition where that is enough, or register it from a file.
+- **An address that the issuer publishes is not held by the service.** Where the token address is left empty, the gateway takes the one the issuer publishes, and asks for it at every call. If the issuer publishes another one later, callers' tokens go there without anybody storing a change, so nothing waits for a second person. It is the issuer that the gateway trusts for every sign-in. Write the address into the setting to have it held.
 - **The identity provider and the API are at different addresses.** An identity provider that is served from the API's own host and port cannot be used: the gateway cannot tell it from the API, which must never get a caller's own token. One that has a host name of its own on the same machine can be used, and the review [warns](#what-the-gateway-holds-to) of it.
 - **The warning looks at names when a page is read, not at every call.** It compares where the two names lead from the gateway's own network at that moment. A name that is moved onto the API's machine after the approval shows on the service's page the next time somebody opens it, and stops no call. A name that the gateway cannot look up within three seconds gives no warning.
 - **Upgrade every replica before you choose it.** A replica that runs 0.2 does not know the setting. It calls the API of such a service with no credential at all, and then only the API stands in the way: an API that answers some requests without a sign-in answers them to every caller of that replica. Such a replica also drops the setting when it rewrites the service, and every replica then calls without a credential until the setting is stored again.
@@ -176,7 +196,7 @@ curl -X PUT "$URL/api/services/$SERVICE/credential" -H "Authorization: Bearer $T
 
 ### A change on a live service waits for a second person
 
-People type their password where this setting sends them. So on a service with a live revision, another sign-in setting is not for one person to put under tools that are in use. That is every change of the setting but a new client secret: an address, the client, the scope, how the secret is sent, and also giving this setting to a live service that had another credential. It holds for an API and for an [upstream MCP server](#an-upstream-mcp-server-where-each-person-signs-in) alike, and for addresses written by hand as for addresses the gateway read.
+People type their password where this setting sends them. So on a service with a live revision, another sign-in setting is not for one person to put under tools that are in use. That is every change of the setting but a new client secret: an address, the client, the scope, how the secret is sent, and also giving this setting to a live service that had another credential. [Token exchange](#another-setting-on-a-live-service-waits-for-a-second-person) is held in the same way. It holds for an API and for an [upstream MCP server](#an-upstream-mcp-server-where-each-person-signs-in) alike, and for addresses written by hand as for addresses the gateway read.
 
 With [two-person review](governance.md#reviews) on:
 
@@ -186,7 +206,7 @@ With [two-person review](governance.md#reviews) on:
 - **Somebody else approves.** A reviewer sends `POST /api/services/{id}/approve-sign-in` with `{"mark": "<the mark shown>", "note": "..."}`. The person who stored the change gets 403, whatever their role. Approved, the setting takes effect exactly as it was stored, every connection ends, and each person connects again. The record `sign_in.approved` names who stored it and who approved it.
 - **Or it is turned down.** `POST /api/services/{id}/reject-sign-in` with the same body, by a reviewer, or by the person who stored it to take it back. Nothing changes, and new sign-ins go on as before (`sign_in.rejected`).
 
-One setting waits at a time. Storing another one replaces it, and the record `sign_in.proposed` says which one it replaced. A new client secret alone takes effect at once and leaves a waiting change where it is. A credential of another kind that an administrator stores on the service takes the waiting change away.
+One setting waits at a time. Storing another one replaces it, and the record `sign_in.proposed` says which one it replaced. A new client secret alone takes effect at once and leaves a waiting change where it is. One shared credential that an administrator stores on the service, with `auth` and without `identity`, takes effect at once and takes the waiting change away.
 
 With two-person review off, an administrator changes the setting alone and it takes effect at once. The record `service.credential` then carries `"decided_by_one_person": true`.
 

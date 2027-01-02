@@ -489,6 +489,61 @@ try {
   await back.waitFor();
   check("and people are signed in again where the service holds", (await call(await own("dana"), "desk_whoami")).structuredContent?.account === "dana.desk");
 
+  // ---- Beside the vendor's server the company has an HTTP API of its own. There the gateway exchanges each
+  // caller's company sign-in for a token the API takes, so every caller's token goes to the token address.
+  // Another token address on the live service waits for a second person in the same way.
+  const ordersSpec = {
+    openapi: "3.0.3",
+    info: { title: "Orders", version: "1.0.0" },
+    servers: [{ url: "http://127.0.0.2:9/" }],
+    paths: { "/whoami": { get: { operationId: "whoami", summary: "Who am I", description: "Returns the person the API sees behind this call." } } },
+  };
+  const exchangedAt = (token_url) => ({ mode: "token_exchange", token_url, client_id: "kronborg-gateway", audience: "orders-api", scope: "orders" });
+  const tokensAt = `${company}/protocol/openid-connect/token`;
+  const tokensElsewhere = `${desk}/protocol/openid-connect/token`;
+  const orders = (await asThePage(admin, "POST", "/services", { slug: "orders", name: "Orders", spec: JSON.stringify(ordersSpec) })).json;
+  const ordersSet = await asThePage(admin, "PUT", `/services/${orders.id}/credential`, { identity: exchangedAt(tokensAt), secret: "only-for-this-check-exchange" });
+  check("an HTTP API with token exchange is registered beside the server", ordersSet.status === 200, JSON.stringify(ordersSet));
+  const ordersReview = await must("GET", `/revisions/${orders.revision}`);
+  await must("POST", `/revisions/${orders.revision}/approve`, { content_hash: ordersReview.content_hash });
+  await admin.goto(`${url}/#/services/${orders.id}`);
+  await panel(admin, "Credential").getByRole("button", { name: "Replace" }).click();
+  const ordersDialog = admin.getByRole("dialog", { name: "Replace the credential" });
+  await ordersDialog.waitFor();
+  check("the dialog says that another token exchange setting waits for a second person", (await ordersDialog.innerText()).includes("waits for a second person. Until then calls go on as they are."), (await ordersDialog.innerText()).slice(0, 600));
+  await ordersDialog.getByRole("textbox", { name: /^Token URL/ }).fill(tokensElsewhere);
+  await ordersDialog.getByRole("textbox", { name: /^Client secret/ }).fill("only-for-this-check-exchange");
+  await ordersDialog.getByRole("button", { name: "Save credential" }).click();
+  const exchangeWaits = admin.getByText("Another token exchange setting for this service waits for a second person.");
+  await exchangeWaits.waitFor();
+  const exchangeNotice = await admin.locator("main .notice.hold").first().innerText();
+  check(
+    "the page shows where callers' tokens are sent and where they would be sent",
+    exchangeNotice.includes(tokensAt) && exchangeNotice.includes(tokensElsewhere) && exchangeNotice.includes("Held here") && exchangeNotice.includes("Would be") && exchangeNotice.includes("You stored it"),
+    exchangeNotice.slice(0, 800),
+  );
+  check("it says that no caller's token is sent there until it is decided", exchangeNotice.includes("no caller's token is sent where it says until it is decided"));
+  check("it shows only what would change, and no secret", !exchangeNotice.includes("orders-api") && !exchangeNotice.includes("only-for-this-check-exchange"), exchangeNotice.slice(0, 800));
+  check("and tells her that somebody else has to approve it", exchangeNotice.includes("Somebody else has to approve it"));
+  await shot(admin, "6-token-exchange-waits-for-a-second-person");
+  check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "6-token-exchange-waits-for-a-second-person"));
+  check("with larger text it is not wider either", await fitsAPhone(admin, "6-token-exchange-waits-for-a-second-person", true));
+  const ordersNow = await must("GET", `/services/${orders.id}`);
+  check("nothing of it is in effect: the service holds the approved token address", ordersNow.identity.token_url === tokensAt && ordersNow.sign_in_change?.identity?.token_url === tokensElsewhere, JSON.stringify(ordersNow.sign_in_change));
+  const ordersOwnYes = await asThePage(admin, "POST", `/services/${orders.id}/approve-sign-in`, { mark: ordersNow.sign_in_change.mark });
+  check("she cannot approve her own change", ordersOwnYes.status === 403 && JSON.stringify(ordersOwnYes.json).includes("Every caller's sign-in token is sent to the address it names"), JSON.stringify(ordersOwnYes));
+  await must("POST", `/services/${orders.id}/approve-sign-in`, { mark: ordersNow.sign_in_change.mark, note: "The identity team moved the token address." });
+  await admin.reload();
+  await panel(admin, "Credential").waitFor();
+  const ordersThen = await must("GET", `/services/${orders.id}`);
+  check("approved by a second person, the service holds the new token address and the page no longer shows a change", ordersThen.identity.token_url === tokensElsewhere && !ordersThen.sign_in_change && (await exchangeWaits.count()) === 0, JSON.stringify(ordersThen.identity));
+  const exchangeRecords = [(await records("sign_in.proposed"))[0], (await records("sign_in.approved"))[0]];
+  check(
+    "who stored it and who approved are on record, and they are two people",
+    exchangeRecords[0]?.target === "orders" && exchangeRecords[1]?.target === "orders" && exchangeRecords[1].detail?.stored_by === exchangeRecords[0].actor && exchangeRecords[1].actor !== exchangeRecords[0].actor,
+    JSON.stringify(exchangeRecords).slice(0, 600),
+  );
+
   // ---- The vendor moves its sign-in: the server now names another sign-in server than the one that was approved.
   await serverWith(company);
   const there = `${company}/protocol/openid-connect/auth`;
@@ -538,10 +593,10 @@ try {
 
   // ---- Nothing secret was written anywhere.
   const all = JSON.stringify(await audit());
-  check("the audit log holds no token and no client secret", !tokenLike.test(all) && !all.includes(CLIENT[1]) && !all.includes("another-secret"));
+  check("the audit log holds no token and no client secret", !tokenLike.test(all) && !all.includes(CLIENT[1]) && !all.includes("another-secret") && !all.includes("only-for-this-check"));
   if (log) {
     const text = readFileSync(log, "utf8");
-    check("the gateway's log holds no token and no client secret", !tokenLike.test(text) && !text.includes(CLIENT[1]) && !text.includes("another-secret"));
+    check("the gateway's log holds no token and no client secret", !tokenLike.test(text) && !text.includes(CLIENT[1]) && !text.includes("another-secret") && !text.includes("only-for-this-check"));
   }
   check("no page raised an error", errors.length === 0, errors.join("; "));
 } catch (e) {
