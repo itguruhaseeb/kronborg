@@ -607,6 +607,9 @@ pub struct Line {
     pub when: When,
     /// Lets more through than before: a wider rule, less asking, a higher limit.
     pub widening: bool,
+    /// Proposes rules on arguments that would or may hold less than the set in effect. Nothing of
+    /// it is in effect before a person approves, so it is no widening, and it is counted apart.
+    pub holds_less: bool,
     pub text: String,
 }
 
@@ -662,8 +665,18 @@ impl Plan {
         }
         let (changes, wide) =
             (self.lines.iter().filter(|l| l.when != When::Note).count(), self.lines.iter().filter(|l| l.widening).count());
-        if !nothing {
-            out.push_str(&format!("\n{changes} change{}, {wide} of them let more through.\n", if changes == 1 { "" } else { "s" }));
+        let less = self.lines.iter().filter(|l| l.holds_less).count();
+        let s = if changes == 1 { "" } else { "s" };
+        if !nothing && less == 0 {
+            out.push_str(&format!("\n{changes} change{s}, {wide} of them let more through.\n"));
+        } else if !nothing {
+            // A reader stops at this line: rules that would hold less are counted in it, apart from what is in effect at once.
+            let proposes = if less == 1 {
+                "proposes rules on arguments that would or may hold less and waits"
+            } else {
+                "propose rules on arguments that would or may hold less and wait"
+            };
+            out.push_str(&format!("\n{changes} change{s}: {wide} let more through at once, {less} {proposes} for a person.\n"));
         }
         out
     }
@@ -708,6 +721,20 @@ fn against(wanted: &[crate::policies::Rule], live: &[crate::policies::Rule]) -> 
     other.extend(wanted.iter().filter(|r| !live.iter().any(|l| l.id == r.id)).map(|r| format!("{} is new", r.id)));
     less.extend(other);
     if less.is_empty() { lead } else { format!("{lead}: {}", less.join("; ")) }
+}
+
+/// Whether a set would or may hold less than the one in effect: a rule taken away, one that would
+/// ask where it refuses, one about fewer tools, one with another condition.
+fn holds_less(wanted: &[crate::policies::Rule], live: &[crate::policies::Rule]) -> bool {
+    use crate::policies::Effect;
+    let every = |r: &crate::policies::Rule| r.tools.iter().any(|t| t == "*");
+    live.iter().any(|was| {
+        wanted.iter().find(|r| r.id == was.id).is_none_or(|now| {
+            (was.effect == Effect::Refuse && now.effect == Effect::Ask)
+                || (!every(now) && (every(was) || was.tools.iter().any(|t| !now.tools.contains(t))))
+                || was.when != now.when
+        })
+    })
 }
 
 fn risk_rank(r: Option<Risk>) -> u8 {
@@ -755,7 +782,7 @@ struct Lines<'a> {
 
 impl Lines<'_> {
     fn change(&mut self, field: &str, when: When, widening: bool, text: String) {
-        self.out.push(Line { object: self.object.clone(), action: "change", field: field.into(), when, widening, text });
+        self.out.push(Line { object: self.object.clone(), action: "change", field: field.into(), when, widening, holds_less: false, text });
     }
 
     /// A plain field: at once, and said as from and to.
@@ -778,6 +805,7 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         field: String::new(),
         when,
         widening,
+        holds_less: false,
         text: text.into(),
     };
 
@@ -1111,8 +1139,15 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         let (wanted, live) = (files.rules.get(slug).map(|f| &f.rules), gateway.rules.get(slug).map_or(&none, |g| &g.rules));
         let waits = gateway.rule_waits.get(slug);
         let (in_files, at_gateway) = (files.servers.get(slug), gateway.servers.get(slug));
-        let line =
-            |when, text: String| Line { object: object.clone(), action: "change", field: String::new(), when, widening: false, text };
+        let line = |when, text: String| Line {
+            object: object.clone(),
+            action: "change",
+            field: String::new(),
+            when,
+            widening: false,
+            holds_less: false,
+            text,
+        };
         let Some(wanted) = wanted else {
             // The gateway has rules in effect and the files have none for this server.
             if in_files.is_none() && at_gateway.is_some() && prune {
@@ -1130,7 +1165,9 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
                     "the gateway has {} in effect and the files have none. A set without rules is proposed; the rules stay in effect until a person approves it",
                     count(live.len())
                 );
-                out.push(line(When::Waits, text));
+                let mut l = line(When::Waits, text);
+                l.holds_less = true;
+                out.push(l);
             }
             continue;
         };
@@ -1160,7 +1197,9 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         if waits.is_some() {
             text.push_str(". The set that waits there now is replaced");
         }
-        out.push(line(When::Waits, text));
+        let mut l = line(When::Waits, text);
+        l.holds_less = holds_less(wanted, live);
+        out.push(l);
     }
 
     // What the gateway has and the files do not. Listed, and removed only where that was asked for.
@@ -1551,7 +1590,8 @@ pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Val
 /// The plan for a pipeline: the lines, and the numbers a script decides by.
 pub fn machine(p: &Plan) -> Value {
     let changes = p.lines.iter().filter(|l| l.when != When::Note).count();
-    json!({ "changes": changes, "widening": p.lines.iter().filter(|l| l.widening).count(), "exit_code": p.exit_code(), "lines": p.lines,
+    json!({ "changes": changes, "widening": p.lines.iter().filter(|l| l.widening).count(),
+            "holds_less": p.lines.iter().filter(|l| l.holds_less).count(), "exit_code": p.exit_code(), "lines": p.lines,
             "files": p.files, "gateway": p.gateway, "prune": p.prune })
 }
 
@@ -1581,5 +1621,17 @@ mod tests {
         let more = [live[0].clone(), live[1].clone(), rule("c", &["x"], "true", Effect::Refuse), rule("d", &["x"], "true", Effect::Ask)];
         assert_eq!(against(&more, &live), "4 rules in place of 3 rules: c is changed; d is new");
         assert_eq!(against(&live, &[]), "3 rules in place of no rule: a is new; b is new; c is new");
+        use super::holds_less;
+        assert!(holds_less(&[], &live) && holds_less(&fewer, &live) && !holds_less(&more, &live) && !holds_less(&live, &[]));
+        for (i, change) in [("a", "ask"), ("a", "tools"), ("b", "when"), ("b", "tools")].iter().enumerate() {
+            let mut set = live.to_vec();
+            let r = set.iter_mut().find(|r| r.id == change.0).unwrap();
+            match change.1 {
+                "ask" => r.effect = Effect::Ask,
+                "when" => r.when = "args.n > 5".into(),
+                _ => r.tools = vec!["x".into()],
+            }
+            assert!(holds_less(&set, &live), "case {i}");
+        }
     }
 }

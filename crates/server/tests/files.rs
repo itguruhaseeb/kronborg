@@ -847,6 +847,23 @@ async fn rules_on_arguments_are_in_the_files_and_apply_proposes_them_and_never_a
     std::fs::write(dir.path().join("rules/ops.yaml"), &loose).unwrap();
     let text = files::plan_for(&at, dir.path(), allow()).await.unwrap().text();
     assert!(text.contains("every-refund is taken away; some-refunds is new") && text.contains("waits for a person"), "{text}");
+    // The closing line, where a reader stops, counts it apart, and so does the form for a pipeline.
+    assert!(
+        text.ends_with(
+            "1 change: 0 let more through at once, 1 proposes rules on arguments that would or may hold less and waits for a person.\n"
+        ),
+        "{text}"
+    );
+    let machine = files::machine(&files::plan_for(&at, dir.path(), allow()).await.unwrap());
+    assert_eq!(
+        (
+            &machine["widening"],
+            &machine["holds_less"],
+            machine["lines"].as_array().unwrap().iter().find(|l| l["object"] == "rules/ops").map(|l| &l["holds_less"])
+        ),
+        (&json!(0), &json!(1), Some(&json!(true))),
+        "{machine}"
+    );
     std::fs::write(dir.path().join("rules/ops.yaml"), "server: ops\nrules: []\n").unwrap();
     let text = files::plan_for(&at, dir.path(), allow()).await.unwrap().text();
     assert!(text.contains("no rules in place of 1 rule: every-refund is taken away"), "{text}");
