@@ -8,7 +8,9 @@
 // names one for this check) it adds one service of its own, whose callers are seen as themselves by
 // token exchange, so that the notes of that setting are on a page to be measured: the sample data has
 // no such service, because a first visitor has no identity provider. Beyond that it only opens pages
-// and dialogs, and closes each dialog without sending it.
+// and dialogs, and closes each dialog without sending it. One button is pressed for real, last of all,
+// after every picture is taken: the approval of its own service whose token address leads to the API's
+// machine. What the page sends with that approval cannot be seen on a picture.
 //
 // What it measures. Each piece of text that can be seen is taken with the colour it is drawn in and the
 // colours of everything behind it, laid over one another down to the page. The contrast of the two is
@@ -75,8 +77,43 @@ async function own() {
     if (slug === "dark-check-shared" && !now.tokens_sent_to?.same_machine)
       return { pages, why: "the gateway did not find that localhost and 127.0.0.1 are one machine, so the warning about it is not measured" };
     pages.push([what, `services/${service.id}`], ...(revision ? [[`the review of ${what}`, `revisions/${revision}`]] : []));
+    if (slug === "dark-check-shared" && revision) toApprove = { slug, revision };
   }
   return { pages };
+}
+
+// The service of the check's own that carries the warning, where it could be made, and what came of approving it.
+let toApprove = null;
+let approval = "";
+
+/** Approves that service in the page, as a reviewer would, and looks for what the audit log then holds. The gateway
+ *  takes the approval only from a page that says the warning was shown on it. A console that draws the warning and
+ *  does not say so would leave every reviewer with a refusal. Gives what to say of it, or a fault in `problems`. */
+async function approveWarned(browser) {
+  const shownIn = async () => (await api("/audit?limit=1000")).find((r) => r.action === "revision.approve" && r.target === toApprove.slug)?.detail?.credential?.token_address_same_machine;
+  if ((await api(`/revisions/${toApprove.revision}`)).status !== "pending") {
+    // A second run against the same gateway: the first one approved it.
+    if ((await shownIn())?.warning_shown === true) return "The approval of the service with the warning was given by an earlier run, and its record says that the warning was shown.";
+    return void problems.push("the service with the warning is not waiting for a review, and no record of its approval says that the warning was shown");
+  }
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
+    const page = await context.newPage();
+    await page.goto(url);
+    await page.fill("input[type=password]", token);
+    await page.click("button[type=submit]");
+    await page.waitForSelector("main h1");
+    await page.goto(`${url}/#/revisions/${toApprove.revision}`);
+    const answered = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith(`/revisions/${toApprove.revision}/approve`), { timeout: 15000 });
+    await page.getByRole("button", { name: "Approve and publish" }).click();
+    const answer = await answered;
+    if (!answer.ok()) return void problems.push(`the approval of the service with the warning, pressed in the page, was refused (${answer.status()}: ${(await answer.json().catch(() => ({}))).error ?? ""})`);
+    const shown = await shownIn();
+    if (shown?.warning_shown !== true) return void problems.push(`the approval of the service with the warning has no record that the warning was shown (${JSON.stringify(shown ?? null)})`);
+    return `The approval of the service with the warning was pressed in the page at 390 px: the gateway took it, and its record names ${shown.at} and says that the warning was shown.`;
+  } finally {
+    await context.close();
+  }
 }
 
 /** The pages that the menu names. */
@@ -248,6 +285,7 @@ try {
     await sheet.screenshot({ path: `${out}/sheet-${width}.png`, fullPage: true });
     await sheet.close();
   }
+  if (toApprove && opened.size === mine.pages.length * SCHEMES.length * WIDTHS.length) approval = (await approveWarned(browser)) ?? "";
 } catch (e) {
   problems.push(`the walk stopped: ${e.message.split("\n")[0]}`);
 } finally {
@@ -283,6 +321,7 @@ const said = !mine.pages.length
       ? "A service with token exchange and its review are among the pages, and so are a service whose token address leads to the API's own machine and its review, with the warning about that."
       : `A service with token exchange and its review are among the pages. Left out: ${mine.why ?? "the service with the warning about the token address"}.`;
 console.log(`Of these, ${dialogs} are dialogs and ${unfolded} are pages with a question unfolded on them. ${said}`);
+if (approval) console.log(approval);
 if (unopened.size) console.log(`Buttons not pressed, because they may act at once: ${[...unopened].sort().join(", ")}.`);
 console.log(`Pictures and the two sheets are in ${out}/ (sheet-390.png, sheet-1440.png).`);
 if (lines.length || problems.length) {
