@@ -1481,10 +1481,10 @@ async fn another_sign_in_setting_for_a_live_api_waits_for_a_second_person() {
 
     // Live: a publisher changes nothing, as before. An administrator's other client waits.
     assert_eq!(g.api_as(&pat, "PUT", &put, other("other-client")).await.status, 403);
-    assert!(page().await.get("sign_in_change").is_none());
+    assert!(page().await.get("credential_change").is_none());
     let stored = g.api("PUT", &put, other("other-client")).await;
     assert_eq!((stored.status, &stored.body["waits"]), (202, &json!(true)), "{}", stored.body);
-    let mark = stored.body["sign_in_change"]["mark"].clone();
+    let mark = stored.body["credential_change"]["mark"].clone();
     assert_eq!(page().await["identity"], before);
     let mut bob = Browser::at(&g.url);
     bob.sign_in(&g, &c, "bob").await;
@@ -1499,16 +1499,16 @@ async fn another_sign_in_setting_for_a_live_api_waits_for_a_second_person() {
     // that credential's rights, so it waits for a second person too, in place of the change before.
     let shared = g.api("PUT", &put, json!({ "auth": { "type": "bearer" }, "secret": "one-for-all" })).await;
     assert_eq!((shared.status, &shared.body["waits"]), (202, &json!(true)), "{}", shared.body);
-    let second = shared.body["sign_in_change"]["mark"].clone();
+    let second = shared.body["credential_change"]["mark"].clone();
     let now = page().await;
     assert_eq!(now["identity"], before, "{now}");
-    assert_eq!((&now["sign_in_change"]["mark"], &now["sign_in_change"]["auth"]["type"]), (&second, &json!("bearer")), "{now}");
-    assert!(now["sign_in_change"].get("identity").is_none(), "{now}");
-    let proposed = records_of(&g, "sign_in.proposed").await;
+    assert_eq!((&now["credential_change"]["mark"], &now["credential_change"]["auth"]["type"]), (&second, &json!("bearer")), "{now}");
+    assert!(now["credential_change"].get("identity").is_none(), "{now}");
+    let proposed = records_of(&g, "service.credential.proposed").await;
     assert!(proposed.iter().any(|p| p["detail"]["replaces"] == mark && p["detail"]["mark"] == second), "{proposed:?}");
-    assert!(records_of(&g, "sign_in.ended").await.is_empty());
+    assert!(records_of(&g, "service.credential.ended").await.is_empty());
     // Nobody puts the first change in effect afterwards.
-    let r = g.api_as(&rita, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await;
+    let r = g.api_as(&rita, "POST", &format!("/services/{svc}/approve-credential-change"), json!({ "mark": mark })).await;
     assert_eq!(r.status, 409, "{}", r.body);
     // Nobody new is signed in while it waits, and the refusal says what waits. Who is connected goes on.
     let r = bob.change(&g, "POST", "/api/connections/start", json!({ "service": "ledger" })).await;
@@ -1518,12 +1518,12 @@ async fn another_sign_in_setting_for_a_live_api_waits_for_a_second_person() {
     assert!(records_of(&g, "connection.end").await.is_empty());
 
     // A second person says yes. From then on nobody's own account is used: the connections end.
-    g.api_as(&rita, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": second })).await.ok();
+    g.api_as(&rita, "POST", &format!("/services/{svc}/approve-credential-change"), json!({ "mark": second })).await.ok();
     let now = page().await;
-    assert!(now["identity"].is_null() && now.get("sign_in_change").is_none(), "{now}");
+    assert!(now["identity"].is_null() && now.get("credential_change").is_none(), "{now}");
     assert_eq!(now["auth"]["type"], "bearer", "{now}");
     assert_eq!(records_of(&g, "connection.end").await.len(), 1);
-    let approved = records_of(&g, "sign_in.approved").await;
+    let approved = records_of(&g, "service.credential.approved").await;
     assert_eq!(approved.len(), 1, "{approved:?}");
     assert_eq!(
         (&approved[0]["detail"]["identity_before"], &approved[0]["detail"]["identity"], approved[0]["detail"]["stored_by"].as_str()),
@@ -1570,7 +1570,7 @@ async fn a_change_that_fits_the_setting_no_more_holds_no_new_sign_in_back() {
     g.app.db.modify(kronborg::db::Table::Services, &svc, by_another_version).await.unwrap();
     g.app.commit().await.unwrap();
     let page = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
-    assert_eq!(page["sign_in_change"]["lapsed"], true, "{page}");
+    assert_eq!(page["credential_change"]["lapsed"], true, "{page}");
     let r = bob.change(&g, "POST", "/api/connections/start", start).await;
     assert_eq!(r.status, 200, "{}", r.body);
 }
@@ -1605,7 +1605,7 @@ async fn token_exchange_in_place_of_connected_accounts_waits_and_then_ends_them(
     assert_eq!((waits.status, &waits.body["waits"]), (202, &json!(true)), "{}", waits.body);
     let page = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
     assert_eq!(
-        (page["identity"]["mode"].as_str(), page["sign_in_change"]["identity"]["mode"].as_str()),
+        (page["identity"]["mode"].as_str(), page["credential_change"]["identity"]["mode"].as_str()),
         (Some("user_connection"), Some("token_exchange")),
         "{page}"
     );
@@ -1621,8 +1621,8 @@ async fn token_exchange_in_place_of_connected_accounts_waits_and_then_ends_them(
     assert_eq!(r.status, 409, "{}", r.body);
     assert!(r.body["error"].as_str().unwrap().contains("token exchange in place of people's own sign-in"), "{}", r.body);
 
-    let yes = json!({ "mark": waits.body["sign_in_change"]["mark"] });
-    g.api_as(&rita, "POST", &format!("/services/{svc}/approve-sign-in"), yes).await.ok();
+    let yes = json!({ "mark": waits.body["credential_change"]["mark"] });
+    g.api_as(&rita, "POST", &format!("/services/{svc}/approve-credential-change"), yes).await.ok();
     assert!(connection_rows(&g).await.is_empty());
     let ended = records_of(&g, "connection.end").await;
     assert_eq!(
@@ -1632,7 +1632,7 @@ async fn token_exchange_in_place_of_connected_accounts_waits_and_then_ends_them(
     );
     let now = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
     assert_eq!(now["identity"]["mode"], "token_exchange", "{now}");
-    assert!(now.get("sign_in_change").is_none_or(Value::is_null), "{now}");
+    assert!(now.get("credential_change").is_none_or(Value::is_null), "{now}");
     // From then on her company token is what is exchanged, at the address that was approved.
     g.call(&alice, "ledger_balance", json!({})).await;
     assert_eq!(exchanges(), 1);
@@ -1832,8 +1832,8 @@ async fn the_setting_is_checked() {
     let waits = g.api("PUT", &put, with(json!({ "scope": "ledger.read ledger.write" }))).await;
     assert_eq!(waits.status, 202, "{}", waits.body);
     assert_eq!(connection_rows(&g).await.len(), 1, "nothing of it is in effect yet");
-    let yes = json!({ "mark": waits.body["sign_in_change"]["mark"] });
-    g.api_as(&reviewer, "POST", &format!("/services/{svc}/approve-sign-in"), yes).await.ok();
+    let yes = json!({ "mark": waits.body["credential_change"]["mark"] });
+    g.api_as(&reviewer, "POST", &format!("/services/{svc}/approve-credential-change"), yes).await.ok();
     assert!(connection_rows(&g).await.is_empty());
     let ended = records_of(&g, "connection.end").await;
     assert_eq!(

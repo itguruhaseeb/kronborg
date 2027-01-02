@@ -171,7 +171,7 @@ def make():
     status, answer = api("PUT", f"/services/{own['id']}/credential", {"identity": sign_in("openid profile email"), "secret": "only-for-this-example-connect"}, expect=None)
     check("a change of the sign-in setting on the live service waits for a second person", status == 202 and answer.get("waits") is True, f"{status} {str(answer)[:400]}")
     shown = api("GET", f"/services/{own['id']}")
-    change = shown.get("sign_in_change") or {}
+    change = shown.get("credential_change") or {}
     check("the service keeps the setting it has, and shows the one that waits",
           (shown.get("identity") or {}).get("scope") == "openid profile" and (change.get("identity") or {}).get("scope") == "openid profile email" and change.get("mark"),
           str(shown)[:600])
@@ -220,17 +220,17 @@ def again():
     connection = erin.mine(OWN)
     check("her page shows the same connection as before the way back", connection.get("connected") is True and connection.get("id") == state["connection"], str(connection)[:300])
     shown = api("GET", f"/services/{service}")
-    change = shown.get("sign_in_change") or {}
+    change = shown.get("credential_change") or {}
     check("after the way back and forward again, the change of the sign-in setting still waits, as it was stored",
           change.get("mark") == mark and (change.get("identity") or {}).get("scope") == "openid profile email" and (shown.get("identity") or {}).get("scope") == "openid profile",
           str(shown)[:600])
-    status, answer = api("POST", f"/services/{service}/approve-sign-in", {"mark": mark, "note": "CI: by the one who stored it"}, expect=None)
+    status, answer = api("POST", f"/services/{service}/approve-credential-change", {"mark": mark, "note": "CI: by the one who stored it"}, expect=None)
     check("the person who stored it is still refused when they approve it", status == 403, f"{status} {str(answer)[:300]}")
-    status, answer = api("POST", f"/services/{service}/approve-sign-in", {"mark": mark, "note": "CI: after the way forward again"}, expect=None, token=second)
+    status, answer = api("POST", f"/services/{service}/approve-credential-change", {"mark": mark, "note": "CI: after the way forward again"}, expect=None, token=second)
     check("the second person, whose token was made before the way back, puts it in effect", status in (200, 204), f"{status} {str(answer)[:300]}")
     shown = api("GET", f"/services/{service}")
     check("the service now holds the setting that waited, and nothing waits",
-          (shown.get("identity") or {}).get("scope") == "openid profile email" and not shown.get("sign_in_change"), str(shown)[:600])
+          (shown.get("identity") or {}).get("scope") == "openid profile email" and not shown.get("credential_change"), str(shown)[:600])
     connection = erin.mine(OWN)
     check("the new setting ended her connection, as it ends every connection", connection.get("connected") is False, str(connection)[:300])
     ended = erin.connect(OWN, "erin.ledger")
@@ -245,7 +245,7 @@ def again():
     records = api("GET", f"/audit?q={OWN}&limit=500")
     actions = {r.get("action") for r in records if r.get("outcome") == "ok"}
     check("it holds the storing of the change from before the way back and its approval from after",
-          {"sign_in.proposed", "sign_in.approved"} <= actions, str(sorted(a for a in actions if a)))
+          {"service.credential.proposed", "service.credential.approved"} <= actions, str(sorted(a for a in actions if a)))
 
 
 print({"make": "Rows that only this version knows", "check": "The released version, with rows that only the newer one knows",

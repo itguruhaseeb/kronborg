@@ -132,8 +132,8 @@ pub fn router() -> Router<App> {
         .route("/services/{id}/check", post(check_now))
         .route("/services/{id}/keep-live", post(keep_live))
         .route("/services/{id}/keep-sign-in", post(keep_sign_in))
-        .route("/services/{id}/approve-sign-in", post(approve_sign_in))
-        .route("/services/{id}/reject-sign-in", post(reject_sign_in))
+        .route("/services/{id}/approve-credential-change", post(approve_credential_change))
+        .route("/services/{id}/reject-credential-change", post(reject_credential_change))
         .route("/revisions", get(list_revisions))
         .route("/revisions/{id}", get(get_revision).patch(patch_revision))
         .route("/revisions/{id}/approve", post(approve))
@@ -395,7 +395,7 @@ fn with_watch(s: &Service, watch: &Watch, bound: Option<&str>) -> Value {
         ("drift", json!(watch.drift)),
         ("kept_over", json!(watch.kept_over)),
         ("sign_in_moved", json!(watch.sign_in)),
-        ("sign_in_change", json!(watch.sign_in_change.as_ref().map(SignInChange::shown))),
+        ("credential_change", json!(watch.credential_change.as_ref().map(CredentialWaits::shown))),
     ];
     for (key, value) in shown {
         if !value.is_null() {
@@ -403,8 +403,8 @@ fn with_watch(s: &Service, watch: &Watch, bound: Option<&str>) -> Value {
         }
     }
     // A change that waits and cannot be put in effect any more: the page says so, and offers only to take it away.
-    if watch.sign_in_change.as_ref().is_some_and(|c| !c.fits(s, bound)) {
-        v["sign_in_change"]["lapsed"] = json!(true);
+    if watch.credential_change.as_ref().is_some_and(|c| !c.fits(s, bound)) {
+        v["credential_change"]["lapsed"] = json!(true);
     }
     v
 }
@@ -464,8 +464,8 @@ async fn get_service(State(app): State<App>, op: Operator, Path(id): Path<String
         v["reading_account"] = reading;
     }
     // With two-person review whoever stored a change of the sign-in setting is not the one to approve it.
-    if let Some(c) = &watch.sign_in_change {
-        v["sign_in_change"]["stored_by_you"] = json!(crate::auth::same_person(&c.by, &op.label));
+    if let Some(c) = &watch.credential_change {
+        v["credential_change"]["stored_by_you"] = json!(crate::auth::same_person(&c.by, &op.label));
     }
     v["revisions"] = revisions
         .iter()
@@ -1281,7 +1281,7 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     };
     if !changed && admin && replaces_setting {
         let secret = keeps_secret.then_some(b.secret.as_str());
-        return propose_sign_in(&app, &op, &s, (b.auth, identity), &address, secret, bound_before).await;
+        return propose_credential(&app, &op, &s, (b.auth, identity), &address, secret, bound_before).await;
     }
     if !changed {
         let detail = json!({ "auth": b.auth, "identity": identity, "origin": origin(&address), "reason": "live_credential" });
@@ -1334,7 +1334,7 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     if let Some(c) = went {
         let detail = json!({ "auth": c.auth, "identity": c.identity, "origin": c.origin, "mark": c.mark, "stored_by": c.by,
             "stored_at": c.at, "reason": ENDED_REPLACED });
-        log(&app, &op, "sign_in.ended", &s.slug, detail).await?;
+        log(&app, &op, "service.credential.ended", &s.slug, detail).await?;
     }
     Ok(Json(json!({ "ok": true })).into_response())
 }
@@ -1367,7 +1367,7 @@ async fn forget_moved(
 /// they did. The accounts that people connected go on and are renewed where they were, and no
 /// caller's token is sent to an address that waits. Nobody new is signed in meanwhile, at the
 /// old address or the new one. A change that waited already is replaced.
-async fn propose_sign_in(
+async fn propose_credential(
     app: &App,
     op: &Operator,
     s: &Service,
@@ -1382,10 +1382,10 @@ async fn propose_sign_in(
     // The mark names the setting, who stored it and when: a second change is never taken for the first.
     let mark = token_hash(&json!([auth, identity, op.label, at]).to_string())[..16].to_string();
     let against = setting_mark(&s.auth, s.identity.as_ref(), bound_before);
-    let change = SignInChange { auth, identity, origin: bound, sealed, by: op.label.clone(), at, mark, against };
+    let change = CredentialWaits { auth, identity, origin: bound, sealed, by: op.label.clone(), at, mark, against };
     let mut replaced = None;
     let put = |w: &mut Watch| {
-        replaced = w.sign_in_change.replace(change.clone()).map(|c| c.mark);
+        replaced = w.credential_change.replace(change.clone()).map(|c| c.mark);
         true
     };
     app.db.modify_watch(&s.id, put).await?;
@@ -1395,15 +1395,15 @@ async fn propose_sign_in(
     if let Some(same) = same_machine(app, change.identity.as_ref(), address).await {
         detail["token_address_same_machine"] = same;
     }
-    log(app, op, "sign_in.proposed", &s.slug, detail).await?;
+    log(app, op, "service.credential.proposed", &s.slug, detail).await?;
     // Accepted, and not done: nothing of it is in effect.
-    Ok((StatusCode::ACCEPTED, Json(json!({ "ok": true, "waits": true, "sign_in_change": change.shown() }))).into_response())
+    Ok((StatusCode::ACCEPTED, Json(json!({ "ok": true, "waits": true, "credential_change": change.shown() }))).into_response())
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DecideSignIn {
-    /// The `sign_in_change.mark` that the decision is about.
+struct DecideCredentialChange {
+    /// The `credential_change.mark` that the decision is about.
     mark: String,
     #[serde(default)]
     note: String,
@@ -1423,10 +1423,10 @@ const ENDED_NO_FIT: &str = "the service no longer has the setting it was stored 
 /// wrote the service during a way back and dropped what it does not know. Whoever decides was
 /// shown the change beside the setting it was stored against, so over another one it would be
 /// a change that nobody looked at.
-async fn end_unfitting(app: &App, op: &Operator, service_id: &str, c: &SignInChange, note: &str) -> Result<ApiError, ApiError> {
+async fn end_unfitting(app: &App, op: &Operator, service_id: &str, c: &CredentialWaits, note: &str) -> Result<ApiError, ApiError> {
     let mut gone = false;
     let drop = |w: &mut Watch| {
-        gone = w.sign_in_change.take_if(|w| w.mark == c.mark).is_some();
+        gone = w.credential_change.take_if(|w| w.mark == c.mark).is_some();
         gone
     };
     app.db.modify_watch(service_id, drop).await?;
@@ -1439,7 +1439,7 @@ async fn end_unfitting(app: &App, op: &Operator, service_id: &str, c: &SignInCha
     let bound = bound_of(app, service_id).await?;
     let detail = json!({ "auth": c.auth, "identity": c.identity, "origin": c.origin, "mark": c.mark, "stored_by": c.by,
         "stored_at": c.at, "reason": ENDED_NO_FIT, "auth_now": s.auth, "identity_now": s.identity, "origin_now": bound, "note": note });
-    log(app, op, "sign_in.ended", &s.slug, detail).await?;
+    log(app, op, "service.credential.ended", &s.slug, detail).await?;
     Ok(conflict(
         "This change was stored against a setting that the service no longer has, so it cannot be put in effect. \
          It was taken away. Whoever wants it stores it again, beside the setting as it is now.",
@@ -1451,10 +1451,15 @@ async fn end_unfitting(app: &App, op: &Operator, service_id: &str, c: &SignInCha
 /// From then on the calls carry the credential it names, or people sign in where it says, or
 /// callers' tokens are exchanged where it says. The accounts that were connected under the
 /// setting before end, as with every change of it, and each person connects again.
-async fn approve_sign_in(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<DecideSignIn>) -> Api {
+async fn approve_credential_change(
+    State(app): State<App>,
+    op: Operator,
+    Path(id): Path<String>,
+    Json(b): Json<DecideCredentialChange>,
+) -> Api {
     need(&op, Role::Reviewer)?;
     let s = find_service(&app, &id).await?;
-    let Some(c) = app.db.watch(&s.id).await?.sign_in_change.filter(|c| c.mark == b.mark) else {
+    let Some(c) = app.db.watch(&s.id).await?.credential_change.filter(|c| c.mark == b.mark) else {
         return Err(conflict(NO_SUCH_CHANGE));
     };
     // Nobody puts it in effect over another setting than the one it was stored against, so this
@@ -1505,19 +1510,24 @@ async fn approve_sign_in(State(app): State<App>, op: Operator, Path(id): Path<St
     }
     let detail = json!({ "auth": c.auth, "identity": c.identity, "origin": c.origin, "auth_before": s.auth, "identity_before": s.identity,
         "origin_before": bound, "mark": c.mark, "stored_by": c.by, "stored_at": c.at, "note": b.note });
-    log(&app, &op, "sign_in.approved", &s.slug, detail).await?;
+    log(&app, &op, "service.credential.approved", &s.slug, detail).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 /// A reviewer turns a waiting change down. Whoever stored it is an administrator and so may take
 /// it back this way. The service keeps the setting it has, and where people sign in for it they
 /// are signed in again.
-async fn reject_sign_in(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<DecideSignIn>) -> Api {
+async fn reject_credential_change(
+    State(app): State<App>,
+    op: Operator,
+    Path(id): Path<String>,
+    Json(b): Json<DecideCredentialChange>,
+) -> Api {
     need(&op, Role::Reviewer)?;
     let s = find_service(&app, &id).await?;
     let mut gone = None;
     let drop = |w: &mut Watch| {
-        gone = w.sign_in_change.take_if(|c| c.mark == b.mark);
+        gone = w.credential_change.take_if(|c| c.mark == b.mark);
         gone.is_some()
     };
     app.db.modify_watch(&s.id, drop).await?;
@@ -1530,7 +1540,7 @@ async fn reject_sign_in(State(app): State<App>, op: Operator, Path(id): Path<Str
     if !c.fits(&s, bound.as_deref()) {
         detail["lapsed"] = json!(true);
     }
-    log(&app, &op, "sign_in.rejected", &s.slug, detail).await?;
+    log(&app, &op, "service.credential.rejected", &s.slug, detail).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
