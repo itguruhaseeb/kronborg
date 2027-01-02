@@ -343,16 +343,78 @@ try {
     ),
   );
 
-  // ---- Dana connects her own account, in a window of its own: her first one is signed in at the server as the reading account.
+  // ---- Dana connects her own account in the browser in which she set up the reading account. That browser is
+  // signed in at the server as the reading account: she has that account's own page open there. (Keycloak keeps
+  // no browser session from the sign-in for the gateway above, so the walk makes one the way a person does.)
+  const asReader = await adminContext.newPage();
+  await asReader.goto(`${desk}/account`);
+  await asReader.locator("#username").waitFor();
+  await asReader.fill("#username", "reader.desk");
+  await asReader.fill("#password", "reader.desk-password");
+  await asReader.click("#kc-login");
+  await asReader.waitForURL((u) => u.href.startsWith(`${desk}/account`));
+  await asReader.close();
+  // The server's sign-in knows the browser as the reading account, and gives that account without asking her anything.
+  // First for the agent: an account that she connects for it in this browser is the reading account.
+  await admin.goto(`${url}/#/agents/bot`);
+  const forAgent = panel(admin, "Accounts at APIs");
+  await forAgent.getByRole("button", { name: "Connect", exact: true }).click();
+  const agentMirror = forAgent.getByRole("status").filter({ hasText: "so nothing was connected" });
+  await agentMirror.waitFor();
+  const agentSays = await agentMirror.innerText();
+  check("the agent's page says that the server signed her in as the reading account, and what the agent's calls would run as", agentSays.includes("Desk signed you in as this service's reading account") && agentSays.includes("this agent's calls to Desk would run as the reading account") && (await agentMirror.getByRole("button", { name: "Use the reading account for this agent" }).count()) === 1, agentSays.slice(0, 400));
+  const forBot = (await records("connection.reading_account"))[0];
+  const nobodyYet = await call(key, "desk_whoami");
+  check("nothing is connected for the agent, and that is on record", forBot?.detail.owner === "consumer:bot" && forBot.outcome === "confirmation_needed" && nobodyYet.isError === true && JSON.stringify(nobodyYet).includes("no account is connected for this agent"), JSON.stringify(forBot).slice(0, 300));
+  await shot(admin, "5-this-is-the-reading-account-agent");
+  check("on a phone the agent's page is not wider than the screen", await fitsAPhone(admin, "5-this-is-the-reading-account-agent"));
+  check("with larger text it is not wider either", await fitsAPhone(admin, "5-this-is-the-reading-account-agent", true));
+  // Then for herself.
+  await admin.goto(`${url}/#/connections?service=desk`);
+  await admin.getByRole("button", { name: "Connect your account" }).click();
+  const mirror = admin.getByRole("status").filter({ hasText: "so nothing was connected" });
+  await mirror.waitFor();
+  const mirrorSays = await mirror.innerText();
+  check("the page says that the server signed her in as the reading account, and that nothing was connected", mirrorSays.includes("Desk signed you in as this service's reading account") && mirrorSays.includes("would run as the reading account and not as you"), mirrorSays.slice(0, 400));
+  check("the address no longer carries the result", !admin.url().includes("result="), admin.url());
+  const unasked = await call(await own("dana"), "desk_whoami");
+  check("her call does not run as the reading account: it says that no account of hers is connected", unasked.structuredContent?.status === "connection_needed" && !seenByTheServer().some((c) => c.account === "reader.desk"), JSON.stringify(unasked).slice(0, 300));
+  const herOwnSignIns = async () => (await records("connection.reading_account")).filter((r) => r.detail.owner !== "consumer:bot");
+  const heldBack = await herOwnSignIns();
+  check("that is on record, and no connection was made", heldBack.length === 1 && heldBack[0].outcome === "confirmation_needed" && heldBack[0].detail.confirmed_as_reading_account === true && !(await must("GET", "/connections")).connections.some((c) => c.id === heldBack[0].detail.sign_in), JSON.stringify(heldBack).slice(0, 400));
+  const leftThere = (await records("connection.revoke"))[0];
+  check("what the server gave was not taken back there, because that could end the reading account's sign-in", leftThere?.outcome === "kept" && leftThere.detail.connection === heldBack[0].detail.sign_in, JSON.stringify(leftThere).slice(0, 300));
+  await shot(admin, "5-this-is-the-reading-account");
+  check("on a phone the notice is not wider than the screen", await fitsAPhone(admin, "5-this-is-the-reading-account"));
+  check("with larger text it is not wider either", await fitsAPhone(admin, "5-this-is-the-reading-account", true));
+  // She says that she means that account. Now it is connected for her calls, and the record says that she said so.
+  await mirror.getByRole("button", { name: "Use the reading account for my calls" }).click();
+  await admin.getByRole("button", { name: "Disconnect" }).waitFor();
+  const saidSo = (await records("connection.create"))[0];
+  check("once she said so it is connected, and the record says that she said so", (await admin.locator("main").innerText()).includes("Connected as reader.desk") && saidSo.detail.same_as_reading_account === true && saidSo.detail.confirmed === true, JSON.stringify(saidSo).slice(0, 300));
+  // It is not the account that she wants her calls to run as. "Connect again" gives it once more, and the page asks once more.
+  await panel(admin, "Desk").getByRole("button", { name: "Connect again" }).click();
+  await mirror.waitFor();
+  check("connecting again in that window asks again, and what she had stays", (await panel(admin, "Desk").innerText()).includes("Connected as reader.desk") && (await herOwnSignIns()).length === 2);
+  await mirror.getByRole("button", { name: "Sign in as another account" }).click();
+  await admin.waitForURL((u) => u.href.startsWith(desk));
+  await admin.locator("#reset-login").click();
+  await signInAt(admin, desk, "dana.desk");
+  await admin.getByText("Connected as dana.desk").waitFor();
+  const swapped = (await records("connection.revoke"))[0];
+  check("asked for another account, the server's sign-in has her sign in, and she is connected as herself", (await records("connection.create"))[0].detail.same_as_reading_account === undefined && swapped.outcome === "kept", JSON.stringify(swapped).slice(0, 300));
+  const stillReads = await must("POST", `/services/${service.id}/check`, {});
+  check("the reading account still reads after all of it", stillReads.result === "unchanged", JSON.stringify(stillReads).slice(0, 300));
+
+  // ---- Her phone shows the connection that she made in the other window.
   const danaContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const hers = await danaContext.newPage();
   hers.on("pageerror", (e) => errors.push(String(e)));
   await hers.goto(`${url}/#/connections?service=desk`);
   await hers.getByRole("link", { name: "Sign in with your company account" }).click();
   await atKeycloak(hers, company, "dana");
-  await hers.getByRole("button", { name: "Connect your account" }).click();
-  await signInAt(hers, desk, "dana.desk");
   await hers.getByRole("button", { name: "Disconnect" }).waitFor();
+  check("her phone shows the account that she connected in the other window", (await hers.locator("main").innerText()).includes("Connected as dana.desk"));
 
   // ---- Two people, two identities at the server.
   const [erin, dana] = [await own("erin"), await own("dana")];

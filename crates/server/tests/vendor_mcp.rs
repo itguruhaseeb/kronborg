@@ -2010,6 +2010,245 @@ async fn tokens_that_name_no_account_are_not_taken_for_one_account() {
     assert!(d.tokens_of("a-1").is_empty() && !d.tokens_of("reader-1").is_empty() && !d.tokens_of("reader-2").is_empty());
 }
 
+/// The newest record of `action`, with how many there are.
+async fn newest(g: &Gateway, action: &str) -> (usize, Value) {
+    let records = records_of(g, action).await;
+    (records.len(), records.first().cloned().unwrap_or_default())
+}
+
+/// What "My connections" shows the one in this browser about Desk.
+async fn mine(b: &mut Browser, g: &Gateway) -> Value {
+    b.get(g, "/api/connections/mine?service=desk").await.body["services"][0].clone()
+}
+
+const SAME_ACCOUNT: &str =
+    "the same account is still connected here, and taking these tokens back could end that connection at the API too";
+
+// The mirror of the reading account's confirmation. Erin connected the reading account in her
+// browser, and the browser is signed in at Desk as that account from then on. When she connects
+// an account of her own, Desk gives the reading account again without a question. Nothing is
+// connected until she has said which account she means.
+#[tokio::test]
+async fn a_sign_in_that_is_the_reading_account_connects_nothing_until_the_one_who_connects_says_so() {
+    let (c, d) = (company().await, desk().await);
+    // A sign-in service that keeps one grant for an account: a token taken back would end the reading account's too.
+    d.set(|k| k.one_grant = true);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _, mut erin) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let token = c.caller(&g, "erin");
+    let reads = || async {
+        d.run_out("reader-1");
+        let said = g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+        assert_eq!(said["result"], "unchanged", "{said}");
+        assert_eq!(d.knows.lock().unwrap().listed.last().map(String::as_str), Some("reader-1"));
+    };
+    assert_eq!(records_of(&g, "connection.create").await.len(), 1, "the reading account's");
+
+    // She presses "Connect your account". Desk does not ask who she is: it gives the reading account.
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk" }), "reader-1").await;
+    assert_eq!((done.status, done.location.as_str()), (303, "/#/connections?service=desk&result=reading-account"), "{}", done.body);
+    assert!(
+        d.knows.lock().unwrap().asked.last().unwrap().get("prompt").is_none(),
+        "a plain connection does not ask Desk to have her sign in"
+    );
+    // Nothing is connected for her, and her call says so. Nothing ran at Desk.
+    let hers = mine(&mut erin, &g).await;
+    assert_eq!((hers["service"].as_str(), hers["connected"].as_bool()), (Some("desk"), Some(false)), "{hers}");
+    let rows = g.app.db.connections(Some(&svc)).await.unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.owner.as_str()).collect::<Vec<_>>(),
+        [kronborg::connections::READER],
+        "only the reading account is connected"
+    );
+    assert!(needs_connection(&g.call(&token, "desk_whoami", json!({})).await));
+    assert!(d.calls().is_empty(), "{:?}", d.calls());
+    // The record says what happened, by whom, and which account it was.
+    let (n, asked) = newest(&g, "connection.reading_account").await;
+    assert_eq!(
+        (n, asked["actor"].as_str(), asked["outcome"].as_str(), asked["target"].as_str()),
+        (1, Some("user:erin"), Some("confirmation_needed"), Some("desk")),
+        "{asked}"
+    );
+    assert_eq!(
+        (asked["detail"]["owner"].as_str(), asked["detail"]["account"].as_str(), asked["detail"]["confirmed_as_reading_account"].as_bool()),
+        (Some("user:erin"), Some("acct-reader-1"), Some(true)),
+        "{asked}"
+    );
+    assert_eq!(records_of(&g, "connection.create").await.len(), 1, "no connection was made");
+    // What Desk gave is not kept here, and it is not taken back there: that would end the reading account's sign-in.
+    let (n, kept) = newest(&g, "connection.revoke").await;
+    assert_eq!((n, kept["outcome"].as_str(), kept["detail"]["reason"].as_str()), (1, Some("kept"), Some(SAME_ACCOUNT)), "{kept}");
+    assert_eq!(kept["detail"]["connection"], asked["detail"]["sign_in"], "the record names the sign-in that was let go of");
+    assert!(d.knows.lock().unwrap().revoked.is_empty());
+    reads().await;
+
+    // She means her own account. Desk is asked to have her sign in, and she types her own name there.
+    d.set(|k| k.types = "erin-own".into());
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "another_account": true }), "reader-1").await;
+    assert_eq!(done.location, "/#/connections?service=desk&result=connected", "{}", done.body);
+    assert_eq!(d.knows.lock().unwrap().asked.last().unwrap()["prompt"], "login", "Desk is asked to have her sign in");
+    assert_eq!(g.call(&token, "desk_whoami", json!({})).await["structuredContent"]["account"], "erin-own");
+    let (n, made) = newest(&g, "connection.create").await;
+    assert_eq!(
+        (n, made["detail"]["account"].as_str(), made["detail"].get("same_as_reading_account")),
+        (2, Some("acct-erin-own"), None),
+        "{made}"
+    );
+    let own = mine(&mut erin, &g).await["id"].clone();
+
+    // "Connect again" in the same browser gives the reading account once more. Her own connection stays, and works.
+    d.set(|k| k.types = String::new());
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk" }), "reader-1").await;
+    assert_eq!(done.location, "/#/connections?service=desk&result=reading-account", "{}", done.body);
+    assert_eq!(mine(&mut erin, &g).await["id"], own, "the connection she had is the one she has");
+    assert_eq!(g.call(&token, "desk_whoami", json!({})).await["structuredContent"]["account"], "erin-own");
+    assert_eq!((newest(&g, "connection.reading_account").await.0, newest(&g, "connection.create").await.0), (2, 2));
+
+    // Now she says that the reading account is the one she means. It is connected for her calls, and the record says that she said so.
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "same_as_reader": true }), "reader-1").await;
+    assert_eq!(done.location, "/#/connections?service=desk&result=connected", "{}", done.body);
+    assert!(d.knows.lock().unwrap().asked.last().unwrap().get("prompt").is_none());
+    let (n, made) = newest(&g, "connection.create").await;
+    assert_eq!(
+        (n, made["actor"].as_str(), made["detail"]["owner"].as_str(), made["detail"]["account"].as_str()),
+        (3, Some("user:erin"), Some("user:erin"), Some("acct-reader-1")),
+        "{made}"
+    );
+    assert_eq!(
+        (made["detail"]["same_as_reading_account"].as_bool(), made["detail"]["confirmed"].as_bool(), &made["detail"]["replaces"]),
+        (Some(true), Some(true), &own),
+        "{made}"
+    );
+    assert_eq!(newest(&g, "connection.reading_account").await.0, 2, "nothing was asked this time");
+    assert_eq!(g.call(&token, "desk_whoami", json!({})).await["structuredContent"]["account"], "reader-1");
+    // Her own account's tokens went back to Desk. The reading account's were not touched, and it still reads.
+    let (_, back) = newest(&g, "connection.revoke").await;
+    assert_eq!((back["outcome"].as_str(), back["detail"]["connection"].clone()), (Some("ok"), own), "{back}");
+    assert!(d.tokens_of("erin-own").is_empty() && !d.tokens_of("reader-1").is_empty());
+    reads().await;
+    // Her calls go out with her own connection's token, and never with the one the gateway reads with.
+    let reading = g.app.db.connection(&svc, kronborg::connections::READER).await.unwrap().expect("the reading account");
+    assert_ne!(mine(&mut erin, &g).await["id"], json!(reading.id));
+
+    // Saying so changes nothing for an account that is not the reading account.
+    let mut alice = signed_in(&g, &c, "alice").await;
+    let done = alice.connect_with(&g, &d, json!({ "service": "desk", "same_as_reader": true }), "a-1").await;
+    assert_eq!(done.location, "/#/connections?service=desk&result=connected", "{}", done.body);
+    let (n, made) = newest(&g, "connection.create").await;
+    assert_eq!(
+        (n, made["detail"]["account"].as_str(), made["detail"].get("same_as_reading_account")),
+        (4, Some("acct-a-1"), None),
+        "{made}"
+    );
+
+    // The two answers are one or the other, and neither is for the reading account itself.
+    for body in [
+        json!({ "service": "desk", "same_as_reader": true, "another_account": true }),
+        json!({ "service": "desk", "reader": true, "same_as_reader": true }),
+        json!({ "service": "desk", "reader": true, "another_account": true }),
+    ] {
+        let r = erin.change(&g, "POST", "/api/connections/start", body.clone()).await;
+        assert_eq!(r.status, 400, "{body}: {}", r.body);
+    }
+
+    // No record holds a token.
+    let everything = serde_json::to_string(&g.audit("limit=300").await).unwrap();
+    for secret in d.tokens().iter().map(String::as_str).chain([SECRET]) {
+        assert!(!everything.contains(secret), "a record holds {secret}");
+    }
+}
+
+// The same for an account that an administrator connects for an agent, and for an account that
+// somebody signed in as for the reading account and has not confirmed yet.
+#[tokio::test]
+async fn an_agents_account_and_a_reading_account_that_waits_are_asked_about_in_the_same_way() {
+    let (c, d) = (company().await, desk().await);
+    d.set(|k| k.one_grant = true);
+    let g = gateway(&c, &[]).await;
+    let (svc, key, _, mut erin) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let token = c.caller(&g, "erin");
+
+    // For the agent, in the browser that connected the reading account.
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "agent": "bot" }), "reader-1").await;
+    assert_eq!((done.status, done.location.as_str()), (303, "/#/agents/bot?service=desk&result=reading-account"), "{}", done.body);
+    let r = g.call(&key, "desk_whoami", json!({})).await;
+    assert!(r["isError"] == true && text(&r).contains("no account is connected for this agent"), "{r}");
+    let (n, asked) = newest(&g, "connection.reading_account").await;
+    assert_eq!(
+        (n, asked["detail"]["owner"].as_str(), asked["outcome"].as_str()),
+        (1, Some("consumer:bot"), Some("confirmation_needed")),
+        "{asked}"
+    );
+    // The administrator says that the agent is to use that account.
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "agent": "bot", "same_as_reader": true }), "reader-1").await;
+    assert_eq!(done.location, "/#/agents/bot?service=desk&result=connected", "{}", done.body);
+    assert_eq!(g.call(&key, "desk_whoami", json!({})).await["structuredContent"]["account"], "reader-1");
+    let (_, made) = newest(&g, "connection.create").await;
+    assert_eq!(
+        (made["detail"]["owner"].as_str(), made["detail"]["same_as_reading_account"].as_bool(), made["detail"]["confirmed"].as_bool()),
+        (Some("consumer:bot"), Some(true), Some(true)),
+        "{made}"
+    );
+
+    // Erin signs in for the reading account as another account, and does not confirm it yet.
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "reader": true }), "reader-2").await;
+    assert_eq!(done.location, format!("/#/services/{svc}?reading=confirm"), "{}", done.body);
+    // Her own connection comes back as that account. The page is told that it is the one that waits.
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk" }), "reader-2").await;
+    assert_eq!(done.location, "/#/connections?service=desk&result=reading-account-waits", "{}", done.body);
+    assert!(needs_connection(&g.call(&token, "desk_whoami", json!({})).await));
+    let (n, asked) = newest(&g, "connection.reading_account").await;
+    assert_eq!(
+        (n, asked["detail"]["account"].as_str(), asked["detail"]["confirmed_as_reading_account"].as_bool()),
+        (2, Some("acct-reader-2"), Some(false)),
+        "{asked}"
+    );
+    // Its tokens are left at Desk: the sign-in that waits is that account.
+    let (_, kept) = newest(&g, "connection.revoke").await;
+    assert_eq!((kept["outcome"].as_str(), kept["detail"]["reason"].as_str()), (Some("kept"), Some(SAME_ACCOUNT)), "{kept}");
+    assert!(!d.tokens_of("reader-2").is_empty());
+    assert_eq!(waiting_account(&g, &svc).await["account"], "acct-reader-2", "the sign-in for the reading account still waits");
+    // Another account is not asked about while that one waits.
+    let mut alice = signed_in(&g, &c, "alice").await;
+    let done = alice.connect_with(&g, &d, json!({ "service": "desk" }), "a-1").await;
+    assert_eq!(done.location, "/#/connections?service=desk&result=connected", "{}", done.body);
+    // Nobody confirmed it within the hour, and the gateway has not taken it away yet. It can no longer become the reading account.
+    let an_hour_ago = |by: i64| {
+        move |w: &mut kronborg::domain::Watch| {
+            w.reader_waits.as_mut().unwrap().at += by;
+            true
+        }
+    };
+    g.app.db.modify_watch(&svc, an_hour_ago(-3601)).await.unwrap();
+    let mut dana = signed_in(&g, &c, "dana").await;
+    let done = dana.connect_with(&g, &d, json!({ "service": "desk" }), "reader-2").await;
+    assert_eq!(done.location, "/#/connections?service=desk&result=connected", "{}", done.body);
+    g.app.db.modify_watch(&svc, an_hour_ago(3601)).await.unwrap();
+    assert_eq!(newest(&g, "connection.reading_account").await.0, 2);
+
+    // An administrator turns the waiting account down. After that it is an account like any other.
+    let waits = waiting_account(&g, &svc).await;
+    g.api("POST", &format!("/services/{svc}/reject-reading-account"), json!({ "mark": waits["mark"] })).await.ok();
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk" }), "reader-2").await;
+    assert_eq!(done.location, "/#/connections?service=desk&result=connected", "{}", done.body);
+    assert_eq!(g.call(&token, "desk_whoami", json!({})).await["structuredContent"]["account"], "reader-2");
+    assert_eq!(newest(&g, "connection.reading_account").await.0, 2);
+}
+
+// Where the server's tokens name no account, the gateway cannot tell that a sign-in is the
+// reading account, and asks nothing.
+#[tokio::test]
+async fn where_tokens_name_no_account_a_sign_in_as_the_reading_account_is_not_noticed() {
+    let (c, d) = (company().await, desk().await);
+    d.set(|k| k.opaque = true);
+    let g = gateway(&c, &[]).await;
+    let (_, _, _, mut erin) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk" }), "reader-1").await;
+    assert_eq!(done.location, "/#/connections?service=desk&result=connected", "{}", done.body);
+    assert!(records_of(&g, "connection.reading_account").await.is_empty());
+    assert_eq!(g.call(&c.caller(&g, "erin"), "desk_whoami", json!({})).await["structuredContent"]["account"], "reader-1");
+}
+
 // A sign-in that waits was made with the setting as it was. Another setting takes it along, as it
 // ends the accounts that are connected.
 #[tokio::test]
