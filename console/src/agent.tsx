@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { PauseButton, StatusOf, may, useFresh } from "./agents";
 import { type Agent, type Inbox, type Me, api } from "./api";
+import { AgentConnections } from "./connections";
 import { RunTable, type RunRow } from "./runs";
 import { Badge, Confirm, Field, Modal, Page, Panel, Problem, RiskBadge, Secret, count, num, useAction, useApi, when } from "./ui";
 
@@ -93,7 +94,7 @@ function NewKey({ agent, onClose, onDone }: { agent: Agent; onClose: () => void;
   );
 }
 
-export function AgentPage({ id, me }: { id: string; me: Me }) {
+export function AgentPage({ id, me, query = "" }: { id: string; me: Me; query?: string }) {
   const agent = useApi<Agent>(`/agents/${id}`);
   const uses = useApi<Uses>(`/agents/${id}/uses`);
   const budget = useApi<BudgetOf>(`/agents/${id}/budget`);
@@ -266,6 +267,7 @@ export function AgentPage({ id, me }: { id: string; me: Me }) {
           </div>
         </Panel>
       )}
+      <AgentConnections agent={a.id} slug={a.slug} connections={a.connections ?? []} me={me} query={query} reload={agent.reload} />
       {u && reach === 0 && u.turned_off.length === 0 && (
         <Panel title="What it may use">
           <div className="pad">

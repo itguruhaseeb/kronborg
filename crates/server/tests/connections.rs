@@ -264,7 +264,12 @@ async fn ledger_token(State(l): State<Ledger>, headers: HeaderMap, Form(mut f): 
     k.issued += 1;
     let access = ledger_access(&account, k.issued);
     k.access.insert(access.clone(), account.clone());
-    let mut v = json!({ "access_token": access, "token_type": "Bearer", "scope": "ledger.read ledger.write" });
+    // Beside the access token, what the server calls the account, as a sign-in server with OpenID Connect gives it.
+    let named = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
+    let name = format!("\u{202e}{account}\n@ledger");
+    let about =
+        format!("{}.{}.x", named(json!({ "alg": "none" })), named(json!({ "sub": format!("acct-{account}"), "preferred_username": name })));
+    let mut v = json!({ "access_token": access, "token_type": "Bearer", "scope": "ledger.read ledger.write", "id_token": about });
     if k.lasts > 0 {
         v["expires_in"] = k.lasts.into();
     }
@@ -441,8 +446,13 @@ impl Browser {
 
     /// Signs in to the console as `subject`: to the company's provider and back.
     async fn sign_in(&mut self, g: &Gateway, c: &Company, subject: &str) -> Answer {
+        self.sign_in_for(g, c, subject, "/%23/connections").await
+    }
+
+    /// Signs in as `subject`, asking to come back to `return_to`.
+    async fn sign_in_for(&mut self, g: &Gateway, c: &Company, subject: &str, return_to: &str) -> Answer {
         c.knows.lock().unwrap().subject = subject.into();
-        let a = self.get(g, "/api/session/start?return_to=/%23/connections").await;
+        let a = self.get(g, &format!("/api/session/start?return_to={return_to}")).await;
         assert_eq!(a.status, 303, "{}", a.body);
         let at_provider = g.http.get(&a.location).send().await.unwrap();
         assert_eq!(at_provider.status().as_u16(), 302, "the provider took the request");
@@ -613,6 +623,8 @@ async fn two_people_use_two_accounts() {
         (list[0]["service"].as_str(), list[0]["connected"].as_bool(), list[0]["account"].as_str()),
         (Some("ledger"), Some(true), Some("acct-a-100"))
     );
+    // What the API's sign-in server calls the account is shown for reading, without characters that nobody sees.
+    assert_eq!(list[0]["account_name"], "a-100@ledger", "{mine}");
     assert_eq!(mine["for"], for_alice);
     let his = b.get(&g, "/api/connections/mine").await.body;
     assert_eq!(his["services"][0]["account"], "acct-b-200", "{his}");
@@ -1356,10 +1368,14 @@ async fn a_person_without_a_role_reaches_their_own_connections_and_nothing_else(
 
     // While no service lets people connect an account, a person without a role is not let in.
     let mut a = Browser::at(&g.url);
-    let end = a.sign_in(&g, &c, "alice").await;
+    let end = a.sign_in_for(&g, &c, "alice", "/%23/services").await;
     assert_eq!(end.location, "/?signin=no-role");
     assert!(!a.cookies.contains_key(SESSION));
-    assert_eq!(records_of(&g, "session.refuse").await.len(), 1);
+    // Where she followed an address to connect an account, she is told that nothing asks for one.
+    let end = a.sign_in(&g, &c, "alice").await;
+    assert_eq!(end.location, "/?signin=nothing-to-connect");
+    assert!(!a.cookies.contains_key(SESSION));
+    assert_eq!(records_of(&g, "session.refuse").await.len(), 2);
 
     // With such a service she is, and is told who she is and nothing about the gateway.
     let (svc, _, _) = ready(&g, &l, json!({})).await;
@@ -1444,8 +1460,10 @@ async fn a_person_without_a_role_reaches_their_own_connections_and_nothing_else(
     assert!(ended[0]["detail"]["reason"].as_str().unwrap().contains("no service lets people connect an account any more"), "{ended:?}");
     // The administrator's session is renewed as before.
     assert_eq!(erin.get(&g, "/api/me").await.status, 200);
+    // She followed an address to connect, so she is told that nothing asks for an account any more.
     let mut again = Browser::at(&g.url);
-    assert_eq!(again.sign_in(&g, &c, "alice").await.location, "/?signin=no-role");
+    assert_eq!(again.sign_in(&g, &c, "alice").await.location, "/?signin=nothing-to-connect");
+    assert_eq!(records_of(&g, "session.refuse").await.len(), 3);
 
     // Signing out is hers as well.
     g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": connects(&l), "secret": SECRET })).await.ok();

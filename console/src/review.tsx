@@ -100,6 +100,41 @@ function CredentialPanel({ r }: { r: Revision }) {
           that network can read every caller's sign-in token and the client secret.
         </>
       );
+  } else if (i && i.mode === "user_connection") {
+    const plain = [i.authorization_url, i.token_url, i.revocation_url].filter((a) => a?.startsWith("http://"));
+    says = (
+      <>
+        The API sees each caller as themselves, with an account that the person connects. A person signs in at{" "}
+        <span className="mono">{i.authorization_url}</span> and gives the access. The gateway gets tokens at{" "}
+        <span className="mono">{i.token_url}</span> as the client <span className="mono">{i.client_id}</span>
+        {i.scope ? (
+          <>
+            , asking for the scope <span className="mono">{i.scope}</span> for every person
+          </>
+        ) : (
+          <>, asking for no scope by name, so the API decides what it gives</>
+        )}
+        , keeps them encrypted and renews them.{" "}
+        {i.revocation_url ? (
+          <>
+            When a connection ends it hands them back at <span className="mono">{i.revocation_url}</span>.
+          </>
+        ) : (
+          <>No address is set to hand tokens back, so a connection that ends here stays valid at the API until it runs out there.</>
+        )}{" "}
+        A call by a person who has not connected does not run and says where to connect. A call with an agent's key is refused unless an
+        administrator connected an account for that agent. Set{who}.
+      </>
+    );
+    if (!c.stored) warns = <>The client secret is not stored, so nobody can connect an account yet.</>;
+    else if (plain.length)
+      warns = (
+        <>
+          {plain.length === 1 ? "One address is" : "Some addresses are"} plain http: <span className="mono">{plain.join(", ")}</span>. The gateway
+          takes that only inside the networks it was opened for, and whoever can read that network can read what passes: the client secret and
+          every person's tokens.
+        </>
+      );
   } else if (i) {
     says = <>The API is to see each caller as themselves, in a way that this version of the gateway does not know ({i.mode}).</>;
     warns = <>This version does not call a service with that setting. A newer version wrote it.</>;

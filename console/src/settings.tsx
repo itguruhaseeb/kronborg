@@ -212,7 +212,7 @@ export function SignInSettings({ me }: { me: Me }) {
                         )}
                         {of.length > 1 && <small> in {of.length} browsers</small>}
                       </td>
-                      <td>{of[0].roles.join(", ")}</td>
+                      <td>{of[0].roles.length ? of[0].roles.join(", ") : <small>None. This person can connect their own accounts at APIs and sees nothing else.</small>}</td>
                       <td>
                         {when(of[of.length - 1].since)}
                       </td>

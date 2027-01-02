@@ -4,6 +4,7 @@ import { Audit, Operators } from "./access";
 import { AgentPage } from "./agent";
 import { Agents, StopBanner, useStop } from "./agents";
 import { ApprovalPage, Approvals } from "./approvals";
+import { MyConnections, NoPerson } from "./connections";
 import { UndoPage } from "./undo";
 import { Models } from "./models";
 import { type Me, type SignInOptions, api, sentFromConsole } from "./api";
@@ -19,6 +20,8 @@ import { Field, Problem, useAction, useTables } from "./ui";
 /** Why a sign-in through the company's provider brought the person back here without a session. */
 const NOT_SIGNED_IN: Record<string, string> = {
   "no-role": "Your company's sign-in knows you, but your account has no role in this console. Ask an administrator of the gateway to add you to a group that gives one.",
+  "nothing-to-connect":
+    "Your company's sign-in knows you, but no service of this gateway asks people to connect an account any more, so there is nothing for you to do here. The address you followed may be old.",
   refused: "The sign-in was not accepted. Try again. If it happens again, the gateway's log says why.",
   expired: "The sign-in took longer than ten minutes, or was started in another browser. Try again.",
   provider: "Your company's sign-in did not let you in.",
@@ -28,6 +31,8 @@ const NOT_SIGNED_IN: Record<string, string> = {
 function SignIn({ onDone }: { onDone: () => void }) {
   const [token, setToken] = useState("");
   const [options, setOptions] = useState<SignInOptions | null>(null);
+  // An address that an agent gave a person leads here first, when they are not signed in yet.
+  const [toConnect] = useState(() => location.hash.startsWith("#/connections"));
   const [came] = useState(() => new URLSearchParams(location.search).get("signin") ?? "");
   const { busy, error, run } = useAction();
   useEffect(() => {
@@ -58,6 +63,13 @@ function SignIn({ onDone }: { onDone: () => void }) {
         <img src="/logo.svg" alt="" width="52" height="52" />
         <h1>Kronborg</h1>
         <p className="motto">Nothing passes undeclared.</p>
+        {toConnect && !NOT_SIGNED_IN[came] && (
+          <p className="notice" role="status">
+            {options.provider
+              ? "An API behind this gateway needs your own account before a call of yours can run. Sign in first, so that the gateway knows the account is yours. You then connect it at the API's own sign-in."
+              : "Connecting an account needs the company's sign-in, which is not set up on this gateway. Ask an administrator of the gateway."}
+          </p>
+        )}
         {NOT_SIGNED_IN[came] && (
           <p className="notice bad" role="alert">
             {NOT_SIGNED_IN[came]}
@@ -163,7 +175,9 @@ function App() {
   }, [load]);
   useTables();
   const waiting = useStop()?.approvals_waiting ?? 0;
-  const [section = "", id] = path.split("/");
+  // What follows a question mark is for the page, not part of its address.
+  const [route = "", query = ""] = path.split("?");
+  const [section = "", id] = route.split("/");
   const moved = id ? undefined : MOVED[section];
   useEffect(() => {
     // The address bar shows where the page is now, and Back does not return to the old address.
@@ -171,12 +185,49 @@ function App() {
   }, [moved]);
   if (me === undefined) return null;
   if (me === null) return <SignIn onDone={load} />;
+  const signOut = async () => {
+    const out = await api<{ provider: string | null } | null>("DELETE", "/session");
+    sentFromConsole(null);
+    // The company's sign-in ends its own session too, where it has an address for that, and sends the browser back.
+    if (out?.provider) location.assign(out.provider);
+    else setMe(null);
+  };
+  // A person without a role in the console has one page: the accounts they connected themselves.
+  if (me.member)
+    return (
+      <div className="shell member">
+        <nav aria-label="You">
+          <div className="top">
+            <span className="brand">
+              <img src="/logo.svg" alt="" width="28" height="28" />
+              Kronborg
+            </span>
+          </div>
+          <div id="menu" className="open">
+            <footer>
+              <b>
+                <bdi>{me.name || me.label}</bdi>
+              </b>
+              {me.name && <small className="mono">{me.label}</small>}
+              <button type="button" className="quiet" onClick={signOut}>
+                Sign out
+              </button>
+              <small>Version {me.version}</small>
+            </footer>
+          </div>
+        </nav>
+        <div className="content">
+          <MyConnections key={query} me={me} query={section === "connections" ? query : ""} />
+        </div>
+      </div>
+    );
 
   const page = () => {
     if (section === "runs") return <Runs key={path} path={path} />;
     if (id && section === "services") return <ServicePage key={id} id={id} me={me} />;
     if (id && section === "revisions") return <RevisionPage key={id} id={id} me={me} />;
-    if (id && section === "agents") return <AgentPage key={id} id={id} me={me} />;
+    if (id && section === "agents") return <AgentPage key={id} id={id} me={me} query={query} />;
+    if (section === "connections") return me.through_provider ? <MyConnections key={query} me={me} query={query} /> : <NoPerson />;
     if (id && section === "servers") return <ServerPage key={id} slug={id} me={me} />;
     if (id && section === "approvals") return <ApprovalPage key={id} id={id} />;
     if (section === "approvals") return <Approvals />;
@@ -244,17 +295,12 @@ function App() {
             <b><bdi>{me.name || me.label.replace(/^operator:/, "")}</bdi></b>
             {me.name && <small className="mono">{me.label}</small>}
             <small>{me.roles.join(", ")}</small>
-            <button
-              type="button"
-              className="quiet"
-              onClick={async () => {
-                const out = await api<{ provider: string | null } | null>("DELETE", "/session");
-                sentFromConsole(null);
-                // The company's sign-in ends its own session too, where it has an address for that, and sends the browser back.
-                if (out?.provider) location.assign(out.provider);
-                else setMe(null);
-              }}
-            >
+            {me.connects && (
+              <a href="#/connections" aria-current={current === "connections" ? "page" : undefined}>
+                My connections
+              </a>
+            )}
+            <button type="button" className="quiet" onClick={signOut}>
               Sign out
             </button>
             <small>Version {me.version}</small>

@@ -118,7 +118,7 @@ export function Operators() {
 }
 
 const REFUSED = ["denied", "unknown_tool", "declined", "paused", "approval_refused", "approval_by_key_issuer", "key_revoked", "no_person", "identity_refused"];
-const WAITS = ["approval_requested", "waiting_for_approval"];
+const WAITS = ["approval_requested", "waiting_for_approval", "connection_needed"];
 const tone = (o: string) => (o === "ok" ? "good" : REFUSED.includes(o) ? "bad" : o.startsWith("confirmation_") || WAITS.includes(o) ? "plain" : "warn");
 
 export function Audit({ search = "" }: { search?: string }) {

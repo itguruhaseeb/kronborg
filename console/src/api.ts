@@ -9,15 +9,52 @@ export type Auth =
 
 /** Whose identity the API sees, where that is each caller's own. Absent: every caller shares the credential. */
 export type Identity = {
-  /** `token_exchange`, or a mode of a later version, which this console names and cannot set. */
+  /** `token_exchange`, `user_connection`, or a mode of a later version, which this console names and cannot set. */
   mode: string;
   token_url?: string;
   client_id?: string;
-  /** The issuer whose sign-ins are exchanged. */
+  /**
+   * Token exchange: the issuer whose sign-ins are exchanged. User connection: the name that the
+   * API's authorization server gives itself in its answers, where it gives one.
+   */
   issuer?: string;
   audience?: string;
   scope?: string;
+  /** User connection: where a person signs in at the API, and where the gateway hands tokens back. */
+  authorization_url?: string;
+  revocation_url?: string;
+  /** User connection: how the gateway's client proves itself at the token address. */
+  client_auth?: "basic" | "post";
 };
+
+/** An account that a person, or an administrator for an agent, connected at an API. */
+export interface Connection {
+  id: string;
+  service: string | null;
+  service_name: string | null;
+  /** Whose calls go out with it: `user:…` or `consumer:<agent>`. */
+  owner: string;
+  /** The agent's id, where it is an agent's. */
+  agent: string | null;
+  made_by: string;
+  /** The account's identifier at the API, where its token says. */
+  account: string;
+  /** What the API calls the account, such as a user name, where it says. For reading only. */
+  account_name?: string;
+  scope: string;
+  since: string | null;
+  used: string | null;
+  /** Whether the gateway can renew it without the person. */
+  renews: boolean;
+}
+/** What "My connections" shows: each service that connects accounts, with the person's own connection where there is one. */
+export type MyService = { service: string; service_name: string; connected: boolean } & Partial<Connection>;
+export interface MyConnections {
+  label: string;
+  /** What an address made for this person carries. It names nobody. */
+  for: string;
+  services: MyService[];
+}
 
 export interface Me {
   label: string;
@@ -33,6 +70,10 @@ export interface Me {
   console?: string | null;
   /** What the provider calls the person. Shown beside `label`, which is what rules and records go by. */
   name?: string | null;
+  /** True for a person without a console role: they reach their own connections and nothing else. */
+  member?: boolean;
+  /** Whether a service of this gateway lets people connect an account, and this person signed in as a person. */
+  connects?: boolean;
 }
 /** What the sign-in page offers. */
 export interface SignInOptions {
@@ -343,6 +384,8 @@ export interface Agent {
   last_seen: string | null;
   /** Its calls that are at an upstream API right now. A pause does not take these back. */
   at_upstream: number;
+  /** The accounts connected for the agent itself. Only the agent's own page carries them. */
+  connections?: Connection[];
 }
 export type Consumer = Agent;
 /** Whether all agent traffic is stopped, and what a stop would not take back. */

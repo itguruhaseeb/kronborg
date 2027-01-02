@@ -105,6 +105,8 @@ impl Pending {
 pub struct Tokens {
     /// The verified claims of the ID token, for a provider with `openid`.
     pub id_claims: Option<Value>,
+    /// The ID token as it came, where one came. It is verified only where `id_claims` is set.
+    pub id_token: Option<String>,
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_in: Option<i64>,
@@ -235,6 +237,7 @@ async fn tokens(oidc: &Oidc, p: &Provider, v: Value, nonce: Option<&str>) -> Res
     };
     Ok(Tokens {
         id_claims,
+        id_token: text("id_token"),
         access_token: text("access_token").unwrap_or_default(),
         refresh_token: text("refresh_token"),
         expires_in: v["expires_in"].as_i64(),

@@ -323,6 +323,16 @@ dialog footer .note { margin-right: auto; font-size: 0.88rem; }
    person has room to be read, and is a list of blocks everywhere else. */
 table.sessions[data-form="table"] > thead > tr > th:first-child { min-width: 15rem; }
 .pad > .confirm, .pad > button { margin-top: 0.8rem; }
+/* An address to copy: it may break anywhere, and the button stays beside or under it. */
+.copyable { display: flex; flex-wrap: wrap; gap: 0.4rem 0.6rem; align-items: center; }
+.copyable > .mono { min-width: 0; overflow-wrap: anywhere; }
+/* A choice and its button in one line while there is room. */
+form.inline { display: flex; flex-wrap: wrap; gap: 0.8rem; align-items: start; }
+form.inline > .field { flex: 1 1 16rem; min-width: 0; }
+form.inline > button { margin-top: 1.55rem; }
+td.end { text-align: right; }
+table[data-form="blocks"] > tbody > tr > td.end { text-align: left; }
+nav footer > a { margin-top: 0.3rem; }
 
 @media (max-width: 760px) {
   /* The line at the top keeps its height on a short page: what is left of the screen goes to the page. */

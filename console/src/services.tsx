@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { type Auth, type Identity, type Me, type Service, type Settings, api } from "./api";
-import { Badge, Confirm, Empty, Field, Modal, Page, Panel, Problem, StatusBadge, count, go, num, slugify, useAction, useApi, when } from "./ui";
+import { ServiceConnections } from "./connections";
+import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, StatusBadge, count, go, num, slugify, useAction, useApi, when } from "./ui";
 
 export function AuthFields({ auth, secret, onAuth, onSecret }: { auth: Auth; secret: string; onAuth: (a: Auth) => void; onSecret: (s: string) => void }) {
   const pick = (type: string) => {
@@ -261,12 +262,70 @@ function ExchangeFields({ id, secret, onId, onSecret }: { id: Identity; secret: 
   );
 }
 
-const EXCHANGE: Identity = { mode: "token_exchange", token_url: "", client_id: "", issuer: "", audience: "", scope: "" };
+/** The settings of an account that each person connects: where they sign in at the API, and where the gateway gets and renews tokens. */
+function ConnectionFields({ id, secret, onId, onSecret, s, me }: { id: Identity; secret: string; onId: (i: Identity) => void; onSecret: (s: string) => void; s: Service; me: Me }) {
+  const back = `${me.public_url}/api/connections/callback/${s.slug}`;
+  return (
+    <>
+      <p className="note">
+        Each person signs in at the API once and lets the gateway act for them there (OAuth 2.0 authorization code with PKCE). The gateway keeps
+        what it gets encrypted, renews it, and uses it only for that person's own calls. A call by a person who has not connected does not run
+        and says where to connect. A call with an agent's key is refused, unless an administrator connected an account for that agent.
+      </p>
+      {s.identity?.mode === "user_connection" && (
+        <p className="notice">
+          People have connected accounts under the settings as they are. If you change anything here but the client secret, every one of those
+          connections ends, and each person connects again.
+        </p>
+      )}
+      <Field label="Redirect address to register at the API" hint="The API sends a person back to this address and to no other. Register it for the gateway's client there, exactly as written.">
+        <span className="copyable">
+          <span className="mono">{back}</span> <Copy text={back} />
+        </span>
+      </Field>
+      <Field label="Authorization URL" hint="Where a person signs in at the API and gives the access. It has to start with https://.">
+        <input type="url" value={id.authorization_url ?? ""} onChange={(e) => onId({ ...id, authorization_url: e.target.value })} required />
+      </Field>
+      <Field label="Token URL" hint="Where the gateway gets the tokens and renews them. It has to start with https://.">
+        <input type="url" value={id.token_url ?? ""} onChange={(e) => onId({ ...id, token_url: e.target.value })} required />
+      </Field>
+      <div className="row">
+        <Field label="Client ID" hint="The gateway's own client at the API.">
+          <input value={id.client_id ?? ""} onChange={(e) => onId({ ...id, client_id: e.target.value })} required />
+        </Field>
+        <Field label="Client secret" hint="Encrypted at rest. It is sent to the token URL only.">
+          <input type="password" autoComplete="off" value={secret} onChange={(e) => onSecret(e.target.value)} required />
+        </Field>
+      </div>
+      <div className="row">
+        <Field label="Scope" hint="What the gateway asks for, for every person. Ask for what the tools need and no more.">
+          <input value={id.scope ?? ""} onChange={(e) => onId({ ...id, scope: e.target.value })} />
+        </Field>
+        <Field label="The secret is sent">
+          <select value={id.client_auth ?? "basic"} onChange={(e) => onId({ ...id, client_auth: e.target.value as "basic" | "post" })}>
+            <option value="basic">In the Authorization header</option>
+            <option value="post">In the form</option>
+          </select>
+        </Field>
+      </div>
+      <Field label="Revocation URL" hint="Where the gateway hands tokens back when a connection ends. Leave it empty if the API has none.">
+        <input type="url" value={id.revocation_url ?? ""} onChange={(e) => onId({ ...id, revocation_url: e.target.value })} />
+      </Field>
+      <Field label="Issuer" hint="The name that the API's sign-in server gives itself in its answers, if it gives one. An answer that names another is refused.">
+        <input value={id.issuer ?? ""} onChange={(e) => onId({ ...id, issuer: e.target.value })} />
+      </Field>
+    </>
+  );
+}
 
-function CredentialForm({ s, onDone }: { s: Service; onDone: () => void }) {
+const EXCHANGE: Identity = { mode: "token_exchange", token_url: "", client_id: "", issuer: "", audience: "", scope: "" };
+const CONNECTION: Identity = { mode: "user_connection", authorization_url: "", token_url: "", client_id: "", scope: "", revocation_url: "", issuer: "", client_auth: "basic" };
+const SETTABLE = ["token_exchange", "user_connection"];
+
+function CredentialForm({ s, me, onDone }: { s: Service; me: Me; onDone: () => void }) {
   const [auth, setAuth] = useState<Auth>(s.auth);
   // A mode of a later version cannot be edited here: the form starts from token exchange then.
-  const [id, setId] = useState<Identity | null>(s.identity ? (s.identity.mode === "token_exchange" ? s.identity : EXCHANGE) : null);
+  const [id, setId] = useState<Identity | null>(s.identity ? (SETTABLE.includes(s.identity.mode) ? s.identity : EXCHANGE) : null);
   const [secret, setSecret] = useState("");
   const { busy, error, run } = useAction();
   // Each caller's own identity is for an HTTP API. An upstream MCP server is called with the service's credential.
@@ -283,18 +342,22 @@ function CredentialForm({ s, onDone }: { s: Service; onDone: () => void }) {
         {choice && (
           <Field label="Who the API sees">
             <select
-              value={id ? "caller" : "gateway"}
+              value={id ? id.mode : "gateway"}
               onChange={(e) => {
-                setId(e.target.value === "caller" ? EXCHANGE : null);
+                const same = s.identity?.mode === e.target.value ? s.identity : null;
+                setId(e.target.value === "token_exchange" ? (same ?? EXCHANGE) : e.target.value === "user_connection" ? (same ?? CONNECTION) : null);
                 setSecret("");
               }}
             >
               <option value="gateway">The gateway, for every caller</option>
-              <option value="caller">Each caller as themselves, by token exchange</option>
+              <option value="token_exchange">Each caller as themselves, by token exchange</option>
+              <option value="user_connection">Each caller as themselves, with an account they connect</option>
             </select>
           </Field>
         )}
-        {id ? (
+        {id?.mode === "user_connection" ? (
+          <ConnectionFields id={id} secret={secret} onId={setId} onSecret={setSecret} s={s} me={me} />
+        ) : id ? (
           <ExchangeFields id={id} secret={secret} onId={setId} onSecret={setSecret} />
         ) : (
           <AuthFields auth={auth} secret={secret} onAuth={setAuth} onSecret={setSecret} />
@@ -366,6 +429,9 @@ const hasCredential = (s: Service) => s.auth.type !== "none" || !!s.credential_o
 
 /** What the service page says about whose identity the API sees. */
 function identityNote(i: Identity): string {
+  if (i.mode === "user_connection") {
+    return `The API sees each caller as themselves, with the account that the person connected. A person signs in at ${i.authorization_url}, and the gateway gets and renews tokens at ${i.token_url} as the client ${i.client_id}${i.scope ? ` with the scope ${i.scope}` : ""}. A call by a person who has not connected does not run and says where to connect. A call with an agent's key is refused unless an administrator connected an account for that agent.`;
+  }
   if (i.mode !== "token_exchange") {
     return `The API is to see each caller as themselves in a way this version does not know (${i.mode}), so it does not call this service.`;
   }
@@ -564,6 +630,7 @@ export function ServicePage({ id, me }: { id: string; me: Me }) {
       >
         {null}
       </Panel>
+      {s.identity?.mode === "user_connection" && <ServiceConnections s={s} me={me} />}
       <Panel title="Settings">
         <SettingsForm key={s.id} s={s} onDone={reload} />
       </Panel>
@@ -578,6 +645,7 @@ export function ServicePage({ id, me }: { id: string; me: Me }) {
       {cred && (
         <CredentialForm
           s={s}
+          me={me}
           onDone={() => {
             setCred(false);
             void reload();

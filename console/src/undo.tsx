@@ -22,6 +22,8 @@ interface Undoable {
     within: string | null;
     title?: string;
     text?: string;
+    /** True where the undo goes out with the account that the caller connected at the API. */
+    as_caller?: boolean;
   };
   last: {
     by: string;
@@ -179,6 +181,12 @@ export function UndoPage({ id }: { id: string }) {
           <Panel title={compensates ? "Making it good" : "Taking it back"}>
             <div className="pad">
               {c.undo.text && <p data-undo-text>{c.undo.text}</p>}
+              {c.undo.as_caller && c.offered && (
+                <p className="note" data-as-caller>
+                  This API sees each caller as themselves. The undo goes out with the account that {c.agent?.name ?? who(c.caller)} connected there,
+                  never with yours, and the record says that you did it as them.
+                </p>
+              )}
               {c.why_not && (
                 <p className="notice" data-why-not>
                   {c.why_not}

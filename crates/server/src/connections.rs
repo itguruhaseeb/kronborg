@@ -521,6 +521,20 @@ async fn record(app: &App, actor: &str, action: &str, target: &str, outcome: &st
     }
 }
 
+/// What the API's authorization server calls the account, read from a token it issued, where the
+/// token is one that can be read and says so. It is shown to people beside the account's subject
+/// and decides nothing. Text from outside: no invisible or control characters, and not long.
+fn account_name(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload.trim_end_matches('=')).ok()?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    ["preferred_username", "email", "upn", "login", "username", "name"].iter().find_map(|claim| {
+        let name: String = claims[*claim].as_str()?.chars().filter(|c| !c.is_control() && !crate::signin::unseen(*c)).take(120).collect();
+        let name = name.trim().to_string();
+        (!name.is_empty()).then_some(name)
+    })
+}
+
 fn row_json(app: &App, row: &ConnectionRow, services: &[Service]) -> Value {
     let svc = services.iter().find(|s| s.id == row.service);
     json!({
@@ -531,6 +545,7 @@ fn row_json(app: &App, row: &ConnectionRow, services: &[Service]) -> Value {
         "agent": row.owner.strip_prefix("agent:"),
         "made_by": row.made_by,
         "account": row.upstream_subject,
+        "account_name": row.account_name,
         "scope": row.scope,
         "since": at(row.created_at),
         "used": at(row.used_at),
@@ -750,6 +765,7 @@ async fn callback(
         expires_at: tokens.expires_in.filter(|s| *s > 0).map_or(0, |s| at + s),
         scope: tokens.scope.clone().unwrap_or_else(|| set.scope.to_string()).chars().take(500).collect(),
         upstream_subject: crate::upstream::subject_of(&tokens.access_token).unwrap_or_default(),
+        account_name: tokens.id_token.as_deref().and_then(account_name).or_else(|| account_name(&tokens.access_token)).unwrap_or_default(),
         created_at: at,
         used_at: at,
         renewing_until: 0,
@@ -843,4 +859,33 @@ pub async fn of_agent(app: &App, agent_id: &str) -> Vec<Value> {
         return vec![];
     };
     rows.iter().map(|r| row_json(app, r, &all)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(claims: Value) -> String {
+        let part = |v: Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, v.to_string());
+        format!("{}.{}.signature", part(json!({ "alg": "none" })), part(claims))
+    }
+
+    #[test]
+    fn an_accounts_name_is_read_where_a_token_says_it_and_cleaned() {
+        assert_eq!(account_name(&token(json!({ "sub": "1", "preferred_username": "erin" }))).as_deref(), Some("erin"));
+        // A user name before an address, and an address before a display name.
+        assert_eq!(
+            account_name(&token(json!({ "name": "Erin E.", "email": "erin@ledger.example" }))).as_deref(),
+            Some("erin@ledger.example")
+        );
+        assert_eq!(account_name(&token(json!({ "name": "Erin E." }))).as_deref(), Some("Erin E."));
+        // What nobody sees and what would turn the line around is taken out, and a name is not long.
+        let odd = account_name(&token(json!({ "preferred_username": "\u{202e}nire\n\u{200b} x\u{0007}" }))).unwrap();
+        assert_eq!(odd, "nire x");
+        assert_eq!(account_name(&token(json!({ "login": "a".repeat(500) }))).unwrap().len(), 120);
+        // Nothing to read: a token that is no JWT, claims of another type, and a name of nothing but what is taken out.
+        assert_eq!(account_name("opaque-token"), None);
+        assert_eq!(account_name(&token(json!({ "preferred_username": 7, "email": ["x"] }))), None);
+        assert_eq!(account_name(&token(json!({ "preferred_username": " \u{200b}\n" }))), None);
+    }
 }

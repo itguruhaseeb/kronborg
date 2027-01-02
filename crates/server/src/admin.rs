@@ -223,6 +223,8 @@ async fn me(State(app): State<App>, headers: HeaderMap, op: Result<Operator, Api
         "through_provider": op.through_provider, "console": console, "name": name,
         "public_url": app.config.public_url(), "two_person_review": app.config.two_person_review,
         "issuers": app.config.issuers().collect::<Vec<_>>(), "operator_issuer": app.config.operator_issuer(),
+        // Whether the console offers "My connections": a person signed in, and a service lets people connect an account.
+        "connects": op.through_provider && crate::connections::offered(&app).await,
     })))
 }
 

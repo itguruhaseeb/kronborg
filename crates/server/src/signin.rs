@@ -202,7 +202,9 @@ async fn callback(State(app): State<App>, headers: HeaderMap, Query(q): Query<Ha
             json!({ "issuer": issuer, "subject": subject, "reason": "none of the person's groups gives a console role" }),
         )
         .await;
-        return back("no-role");
+        // Somebody who followed an address to connect an account is told that nothing asks for one
+        // any more, and not that they lack a role they never wanted.
+        return back(if return_to.starts_with("/#/connections") { "nothing-to-connect" } else { "no-role" });
     }
     let (id, at) = (URL_SAFE_NO_PAD.encode(random_bytes::<32>()), now());
     let hard_end = at + i64::from(app.config.session_hours) * 3600;
