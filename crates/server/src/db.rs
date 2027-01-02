@@ -48,7 +48,7 @@ pub enum Waiting<'a> {
 pub enum Written {
     /// It is written. With it, the change of the sign-in setting that waited and went with this
     /// one, because this one replaced the setting it was about.
-    Done(Option<Box<SignInChange>>),
+    Done(Option<Box<CredentialWaits>>),
     /// Nothing is written: the service has a live revision, and the change was not to touch one.
     Live,
     /// Nothing is written: the waiting change that this was to put in effect is not there.
@@ -704,9 +704,9 @@ impl Db {
             let mut went = None;
             match w.waiting {
                 Waiting::Stays => {}
-                Waiting::Goes => went = watch.sign_in_change.take().map(Box::new),
+                Waiting::Goes => went = watch.credential_change.take().map(Box::new),
                 Waiting::Is(mark) => {
-                    let Some(change) = watch.sign_in_change.take().filter(|c| c.mark == mark) else {
+                    let Some(change) = watch.credential_change.take().filter(|c| c.mark == mark) else {
                         tx.rollback().await?;
                         return Ok(Written::Gone);
                     };

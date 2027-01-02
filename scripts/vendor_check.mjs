@@ -478,8 +478,8 @@ try {
   check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "6-waits-for-a-second-person"));
   check("with larger text it is not wider either", await fitsAPhone(admin, "6-waits-for-a-second-person", true));
   const page2 = await must("GET", `/services/${service.id}`);
-  check("nothing of it is in effect", page2.identity.client_id === CLIENT[0] && page2.sign_in_change?.identity?.client_id === "another-client", JSON.stringify(page2.sign_in_change));
-  const her_yes = await asThePage(admin, "POST", `/services/${service.id}/approve-sign-in`, { mark: page2.sign_in_change.mark });
+  check("nothing of it is in effect", page2.identity.client_id === CLIENT[0] && page2.credential_change?.identity?.client_id === "another-client", JSON.stringify(page2.credential_change));
+  const her_yes = await asThePage(admin, "POST", `/services/${service.id}/approve-credential-change`, { mark: page2.credential_change.mark });
   check("she cannot approve her own change", her_yes.status === 403, JSON.stringify(her_yes));
   check("who is connected goes on meanwhile", (await call(await own("erin"), "desk_whoami")).structuredContent?.account === "erin.desk");
   await panel(hers, "Desk").getByRole("button", { name: "Disconnect" }).click();
@@ -487,10 +487,10 @@ try {
   await hers.getByRole("button", { name: "Connect your account" }).click();
   await hers.getByRole("alert").first().waitFor();
   check("nobody new is signed in until it is decided", (await hers.getByRole("alert").first().innerText()).includes("a second person has to approve"), await hers.getByRole("alert").first().innerText());
-  await must("POST", `/services/${service.id}/reject-sign-in`, { mark: page2.sign_in_change.mark, note: "Nobody registered that client." });
+  await must("POST", `/services/${service.id}/reject-credential-change`, { mark: page2.credential_change.mark, note: "Nobody registered that client." });
   await admin.reload();
   await admin.getByRole("heading", { name: "Reading account", exact: true }).waitFor();
-  check("turned down by a second person, the page no longer shows it", (await waits.count()) === 0 && !(await must("GET", `/services/${service.id}`)).sign_in_change);
+  check("turned down by a second person, the page no longer shows it", (await waits.count()) === 0 && !(await must("GET", `/services/${service.id}`)).credential_change);
   await hers.getByRole("button", { name: "Connect your account" }).click();
   // Handing her tokens back ended her session at the server's sign-in, so it asks her again.
   const asked = hers.locator("#username");
@@ -544,15 +544,15 @@ try {
   check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "6-token-exchange-waits-for-a-second-person"));
   check("with larger text it is not wider either", await fitsAPhone(admin, "6-token-exchange-waits-for-a-second-person", true));
   const ordersNow = await must("GET", `/services/${orders.id}`);
-  check("nothing of it is in effect: the service holds the approved token address", ordersNow.identity.token_url === tokensAt && ordersNow.sign_in_change?.identity?.token_url === tokensElsewhere, JSON.stringify(ordersNow.sign_in_change));
-  const ordersOwnYes = await asThePage(admin, "POST", `/services/${orders.id}/approve-sign-in`, { mark: ordersNow.sign_in_change.mark });
+  check("nothing of it is in effect: the service holds the approved token address", ordersNow.identity.token_url === tokensAt && ordersNow.credential_change?.identity?.token_url === tokensElsewhere, JSON.stringify(ordersNow.credential_change));
+  const ordersOwnYes = await asThePage(admin, "POST", `/services/${orders.id}/approve-credential-change`, { mark: ordersNow.credential_change.mark });
   check("she cannot approve her own change", ordersOwnYes.status === 403 && JSON.stringify(ordersOwnYes.json).includes("Every caller's sign-in token is sent to the address it names"), JSON.stringify(ordersOwnYes));
-  await must("POST", `/services/${orders.id}/approve-sign-in`, { mark: ordersNow.sign_in_change.mark, note: "The identity team moved the token address." });
+  await must("POST", `/services/${orders.id}/approve-credential-change`, { mark: ordersNow.credential_change.mark, note: "The identity team moved the token address." });
   await admin.reload();
   await panel(admin, "Credential").waitFor();
   const ordersThen = await must("GET", `/services/${orders.id}`);
-  check("approved by a second person, the service holds the new token address and the page no longer shows a change", ordersThen.identity.token_url === tokensElsewhere && !ordersThen.sign_in_change && (await exchangeWaits.count()) === 0, JSON.stringify(ordersThen.identity));
-  const exchangeRecords = [(await records("sign_in.proposed"))[0], (await records("sign_in.approved"))[0]];
+  check("approved by a second person, the service holds the new token address and the page no longer shows a change", ordersThen.identity.token_url === tokensElsewhere && !ordersThen.credential_change && (await exchangeWaits.count()) === 0, JSON.stringify(ordersThen.identity));
+  const exchangeRecords = [(await records("service.credential.proposed"))[0], (await records("service.credential.approved"))[0]];
   check(
     "who stored it and who approved are on record, and they are two people",
     exchangeRecords[0]?.target === "orders" && exchangeRecords[1]?.target === "orders" && exchangeRecords[1].detail?.stored_by === exchangeRecords[0].actor && exchangeRecords[1].actor !== exchangeRecords[0].actor,
@@ -597,20 +597,20 @@ try {
   const sharedNow = await must("GET", `/services/${orders.id}`);
   check(
     "nothing of it is in effect: the service still exchanges each caller's token",
-    sharedNow.identity?.token_url === tokensElsewhere && sharedNow.auth?.type === "none" && sharedNow.sign_in_change?.auth?.type === "bearer" && !sharedNow.sign_in_change.identity,
-    JSON.stringify([sharedNow.auth, sharedNow.sign_in_change]),
+    sharedNow.identity?.token_url === tokensElsewhere && sharedNow.auth?.type === "none" && sharedNow.credential_change?.auth?.type === "bearer" && !sharedNow.credential_change.identity,
+    JSON.stringify([sharedNow.auth, sharedNow.credential_change]),
   );
-  const sharedOwnYes = await asThePage(admin, "POST", `/services/${orders.id}/approve-sign-in`, { mark: sharedNow.sign_in_change.mark });
+  const sharedOwnYes = await asThePage(admin, "POST", `/services/${orders.id}/approve-credential-change`, { mark: sharedNow.credential_change.mark });
   check("she cannot approve it herself, and is told what it would do", sharedOwnYes.status === 403 && JSON.stringify(sharedOwnYes.json).includes("would carry the credential it names, whoever calls"), JSON.stringify(sharedOwnYes));
   const sharedSecret = await asThePage(admin, "PUT", `/services/${orders.id}/credential`, { identity: sharedNow.identity, secret: "only-for-this-check-exchange" });
   const sharedStill = await must("GET", `/services/${orders.id}`);
   check(
     "a new client secret for the setting in effect does not wait, and leaves what waits",
-    sharedSecret.status === 200 && sharedStill.sign_in_change?.mark === sharedNow.sign_in_change.mark && !sharedStill.sign_in_change.lapsed,
-    JSON.stringify([sharedSecret, sharedStill.sign_in_change]),
+    sharedSecret.status === 200 && sharedStill.credential_change?.mark === sharedNow.credential_change.mark && !sharedStill.credential_change.lapsed,
+    JSON.stringify([sharedSecret, sharedStill.credential_change]),
   );
-  await must("POST", `/services/${orders.id}/reject-sign-in`, { mark: sharedNow.sign_in_change.mark, note: "Each caller stays themselves at this API." });
-  const sharedRecords = [(await records("sign_in.proposed"))[0], (await records("sign_in.rejected"))[0]];
+  await must("POST", `/services/${orders.id}/reject-credential-change`, { mark: sharedNow.credential_change.mark, note: "Each caller stays themselves at this API." });
+  const sharedRecords = [(await records("service.credential.proposed"))[0], (await records("service.credential.rejected"))[0]];
   check(
     "a second person turns it down, and the records say what was stored and what the service kept, without a secret",
     sharedRecords[0]?.detail?.auth?.type === "bearer" && sharedRecords[0].detail.identity === null && sharedRecords[0].detail.identity_before?.mode === "token_exchange" &&
@@ -630,14 +630,14 @@ try {
   await shot(admin, "6c-taking-the-credential-away-waits-for-a-second-person");
   check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "6c-taking-the-credential-away-waits-for-a-second-person"));
   check("with larger text it is not wider either", await fitsAPhone(admin, "6c-taking-the-credential-away-waits-for-a-second-person", true));
-  await must("POST", `/services/${orders.id}/reject-sign-in`, { mark: noneStored.json.sign_in_change.mark });
+  await must("POST", `/services/${orders.id}/reject-credential-change`, { mark: noneStored.json.credential_change.mark });
   await admin.reload();
   await panel(admin, "Credential").waitFor();
   const sharedThen = await must("GET", `/services/${orders.id}`);
   check(
     "turned down, the service holds what it held and the page shows no change",
-    sharedThen.identity?.token_url === tokensElsewhere && !sharedThen.sign_in_change && (await admin.locator("main .notice.hold").count()) === 0,
-    JSON.stringify([sharedThen.identity, sharedThen.sign_in_change ?? null]),
+    sharedThen.identity?.token_url === tokensElsewhere && !sharedThen.credential_change && (await admin.locator("main .notice.hold").count()) === 0,
+    JSON.stringify([sharedThen.identity, sharedThen.credential_change ?? null]),
   );
 
   // ---- A change that waits was stored beside the setting the service had then. An older version that writes the
@@ -673,31 +673,31 @@ try {
     await lapsedNotice.getByRole("textbox", { name: "Why, for the record" }).fill("Stored before the way back.");
     await lapsedNotice.getByRole("button", { name: "Take it away" }).click();
     await lapsedSays.waitFor({ state: "detached" });
-    const lapsedTaken = (await records("sign_in.rejected"))[0];
+    const lapsedTaken = (await records("service.credential.rejected"))[0];
     check(
       "taken away in the page, it is gone, and the record says that it could not have been put in effect",
-      !(await must("GET", `/services/${orders.id}`)).sign_in_change && lapsedTaken?.target === "orders" && lapsedTaken.detail?.lapsed === true && lapsedTaken.detail?.note === "Stored before the way back.",
+      !(await must("GET", `/services/${orders.id}`)).credential_change && lapsedTaken?.target === "orders" && lapsedTaken.detail?.lapsed === true && lapsedTaken.detail?.note === "Stored before the way back.",
       JSON.stringify(lapsedTaken).slice(0, 500),
     );
     // Once more, and this time somebody tries to approve it.
     const lapsedAgain = await asThePage(admin, "PUT", `/services/${orders.id}/credential`, lapsedPut);
     anOlderVersionWrites(orders.id, { type: "bearer" });
-    const lapsedMark = lapsedAgain.json?.sign_in_change?.mark;
-    const lapsedHers = await asThePage(admin, "POST", `/services/${orders.id}/approve-sign-in`, { mark: lapsedMark });
+    const lapsedMark = lapsedAgain.json?.credential_change?.mark;
+    const lapsedHers = await asThePage(admin, "POST", `/services/${orders.id}/approve-credential-change`, { mark: lapsedMark });
     check(
       "the one who stored it is told that nobody can approve it, not that somebody else has to",
       lapsedAgain.status === 202 && lapsedHers.status === 409 && JSON.stringify(lapsedHers.json).includes("a setting that the service no longer has"),
       JSON.stringify(lapsedHers),
     );
     const lapsedAfter = await must("GET", `/services/${orders.id}`);
-    const lapsedEnded = (await records("sign_in.ended"))[0];
+    const lapsedEnded = (await records("service.credential.ended"))[0];
     check(
       "that attempt ended it, nothing of it is in effect, and the record says why",
-      !lapsedAfter.sign_in_change && !lapsedAfter.identity && lapsedEnded?.target === "orders" && lapsedEnded.detail?.mark === lapsedMark &&
+      !lapsedAfter.credential_change && !lapsedAfter.identity && lapsedEnded?.target === "orders" && lapsedEnded.detail?.mark === lapsedMark &&
         lapsedEnded.detail?.reason === "the service no longer has the setting it was stored against" && lapsedEnded.detail?.auth_now?.type === "bearer",
       JSON.stringify([lapsedAfter.identity ?? null, lapsedEnded]).slice(0, 600),
     );
-    const lapsedSecond = await api("POST", `/services/${orders.id}/approve-sign-in`, { body: { mark: lapsedMark } });
+    const lapsedSecond = await api("POST", `/services/${orders.id}/approve-credential-change`, { body: { mark: lapsedMark } });
     check("and a second person finds nothing left to approve", lapsedSecond.status === 409, JSON.stringify(lapsedSecond.json));
   }
 
@@ -731,10 +731,10 @@ try {
   await take.getByRole("button", { name: "Take these addresses" }).click();
   await waits.waitFor();
   const taken = await must("GET", `/services/${service.id}`);
-  check("taken by one administrator, the new addresses are not in effect", taken.identity.authorization_url === `${oidc}/auth` && taken.sign_in_change?.identity?.authorization_url === there && !!taken.sign_in_moved, JSON.stringify(taken.sign_in_change).slice(0, 400));
+  check("taken by one administrator, the new addresses are not in effect", taken.identity.authorization_url === `${oidc}/auth` && taken.credential_change?.identity?.authorization_url === there && !!taken.sign_in_moved, JSON.stringify(taken.credential_change).slice(0, 400));
   const sideBySide = await admin.locator("main .notice.hold").filter({ hasText: "waits for a second person" }).first().innerText();
   check("the page shows the address people would be sent to beside the one they are sent to now", sideBySide.includes(`${oidc}/auth`) && sideBySide.includes(there), sideBySide.slice(0, 600));
-  await must("POST", `/services/${service.id}/reject-sign-in`, { mark: taken.sign_in_change.mark, note: "The vendor says nothing about a move." });
+  await must("POST", `/services/${service.id}/reject-credential-change`, { mark: taken.credential_change.mark, note: "The vendor says nothing about a move." });
   // A reviewer keeps the addresses the service holds.
   await admin.reload();
   await moved.waitFor();

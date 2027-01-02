@@ -793,7 +793,7 @@ function ReadingAccount({ s, me, word, reload }: { s: Service; me: Me; word: str
   const r = s.reading_account;
   if (!r) return null;
   const admin = me.roles.includes("admin");
-  const held = (!!s.sign_in_moved && !s.sign_in_moved.kept_by) || (!!s.sign_in_change && !s.sign_in_change.lapsed);
+  const held = (!!s.sign_in_moved && !s.sign_in_moved.kept_by) || (!!s.credential_change && !s.credential_change.lapsed);
   const said =
     word === "connected"
       ? {
@@ -1127,10 +1127,10 @@ function changedParts(now: Reach, would: Reach): [string, string | undefined, st
  * carry decides what the tools can do at the API, people type their password where a sign-in
  * setting says, and every caller's sign-in token goes where a token exchange setting says.
  */
-function SignInChange({ s, me, reload }: { s: Service; me: Me; reload: () => Promise<void> }) {
+function CredentialWaits({ s, me, reload }: { s: Service; me: Me; reload: () => Promise<void> }) {
   const [why, setWhy] = useState("");
   const { busy, error, run } = useAction();
-  const c = s.sign_in_change;
+  const c = s.credential_change;
   if (!c) return null;
   const connected = s.identity?.mode === "user_connection";
   const kind = c.identity?.mode === "token_exchange" ? "exchange" : c.identity ? "sign-in" : c.auth.type === "none" ? "none" : "shared";
@@ -1139,7 +1139,7 @@ function SignInChange({ s, me, reload }: { s: Service; me: Me; reload: () => Pro
   const own = !!c.stored_by_you && me.two_person_review;
   const decide = (what: "approve" | "reject") =>
     run(async () => {
-      await api("POST", `/services/${s.id}/${what}-sign-in`, { mark: c.mark, note: why });
+      await api("POST", `/services/${s.id}/${what}-credential-change`, { mark: c.mark, note: why });
       await reload();
     });
   const shown = (what: string, value?: string) => (value ? (WORDS.has(what) ? value : typed(value)) : "nothing");
@@ -1318,7 +1318,7 @@ export function ServicePage({ id, me, query }: { id: string; me: Me; query: stri
     >
       <Problem text={act.error} />
       {note && <p className="notice">{note}</p>}
-      <SignInChange s={s} me={me} reload={reload} />
+      <CredentialWaits s={s} me={me} reload={reload} />
       <SignInMoved s={s} me={me} reload={reload} onTake={() => setTake(true)} />
       <ReadingAccountWaits s={s} me={me} reload={reload} say={setNote} />
       {s.reading_account && !s.revisions?.length && !s.reading_account.connected && !s.reading_account.waits && (

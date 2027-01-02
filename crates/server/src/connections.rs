@@ -1123,7 +1123,7 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
     // with the approval. Connections that exist go on. A change that can no longer be put in
     // effect holds nobody back.
     let bound = app.db.secret_stored(&svc.id).await?.map(|(o, _)| o);
-    if let Some(waits) = app.db.watch(&svc.id).await?.sign_in_change.filter(|c| c.fits(&svc, bound.as_deref())) {
+    if let Some(waits) = app.db.watch(&svc.id).await?.credential_change.filter(|c| c.fits(&svc, bound.as_deref())) {
         let what = match waits.identity.as_ref().map(UpstreamIdentity::mode) {
             Some("token_exchange") => {
                 "Somebody stored a setting that takes token exchange in place of people's own sign-in for this service"
