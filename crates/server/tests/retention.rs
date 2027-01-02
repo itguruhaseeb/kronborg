@@ -596,3 +596,93 @@ async fn a_removal_applies_only_to_the_chain_as_it_was_found() {
     assert_eq!(ask(10, 13).await, Stored::Yes);
     assert_eq!(state().await, (Some(13), 16, 2));
 }
+
+/// A run at size, by hand: `KRONBORG_TEST_RECORDS=1000000 cargo test --release --test retention at_size -- --ignored --nocapture`,
+/// with `TEST_POSTGRES_URL` set for PostgreSQL. It prints how long filling, verifying and removing
+/// took and how long a record took to be written while the removal ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "takes minutes; run by hand"]
+async fn at_size_old_records_go_while_new_ones_are_written() {
+    let n: usize = std::env::var("KRONBORG_TEST_RECORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+    let g = start_with(&["--audit-retention-days", "1"]).await;
+    let size = |app: App| async move {
+        match app.config.is_postgres() {
+            true => count(&app, "SELECT pg_total_relation_size('audit')").await,
+            false => count(&app, "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()").await,
+        }
+    };
+    let clock = std::time::Instant::now();
+    for i in 0..n {
+        let e = audit::Event {
+            kind: "system",
+            actor: "test".into(),
+            action: "test.record".into(),
+            target: format!("n{i}"),
+            outcome: "ok".into(),
+            detail: json!({ "tool": "orders_cancelOrder", "arguments": ["id", "reason"], "ms": 12 }),
+        };
+        g.app.audit.record(e).await.unwrap();
+    }
+    flush(&g.app).await;
+    let filled = clock.elapsed();
+    let all = count(&g.app, "SELECT COUNT(*) FROM audit").await;
+    let bytes = size(g.app.clone()).await;
+    let clock = std::time::Instant::now();
+    let v = verify(&g).await;
+    let verified = clock.elapsed();
+    assert_eq!(v["ok"], true, "{}", problems(&v));
+
+    // Records go on being written while the old ones are removed. Each is timed from asking to stored.
+    let (app, stop) = (g.app.clone(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let stopped = stop.clone();
+    let writer = tokio::spawn(async move {
+        let mut took = vec![];
+        while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            let clock = std::time::Instant::now();
+            let e = audit::Event {
+                kind: "system",
+                actor: "test".into(),
+                action: "test.during".into(),
+                target: String::new(),
+                outcome: "ok".into(),
+                detail: Value::Null,
+            };
+            app.audit.record(e).await.unwrap();
+            flush(&app).await;
+            took.push(clock.elapsed());
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        took
+    });
+    // Two days on, everything written before this moment is older than the one day that is kept.
+    let clock = std::time::Instant::now();
+    kronborg::retention::pass(&g.app, chrono::Utc::now().timestamp() + 2 * 86_400).await;
+    let removed = clock.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut took = writer.await.unwrap();
+    took.sort();
+    let left = count(&g.app, "SELECT COUNT(*) FROM audit").await;
+    let after = size(g.app.clone()).await;
+    let clock = std::time::Instant::now();
+    let v = verify(&g).await;
+    let verified_after = clock.elapsed();
+    assert_eq!(v["ok"], true, "{}", problems(&v));
+    assert!(v["removed"].as_i64().unwrap() >= all - 1, "{v}");
+    let at = |share: f64| took.get(((took.len() as f64 * share) as usize).min(took.len().saturating_sub(1))).copied().unwrap_or_default();
+    println!("database: {}", if g.app.config.is_postgres() { "PostgreSQL" } else { "SQLite" });
+    println!(
+        "records written: {all} in {filled:.1?}, {:.0} a second; the table takes {} MiB",
+        all as f64 / filled.as_secs_f64(),
+        bytes / 1_048_576
+    );
+    println!("verifying all of them: {verified:.1?}");
+    println!("removing: {removed:.1?} for {} records, {} left, the table takes {} MiB afterwards", v["removed"], left, after / 1_048_576);
+    println!(
+        "records written during the removal: {}, half within {:.1?}, 99 in 100 within {:.1?}, the slowest {:.1?}",
+        took.len(),
+        at(0.5),
+        at(0.99),
+        at(1.0)
+    );
+    println!("verifying afterwards: {verified_after:.1?}");
+}
