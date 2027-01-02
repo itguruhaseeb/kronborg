@@ -318,6 +318,12 @@ check("with no token the gateway answers 401 and points at its resource metadata
 status, about = send(pointer) if pointer else (0, {})
 check("that document names the MCP endpoint exactly as the client called it", status == 200 and about.get("resource") == RESOURCE, about)
 check("it is at the address a client tries when it is given no pointer", pointer == f"{GATEWAY}/.well-known/oauth-protected-resource/mcp/desk", pointer)
+status, whole = send(f"{GATEWAY}/.well-known/oauth-protected-resource")
+check(
+    "the address without a path answers too, names the gateway and the same issuer",
+    status == 200 and whole.get("resource") == GATEWAY and whole.get("authorization_servers") == about.get("authorization_servers"),
+    whole,
+)
 check("the 401 names the scope to ask for", 'scope="mcp:tools"' in asked, asked)
 check("and the document names Keycloak's issuer first", (about.get("authorization_servers") or [""])[0] == ISSUER, about)
 status, published = send(f"{ISSUER}/.well-known/openid-configuration")

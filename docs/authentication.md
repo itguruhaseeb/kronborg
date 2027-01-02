@@ -16,7 +16,7 @@ The gateway acts as an OAuth resource server. It publishes [protected resource m
 
 - It is a JWT signed with an asymmetric key that the issuer publishes.
 - `iss` is a configured issuer, and `exp`, `nbf` and `sub` are valid.
-- `aud` is the MCP server's URL, such as `https://mcp.example.com/mcp/support`, or the gateway's public URL. If your provider cannot set these, list what it does set in `KRONBORG_OIDC_AUDIENCES`.
+- `aud` is the MCP server's URL, such as `https://mcp.example.com/mcp/support`, or the gateway's public URL. If your provider cannot set these, list what it does set in `KRONBORG_OIDC_AUDIENCES`. A client finds the first in the resource metadata the `401` points to, at `/.well-known/oauth-protected-resource/mcp/<server>`. The second is named by the document at `/.well-known/oauth-protected-resource` without a path, for a client that looks only there.
 - `scope` or `scp` contains `mcp:tools`. Change this with `KRONBORG_OIDC_SCOPE`, or set it empty to skip the check.
 
 The user's groups come from the `groups` claim (`KRONBORG_OIDC_GROUPS_CLAIM`), for rules such as `group:support`.
