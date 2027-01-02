@@ -16,6 +16,19 @@ struct Cli {
     command: Command,
 }
 
+/// A gateway and a directory of files, for `export` and `plan`.
+#[derive(Args)]
+struct Files {
+    /// The directory of files.
+    dir: PathBuf,
+    /// The gateway's address.
+    #[arg(long, env = "KRONBORG_URL")]
+    url: String,
+    /// An operator token. Nothing is done that its roles do not allow.
+    #[arg(long, env = "KRONBORG_TOKEN", hide_env_values = true)]
+    token: String,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run the gateway.
@@ -48,6 +61,18 @@ enum Command {
         /// Print the API's OpenAPI definition and exit.
         #[arg(long)]
         print_definition: bool,
+    },
+    /// Write a gateway's setup into a directory of files: services, servers and agents. No secret, key,
+    /// approval or record is ever in them. Changes nothing at the gateway.
+    Export(Files),
+    /// Say what the files in a directory would change at a gateway, and change nothing.
+    /// Exits 0 when there is nothing to do, 2 for changes, 3 when a change lets more through, 1 on an error.
+    Plan {
+        #[command(flatten)]
+        files: Files,
+        /// Print the plan as JSON, for a pipeline.
+        #[arg(long)]
+        json: bool,
     },
     /// Look at the settings a gateway would start with, and say what to change. Takes the settings of `serve`.
     /// Changes nothing and prints no secret. Exits 1 when it finds a problem.
@@ -83,6 +108,20 @@ async fn main() -> anyhow::Result<()> {
         Command::Lint { file, json } => lint(&file, json),
         Command::Digest { file, lock, write_lock } => digest(&file, lock.as_ref(), write_lock.as_ref()),
         Command::Push(p) => push(p).await,
+        Command::Export(f) => {
+            let written = kronborg::files::export(&kronborg::files::Gateway::new(&f.url, &f.token), &f.dir).await?;
+            println!("Wrote {} files to {}.", written.len(), f.dir.display());
+            Ok(())
+        }
+        Command::Plan { files: f, json } => {
+            let plan = kronborg::files::plan_for(&kronborg::files::Gateway::new(&f.url, &f.token), &f.dir).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&kronborg::files::machine(&plan))?);
+            } else {
+                print!("{}", plan.text());
+            }
+            std::process::exit(plan.exit_code());
+        }
         Command::Doctor(o) => {
             let report = kronborg::doctor::run(&o).await;
             if o.json {
