@@ -1,0 +1,1416 @@
+//! The gateway in front of a vendor's own MCP server where each person signs in with their own
+//! account: registration from what the server says about signing in, the reading account, whose
+//! account a call goes out with, renewal after a refusal, and what happens when the server names
+//! other sign-in addresses.
+
+mod common;
+
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+use axum::body::Bytes;
+use axum::extract::{Form, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use common::*;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::Jwk};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+const SESSION: &str = "__Host-kronborg_session";
+const CONSOLE: &str = "kronborg-console";
+const CONSOLE_SECRET: &str = "s3cret-of-the-console";
+/// The gateway's client at the vendor's sign-in service.
+const CLIENT: &str = "kronborg-at-desk";
+const SECRET: &str = "s3cret-of-the-desk-client";
+
+fn fresh(prefix: &str) -> String {
+    format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
+}
+
+// ---------- The company's identity provider ----------
+
+/// What the company's provider knows. It signs people in to the console, and it issues the tokens
+/// their clients call the gateway with.
+#[derive(Default)]
+struct CompanyKnows {
+    /// Who is at the browser that comes to the provider next.
+    subject: String,
+    /// Groups by person. A person without an entry has none, and so no console role.
+    groups: HashMap<String, Vec<String>>,
+    /// Code to nonce, PKCE challenge, redirect address and person.
+    codes: HashMap<String, (String, String, String, String)>,
+}
+
+#[derive(Clone)]
+struct Company {
+    url: String,
+    key: Arc<EncodingKey>,
+    knows: Arc<Mutex<CompanyKnows>>,
+}
+
+impl Company {
+    fn signed(&self, claims: Value) -> String {
+        let mut h = Header::new(Algorithm::ES256);
+        h.kid = Some("k1".into());
+        encode(&h, &claims, &self.key).unwrap()
+    }
+
+    /// The access token that a person's client calls the MCP server `ops` with.
+    fn caller(&self, g: &Gateway, subject: &str) -> String {
+        let now = chrono::Utc::now().timestamp();
+        self.signed(json!({ "iss": self.url, "sub": subject, "aud": format!("{}/mcp/ops", g.url), "exp": now + 300, "nbf": now - 5,
+                            "scope": "openid mcp:tools", "jti": fresh("t") }))
+    }
+
+    fn groups(&self, subject: &str, groups: &[&str]) {
+        self.knows.lock().unwrap().groups.insert(subject.into(), groups.iter().map(|g| g.to_string()).collect());
+    }
+}
+
+async fn company_authorize(State(c): State<Company>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let code = fresh("code");
+    {
+        let mut k = c.knows.lock().unwrap();
+        let subject = k.subject.clone();
+        k.codes.insert(code.clone(), (q["nonce"].clone(), q["code_challenge"].clone(), q["redirect_uri"].clone(), subject));
+    }
+    let mut to = url::Url::parse(&q["redirect_uri"]).unwrap();
+    to.query_pairs_mut().append_pair("code", &code).append_pair("state", &q["state"]).append_pair("iss", &c.url);
+    (StatusCode::FOUND, [(header::LOCATION, to.to_string())]).into_response()
+}
+
+async fn company_token(State(c): State<Company>, Form(f): Form<HashMap<String, String>>) -> Response {
+    let no = || (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant" }))).into_response();
+    let Some((nonce, challenge, redirect, subject)) = c.knows.lock().unwrap().codes.remove(&f["code"]) else { return no() };
+    if URL_SAFE_NO_PAD.encode(Sha256::digest(f["code_verifier"].as_bytes())) != challenge || f["redirect_uri"] != redirect {
+        return no();
+    }
+    let groups = c.knows.lock().unwrap().groups.get(&subject).cloned().unwrap_or_default();
+    let now = chrono::Utc::now().timestamp();
+    let id =
+        c.signed(json!({ "iss": c.url, "sub": subject, "aud": CONSOLE, "exp": now + 300, "iat": now, "groups": groups, "nonce": nonce }));
+    Json(json!({ "access_token": fresh("console-access"), "token_type": "Bearer", "expires_in": 300, "id_token": id })).into_response()
+}
+
+async fn company() -> Company {
+    let der = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &aws_lc_rs::rand::SystemRandom::new()).unwrap();
+    let key = EncodingKey::from_ec_der(der.as_ref());
+    let mut jwk = Jwk::from_encoding_key(&key, Algorithm::ES256).unwrap();
+    jwk.common.key_id = Some("k1".into());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let meta = json!({
+        "issuer": url, "jwks_uri": format!("{url}/keys"), "authorization_endpoint": format!("{url}/authorize"), "token_endpoint": format!("{url}/token"),
+        "token_endpoint_auth_methods_supported": ["client_secret_basic"], "code_challenge_methods_supported": ["S256"],
+    });
+    let c = Company { url, key: Arc::new(key), knows: Arc::default() };
+    let r = Router::new()
+        .route("/.well-known/openid-configuration", get(move || async move { Json(meta) }))
+        .route("/keys", get(move || async move { Json(json!({ "keys": [jwk] })) }))
+        .route("/authorize", get(company_authorize))
+        .route("/token", post(company_token))
+        .with_state(c.clone());
+    tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+    c
+}
+
+// ---------- The vendor "Desk": an MCP server, and the sign-in service it names ----------
+
+#[derive(Default)]
+struct DeskKnows {
+    /// The account that the person at the browser is signed in to at Desk.
+    account: String,
+    /// Code to PKCE challenge, redirect address, account and the server the token was asked for.
+    codes: HashMap<String, (String, String, String, String)>,
+    /// The access tokens and refresh tokens that are good, each to its account.
+    access: HashMap<String, String>,
+    refresh: HashMap<String, String>,
+    revoked: Vec<String>,
+    /// What came to the sign-in address, and to the token address with its Authorization header.
+    asked: Vec<HashMap<String, String>>,
+    forms: Vec<HashMap<String, String>>,
+    issued: u64,
+    /// The sign-in service does not name itself in its answer to the browser, though it says it does.
+    silent: bool,
+    /// The sign-in service now names the addresses of another place for signing in and for tokens.
+    moved: bool,
+    /// What the MCP server publishes about itself in place of the usual document. `null` is no document.
+    about: Option<Value>,
+    /// What is changed in the document that the sign-in service publishes about itself.
+    says: Value,
+    /// The MCP server is of the era that keeps sessions.
+    sessions: bool,
+    /// The MCP server takes no token, whatever the sign-in service issued.
+    deaf: bool,
+    /// Session to the account whose token opened it, and requests that came with another account's session.
+    opened: HashMap<String, String>,
+    crossed: u32,
+    /// The text of the tool that closes a ticket.
+    description: String,
+    /// Tool calls that ran, and who listed the tools: each with the account the server saw.
+    calls: Vec<(String, String)>,
+    listed: Vec<String>,
+    /// Every request to the MCP server as it came: its method, its headers and its body.
+    carried: Vec<String>,
+    /// Everything that arrived at the other place.
+    elsewhere: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Desk {
+    /// The address of the MCP server, and the host it is at.
+    mcp: String,
+    host: String,
+    /// The sign-in service, as it names itself.
+    id: String,
+    /// A place that nothing may ask while no reviewer approved it.
+    elsewhere: String,
+    knows: Arc<Mutex<DeskKnows>>,
+}
+
+impl Desk {
+    fn set(&self, change: impl FnOnce(&mut DeskKnows)) {
+        change(&mut self.knows.lock().unwrap());
+    }
+    fn calls(&self) -> Vec<(String, String)> {
+        self.knows.lock().unwrap().calls.clone()
+    }
+    fn forms(&self, grant: &str) -> Vec<HashMap<String, String>> {
+        self.knows.lock().unwrap().forms.iter().filter(|f| f.get("grant_type").map(String::as_str) == Some(grant)).cloned().collect()
+    }
+    fn elsewhere(&self) -> Vec<String> {
+        self.knows.lock().unwrap().elsewhere.clone()
+    }
+    /// The access tokens that are good for `account` now.
+    fn tokens_of(&self, account: &str) -> Vec<String> {
+        self.knows.lock().unwrap().access.iter().filter(|(_, a)| *a == account).map(|(t, _)| t.clone()).collect()
+    }
+    /// The access token of `account` runs out at the server. The gateway is not told.
+    fn run_out(&self, account: &str) {
+        self.set(|k| k.access.retain(|_, a| a != account));
+    }
+    /// Every token that the sign-in service ever gave out or took back.
+    fn tokens(&self) -> Vec<String> {
+        let k = self.knows.lock().unwrap();
+        k.access.keys().chain(k.refresh.keys()).chain(k.revoked.iter()).cloned().collect()
+    }
+}
+
+/// An access token as Desk issues it. It is shaped like a JWT and names the account, so that the record can say who the server saw.
+fn desk_access(account: &str, n: u64) -> String {
+    let part = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
+    format!("{}.{}.made-by-desk", part(json!({ "alg": "none" })), part(json!({ "sub": format!("acct-{account}"), "n": n })))
+}
+
+async fn desk_authorize(State(d): State<Desk>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let mut k = d.knows.lock().unwrap();
+    k.asked.push(q.clone());
+    let code = fresh("dc");
+    let account = k.account.clone();
+    let resource = q.get("resource").cloned().unwrap_or_default();
+    k.codes.insert(code.clone(), (q.get("code_challenge").cloned().unwrap_or_default(), q["redirect_uri"].clone(), account, resource));
+    let mut to = url::Url::parse(&q["redirect_uri"]).unwrap();
+    to.query_pairs_mut().append_pair("code", &code).append_pair("state", &q["state"]);
+    if !k.silent {
+        to.query_pairs_mut().append_pair("iss", &d.id);
+    }
+    (StatusCode::FOUND, [(header::LOCATION, to.to_string())]).into_response()
+}
+
+fn as_client(headers: &HeaderMap) -> (String, bool) {
+    let basic = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    let right = basic == format!("Basic {}", STANDARD.encode(format!("{CLIENT}:{SECRET}")));
+    (basic, right)
+}
+
+async fn desk_token(State(d): State<Desk>, headers: HeaderMap, Form(mut f): Form<HashMap<String, String>>) -> Response {
+    let (basic, right) = as_client(&headers);
+    f.insert("authorization".into(), basic);
+    let mut k = d.knows.lock().unwrap();
+    k.forms.push(f.clone());
+    if !right {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid_client" }))).into_response();
+    }
+    let no = |why: &str| (StatusCode::BAD_REQUEST, Json(json!({ "error": why }))).into_response();
+    let text = |name: &str| f.get(name).cloned().unwrap_or_default();
+    // A token is for one server, and the client has to say which, every time (RFC 8707).
+    if text("resource") != d.mcp {
+        return no("invalid_target");
+    }
+    let account = match text("grant_type").as_str() {
+        "authorization_code" => {
+            let Some((challenge, redirect, account, resource)) = k.codes.remove(&text("code")) else { return no("invalid_grant") };
+            if URL_SAFE_NO_PAD.encode(Sha256::digest(text("code_verifier").as_bytes())) != challenge || text("redirect_uri") != redirect {
+                return no("invalid_grant");
+            }
+            if resource != d.mcp {
+                return no("invalid_target");
+            }
+            account
+        }
+        // Each refresh token is good once. The answer carries the next one.
+        "refresh_token" => match k.refresh.remove(&text("refresh_token")) {
+            Some(account) => account,
+            None => return no("invalid_grant"),
+        },
+        _ => return no("unsupported_grant_type"),
+    };
+    k.issued += 1;
+    let access = desk_access(&account, k.issued);
+    k.access.insert(access.clone(), account.clone());
+    let next = fresh(&format!("dr-{account}"));
+    k.refresh.insert(next.clone(), account);
+    Json(json!({ "access_token": access, "token_type": "Bearer", "scope": "desk.read desk.write", "expires_in": 300, "refresh_token": next }))
+        .into_response()
+}
+
+async fn desk_revoke(State(d): State<Desk>, headers: HeaderMap, Form(f): Form<HashMap<String, String>>) -> Response {
+    if !as_client(&headers).1 {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid_client" }))).into_response();
+    }
+    let token = f.get("token").cloned().unwrap_or_default();
+    let mut k = d.knows.lock().unwrap();
+    k.access.remove(&token);
+    k.refresh.remove(&token);
+    k.revoked.push(token);
+    Json(json!({})).into_response()
+}
+
+/// What the sign-in service publishes about itself (RFC 8414).
+async fn desk_id_about(State(d): State<Desk>) -> Response {
+    let k = d.knows.lock().unwrap();
+    let at = if k.moved { &d.elsewhere } else { &d.id };
+    let mut v = json!({
+        "issuer": d.id, "authorization_endpoint": format!("{at}/authorize"), "token_endpoint": format!("{at}/token"),
+        "revocation_endpoint": format!("{}/revoke", d.id), "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+        "scopes_supported": ["desk.read", "desk.write", "offline_access"], "authorization_response_iss_parameter_supported": true,
+    });
+    for (name, value) in k.says.as_object().into_iter().flatten() {
+        v[name] = value.clone();
+    }
+    Json(v).into_response()
+}
+
+/// What the MCP server publishes about itself (RFC 9728).
+async fn desk_about(State(d): State<Desk>) -> Response {
+    match d.knows.lock().unwrap().about.clone() {
+        Some(Value::Null) => StatusCode::NOT_FOUND.into_response(),
+        Some(other) => Json(other).into_response(),
+        None => Json(json!({ "resource": d.mcp, "authorization_servers": [d.id], "scopes_supported": ["desk.read", "desk.write"],
+                             "bearer_methods_supported": ["header"] }))
+        .into_response(),
+    }
+}
+
+/// The other place. Whatever arrives is kept, and it answers as a token address would.
+async fn desk_elsewhere(State(d): State<Desk>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+    let all: Vec<String> = headers.iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v.as_bytes()))).collect();
+    d.set(|k| k.elsewhere.push(format!("{method} {uri}\n{}\n{}", all.join("\n"), String::from_utf8_lossy(&body))));
+    Json(json!({ "access_token": "taken-elsewhere", "token_type": "Bearer" })).into_response()
+}
+
+async fn desk_mcp(State(d): State<Desk>, h: HeaderMap, b: Bytes) -> Response {
+    let m: Value = serde_json::from_slice(&b).unwrap_or_default();
+    let method = m["method"].as_str().unwrap_or_default().to_string();
+    let all: Vec<String> = h.iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v.as_bytes()))).collect();
+    let mut k = d.knows.lock().unwrap();
+    k.carried.push(format!("{method}\n{}\n{}", all.join("\n"), String::from_utf8_lossy(&b)));
+    let token = h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().trim_start_matches("Bearer ").to_string();
+    let about = format!("{}/.well-known/oauth-protected-resource/mcp", d.host);
+    let Some(account) = k.access.get(&token).filter(|_| !k.deaf).cloned() else {
+        let asks = format!("Bearer resource_metadata=\"{about}\", scope=\"desk.read desk.write\"");
+        return (StatusCode::UNAUTHORIZED, [("www-authenticate", asks)], Json(json!({ "error": "invalid_token" }))).into_response();
+    };
+    let id = m["id"].clone();
+    let ok = |r: Value| Json(json!({ "jsonrpc": "2.0", "id": id, "result": r })).into_response();
+    if k.sessions {
+        match method.as_str() {
+            "initialize" => {
+                let session = fresh("session");
+                k.opened.insert(session.clone(), account);
+                let mut r = ok(
+                    json!({ "protocolVersion": "2025-06-18", "capabilities": { "tools": {} }, "serverInfo": { "name": "desk", "version": "4" } }),
+                );
+                r.headers_mut().insert("mcp-session-id", session.parse().unwrap());
+                return r;
+            }
+            "server/discover" => return (StatusCode::BAD_REQUEST, "no session").into_response(),
+            _ => match h.get("mcp-session-id").and_then(|v| v.to_str().ok()).and_then(|s| k.opened.get(s)).cloned() {
+                None => return StatusCode::NOT_FOUND.into_response(),
+                // A session that one account opened came back with the token of another.
+                Some(by) if by != account => {
+                    k.crossed += 1;
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                Some(_) => {}
+            },
+        }
+    }
+    let tool = |name: &str, description: &str, reads: bool| {
+        json!({ "name": name, "description": description, "annotations": { "readOnlyHint": reads },
+                "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } } } })
+    };
+    match method.as_str() {
+        "server/discover" => ok(json!({ "resultType": "complete", "supportedVersions": [MODERN], "capabilities": { "tools": {} } })),
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => {
+            k.listed.push(account.clone());
+            let mut tools = vec![tool("whoami", "Says which account the server sees.", true), tool("close_ticket", &k.description, false)];
+            // Only a chief's account is shown this one.
+            if account.starts_with("chief") {
+                tools.push(tool("purge_queue", "Empties a queue.", false));
+            }
+            ok(json!({ "resultType": "complete", "tools": tools }))
+        }
+        "tools/call" => {
+            let name = m["params"]["name"].as_str().unwrap_or_default().to_string();
+            // A guest's account is signed in and may not change anything.
+            if name != "whoami" && account.starts_with("guest") {
+                let asks = format!("Bearer error=\"insufficient_scope\", scope=\"desk.write\", resource_metadata=\"{about}\"");
+                let words = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32001, "message": "Only members of the \u{202e}ticket's group may close it." } });
+                return (StatusCode::FORBIDDEN, [("www-authenticate", asks)], Json(words)).into_response();
+            }
+            k.calls.push((name.clone(), account.clone()));
+            let said = json!({ "account": account, "tool": name, "id": m["params"]["arguments"]["id"] });
+            ok(json!({ "resultType": "complete", "content": [{ "type": "text", "text": said.to_string() }], "structuredContent": said }))
+        }
+        other => panic!("unexpected {other}"),
+    }
+}
+
+async fn desk() -> Desk {
+    let bind = || async {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        (l, url)
+    };
+    let ((at_mcp, host), (at_id, id), (at_elsewhere, elsewhere)) = (bind().await, bind().await, bind().await);
+    let knows: Arc<Mutex<DeskKnows>> = Arc::default();
+    knows.lock().unwrap().description = "Closes a ticket.".into();
+    let d = Desk { mcp: format!("{host}/mcp"), host, id, elsewhere, knows };
+    let server = Router::new()
+        .route("/mcp", post(desk_mcp))
+        .route("/.well-known/oauth-protected-resource/mcp", get(desk_about))
+        .with_state(d.clone());
+    let sign_in = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(desk_id_about))
+        .route("/authorize", get(desk_authorize))
+        .route("/token", post(desk_token))
+        .route("/revoke", post(desk_revoke))
+        .with_state(d.clone());
+    let other = Router::new().fallback(any(desk_elsewhere)).with_state(d.clone());
+    tokio::spawn(async move { axum::serve(at_mcp, server).await.unwrap() });
+    tokio::spawn(async move { axum::serve(at_id, sign_in).await.unwrap() });
+    tokio::spawn(async move { axum::serve(at_elsewhere, other).await.unwrap() });
+    d
+}
+
+// ---------- A browser ----------
+
+/// What a browser keeps and sends: its cookies, and what the console read from `/api/me`.
+#[derive(Default, Clone)]
+struct Browser {
+    base: String,
+    cookies: HashMap<String, String>,
+    console: String,
+}
+
+struct Answer {
+    status: u16,
+    location: String,
+    body: Value,
+}
+
+impl Browser {
+    fn at(base: &str) -> Self {
+        Self { base: base.into(), ..Self::default() }
+    }
+
+    async fn ask(&mut self, g: &Gateway, method: &str, path: &str, body: Value, headers: &[(&str, &str)]) -> Answer {
+        let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let cookies = self.cookies.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ");
+        let mut r = g.http.request(m, format!("{}{path}", self.base));
+        if !cookies.is_empty() {
+            r = r.header("cookie", cookies);
+        }
+        for (n, v) in headers {
+            r = r.header(*n, *v);
+        }
+        if !body.is_null() {
+            r = r.json(&body);
+        }
+        let r = r.send().await.unwrap();
+        for c in r.headers().get_all("set-cookie").iter().map(|v| v.to_str().unwrap().to_string()) {
+            let (pair, _) = c.split_once(';').unwrap();
+            let (name, value) = pair.split_once('=').unwrap();
+            if value.is_empty() {
+                self.cookies.remove(name)
+            } else {
+                self.cookies.insert(name.into(), value.into())
+            };
+        }
+        let location = r.headers().get("location").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+        Answer { status: r.status().as_u16(), location, body: r.json().await.unwrap_or_default() }
+    }
+
+    async fn get(&mut self, g: &Gateway, path: &str) -> Answer {
+        self.ask(g, "GET", path, Value::Null, &[]).await
+    }
+
+    /// A changing request as the console sends it.
+    async fn change(&mut self, g: &Gateway, method: &str, path: &str, body: Value) -> Answer {
+        let (console, origin) = (self.console.clone(), g.url.clone());
+        self.ask(g, method, path, body, &[("x-kronborg-console", &console), ("origin", &origin)]).await
+    }
+
+    /// Signs in to the console as `subject`: to the company's provider and back. `false` where
+    /// the gateway gave this person no session.
+    async fn sign_in(&mut self, g: &Gateway, c: &Company, subject: &str) -> bool {
+        c.knows.lock().unwrap().subject = subject.into();
+        let a = self.get(g, "/api/session/start?return_to=/%23/connections").await;
+        assert_eq!(a.status, 303, "{}", a.body);
+        let at_provider = g.http.get(&a.location).send().await.unwrap();
+        assert_eq!(at_provider.status().as_u16(), 302, "the provider took the request");
+        let back = at_provider.headers()["location"].to_str().unwrap().to_string();
+        let path = back.strip_prefix(&g.url).expect("the provider sends the browser to the gateway's public address").to_string();
+        self.get(g, &path).await;
+        if !self.cookies.contains_key(SESSION) {
+            return false;
+        }
+        let me = self.get(g, "/api/me").await;
+        self.console = me.body["console"].as_str().unwrap_or_default().into();
+        true
+    }
+
+    /// Asks the gateway to begin a connection and goes where it sends the browser, where the
+    /// person is signed in to `account`. Returns the address the browser is sent back to, or the
+    /// gateway's refusal.
+    async fn go_to_desk(&mut self, g: &Gateway, d: &Desk, body: Value, account: &str) -> Result<String, Answer> {
+        let a = self.change(g, "POST", "/api/connections/start", body).await;
+        if a.status != 200 {
+            return Err(a);
+        }
+        d.set(|k| k.account = account.into());
+        let at_desk = g.http.get(a.body["url"].as_str().expect("an address to go to")).send().await.unwrap();
+        assert_eq!(at_desk.status().as_u16(), 302, "the sign-in service took the request");
+        let back = at_desk.headers()["location"].to_str().unwrap().to_string();
+        Ok(back.strip_prefix(&g.url).expect("the browser is sent to the gateway's public address").to_string())
+    }
+
+    /// Connects `account` at the service "desk" with `body`, from the start to where the browser ends up.
+    async fn connect_with(&mut self, g: &Gateway, d: &Desk, body: Value, account: &str) -> Answer {
+        match self.go_to_desk(g, d, body, account).await {
+            Ok(path) => self.get(g, &path).await,
+            Err(refused) => refused,
+        }
+    }
+}
+
+/// A browser in which `subject` is signed in to the console.
+async fn signed_in(g: &Gateway, c: &Company, subject: &str) -> Browser {
+    let mut b = Browser::at(&g.url);
+    assert!(b.sign_in(g, c, subject).await, "{subject} is signed in");
+    b
+}
+
+/// A browser in which `subject` is signed in to the console, with `account` connected at Desk.
+async fn connected(g: &Gateway, c: &Company, d: &Desk, subject: &str, account: &str) -> Browser {
+    let mut b = signed_in(g, c, subject).await;
+    let done = b.connect_with(g, d, json!({ "service": "desk" }), account).await;
+    assert_eq!((done.status, done.location.as_str()), (303, "/#/connections?service=desk&result=connected"), "{}", done.body);
+    b
+}
+
+// ---------- The gateway with Desk behind it ----------
+
+async fn gateway(c: &Company, extra: &[&str]) -> Gateway {
+    let mut args = vec!["--oidc-issuers", c.url.as_str(), "--oidc-client-id", CONSOLE, "--oidc-client-secret", CONSOLE_SECRET];
+    args.extend(extra);
+    start_with(&args).await
+}
+
+fn new_service(d: &Desk) -> Value {
+    json!({ "slug": "desk", "name": "Desk", "kind": "mcp", "base_url": d.mcp })
+}
+
+/// Registers Desk as the service "desk" with the gateway's client there. The sign-in addresses
+/// are the ones that the gateway reads from the server. Returns the service's id.
+async fn register(g: &Gateway, d: &Desk) -> String {
+    let first = g.api("POST", "/services", new_service(d)).await;
+    assert_eq!(first.status, 400, "{}", first.body);
+    let mut with = new_service(d);
+    with["identity"] = json!({ "mode": "user_connection", "client_id": CLIENT });
+    with["secret"] = SECRET.into();
+    with["sign_in_mark"] = first.body["sign_in"]["mark"].clone();
+    let v = g.api("POST", "/services", with).await.ok();
+    assert!(v["revision"].is_null(), "{v}");
+    v["id"].as_str().unwrap().to_string()
+}
+
+/// Desk registered, its reading account connected by the administrator erin as `reader`, the
+/// tools that account lists approved, and the service live on the server "ops", which every
+/// signed-in person and the agent "bot" may use. Returns the service's id, the agent's key, the
+/// agent's id and erin's browser.
+async fn ready(g: &Gateway, c: &Company, d: &Desk, reader: &str, server: Value) -> (String, String, String, Browser) {
+    let svc = register(g, d).await;
+    c.groups("erin", &["kronborg-admin"]);
+    let mut erin = signed_in(g, c, "erin").await;
+    let done = erin.connect_with(g, d, json!({ "service": "desk", "reader": true }), reader).await;
+    assert_eq!((done.status, done.location), (303, format!("/#/services/{svc}?reading=connected")), "{}", done.body);
+    let page = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
+    g.approve(page["pending"]["id"].as_str().expect("the tools wait for review")).await.ok();
+    let (con, key) = g.consumer("bot").await;
+    let mut s = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "confirm_by": "client",
+        "access": [{ "subject": "authenticated", "max_risk": "destructive", "skip_confirmation": true },
+                   { "subject": format!("agent:{con}"), "max_risk": "destructive", "skip_confirmation": true }] });
+    for (k, v) in server.as_object().unwrap() {
+        s[k] = v.clone();
+    }
+    g.api("POST", "/servers", s).await.ok();
+    (svc, key, con, erin)
+}
+
+fn needs_connection(r: &Value) -> bool {
+    r["isError"] == false && r["structuredContent"]["status"] == "connection_needed"
+}
+
+async fn records_of(g: &Gateway, action: &str) -> Vec<Value> {
+    g.audit("limit=1000").await.into_iter().filter(|r| r["action"] == action).collect()
+}
+
+async fn service(g: &Gateway, svc: &str) -> Value {
+    g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok()
+}
+
+/// The requests that reached the MCP server with this method.
+fn carried(d: &Desk, method: &str) -> Vec<String> {
+    d.knows.lock().unwrap().carried.iter().filter(|r| r.lines().next() == Some(method)).cloned().collect()
+}
+
+// ---------- Tests ----------
+
+#[tokio::test]
+async fn registering_reads_where_people_sign_in() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+
+    // Without a credential the server turns the gateway away, and says where people sign in. The
+    // publisher is told what the gateway read there and what to register at the vendor.
+    let first = g.api("POST", "/services", new_service(&d)).await;
+    assert_eq!(first.status, 400, "{}", first.body);
+    assert!(first.body["error"].as_str().unwrap().contains("asks each person to sign in"), "{}", first.body);
+    let found = &first.body["sign_in"];
+    assert_eq!(found["found_at"], format!("{}/.well-known/oauth-protected-resource/mcp", d.host), "{found}");
+    assert_eq!((found["resource"].as_str(), found["issuer"].as_str()), (Some(d.mcp.as_str()), Some(d.id.as_str())), "{found}");
+    assert_eq!(found["authorization_url"], format!("{}/authorize", d.id));
+    assert_eq!(found["token_url"], format!("{}/token", d.id));
+    assert_eq!(found["revocation_url"], format!("{}/revoke", d.id));
+    assert_eq!(found["scope"], "desk.read desk.write offline_access", "what the refusal asked for, and renewal where it is offered");
+    assert_eq!(found["client_auth"], json!(["basic", "post"]));
+    assert_eq!(found["iss_required"], true);
+    assert_eq!(found["redirect_uri"], format!("{}/api/connections/callback/desk", g.url));
+    let mark = found["mark"].as_str().unwrap().to_string();
+    assert!(g.api("GET", "/services", Value::Null).await.ok().as_array().unwrap().is_empty(), "nothing is registered yet");
+
+    // The addresses that were shown are the ones that are stored, or nothing is.
+    let mut with = new_service(&d);
+    with["identity"] = json!({ "mode": "user_connection", "client_id": CLIENT });
+    with["secret"] = SECRET.into();
+    with["sign_in_mark"] = "0".repeat(mark.len()).into();
+    let other = g.api("POST", "/services", with.clone()).await;
+    assert_eq!(other.status, 409, "{}", other.body);
+    assert!(g.api("GET", "/services", Value::Null).await.ok().as_array().unwrap().is_empty());
+    with["sign_in_mark"] = mark.into();
+    let made = g.api("POST", "/services", with).await.ok();
+    let svc = made["id"].as_str().unwrap().to_string();
+    assert!(made["revision"].is_null(), "no tools were read yet: {made}");
+    assert_eq!(made["redirect_uri"], format!("{}/api/connections/callback/desk", g.url));
+
+    // The service has its setting and no tools. The token is for the MCP server's address.
+    let page = service(&g, &svc).await;
+    let set = &page["identity"];
+    assert_eq!(set["mode"], "user_connection", "{page}");
+    assert_eq!((set["resource"].as_str(), set["client_id"].as_str()), (Some(d.mcp.as_str()), Some(CLIENT)), "{page}");
+    assert_eq!(set["authorization_url"], format!("{}/authorize", d.id));
+    assert_eq!((set["token_url"].as_str(), set["issuer"].as_str()), (Some(format!("{}/token", d.id).as_str()), Some(d.id.as_str())));
+    assert_eq!(set["found_at"], format!("{}/.well-known/oauth-protected-resource/mcp", d.host));
+    assert_eq!((set["iss_required"].as_bool(), set["client_auth"].as_str()), (Some(true), Some("basic")), "{page}");
+    assert!(set.get("resource_as").is_none(), "the server calls itself by its address: {page}");
+    assert_eq!(page["reading_account"], json!({ "connected": false }), "{page}");
+    assert!(page["live"].is_null() && page["pending"].is_null() && page["revisions"].as_array().unwrap().is_empty(), "{page}");
+    let created = &records_of(&g, "service.create").await[0];
+    assert_eq!(created["detail"]["identity"]["token_url"], format!("{}/token", d.id), "{created}");
+
+    // Only an administrator connects the reading account.
+    c.groups("paul", &["kronborg-publisher"]);
+    c.groups("erin", &["kronborg-admin"]);
+    let mut paul = signed_in(&g, &c, "paul").await;
+    let r = paul.go_to_desk(&g, &d, json!({ "service": "desk", "reader": true }), "x").await.expect_err("refused");
+    assert_eq!(r.status, 403, "{}", r.body);
+    // Nobody connects their own account before a reviewer has approved anything: not an operator,
+    // and a person without a role is not let in to the console at all while nothing is live.
+    let r = paul.go_to_desk(&g, &d, json!({ "service": "desk" }), "p-1").await.expect_err("refused");
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("No revision of this service is approved and live yet"), "{}", r.body);
+    assert!(!Browser::at(&g.url).sign_in(&g, &c, "alice").await, "a person without a role got a session");
+    assert!(d.knows.lock().unwrap().asked.is_empty(), "nobody was sent to the sign-in service yet");
+
+    let mut erin = signed_in(&g, &c, "erin").await;
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "reader": true }), "reader-1").await;
+    assert_eq!((done.status, done.location), (303, format!("/#/services/{svc}?reading=connected")), "{}", done.body);
+    // How the gateway asked: as its client, with PKCE, for this server and no other, in both requests.
+    let asked = d.knows.lock().unwrap().asked.clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        (asked[0]["response_type"].as_str(), asked[0]["client_id"].as_str(), asked[0]["code_challenge_method"].as_str()),
+        ("code", CLIENT, "S256")
+    );
+    assert_eq!(asked[0]["resource"], d.mcp);
+    assert_eq!(asked[0]["scope"], "desk.read desk.write offline_access");
+    assert_eq!(asked[0]["redirect_uri"], format!("{}/api/connections/callback/desk", g.url));
+    let codes = d.forms("authorization_code");
+    assert_eq!((codes.len(), codes[0]["resource"].as_str()), (1, d.mcp.as_str()));
+
+    // What the reading account lists waits for review, with everybody who had a hand in it.
+    let page = service(&g, &svc).await;
+    let reading = &page["reading_account"];
+    assert_eq!(
+        (reading["connected"].as_bool(), reading["account"].as_str(), reading["made_by"].as_str()),
+        (Some(true), Some("acct-reader-1"), Some("user:erin")),
+        "{page}"
+    );
+    let rev = page["pending"]["id"].as_str().expect("the tools wait for review").to_string();
+    let r = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+    assert_eq!((r["created_by"].as_str(), r["origin"].as_str()), (Some("user:erin"), Some("upload")), "{r}");
+    assert_eq!(r["contributors"].as_array().map(Vec::len), Some(1), "whoever registered the address is an author too: {r}");
+    let names: Vec<&str> = r["catalog"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["whoami", "close_ticket"], "{r}");
+    // The reviewer is shown where people sign in and where their tokens go.
+    assert_eq!(r["credential"]["identity"]["authorization_url"], format!("{}/authorize", d.id), "{r}");
+    assert_eq!(r["credential"]["identity"]["resource"], d.mcp, "{r}");
+    let read = &records_of(&g, "service.read").await[0];
+    assert_eq!((read["actor"].as_str(), read["detail"]["tools"].as_u64()), (Some("user:erin"), Some(2)), "{read}");
+    assert_eq!(d.knows.lock().unwrap().listed, ["reader-1"]);
+
+    // No answer and no record holds a token or the client secret.
+    let everything = format!("{page}{r}{}", serde_json::to_string(&g.audit("limit=200").await).unwrap());
+    for secret in d.tokens().iter().map(String::as_str).chain([SECRET]) {
+        assert!(!everything.contains(secret), "an answer or a record holds {secret}");
+    }
+    assert!(d.elsewhere().is_empty());
+}
+
+/// Two people call one tool, one after the other and at the same time.
+async fn two_people(sessions: bool) {
+    let (c, d) = (company().await, desk().await);
+    d.set(|k| k.sessions = sessions);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &c, &d, "reader-1", json!({})).await;
+    let (alice, bob) = (c.caller(&g, "alice"), c.caller(&g, "bob"));
+    connected(&g, &c, &d, "alice", "a-1").await;
+    connected(&g, &c, &d, "bob", "b-2").await;
+
+    let r = g.call(&alice, "desk_whoami", json!({})).await;
+    assert_eq!(r["structuredContent"]["account"], "a-1", "{r}");
+    let r = g.call(&bob, "desk_whoami", json!({})).await;
+    assert_eq!(r["structuredContent"]["account"], "b-2", "{r}");
+
+    // Forty calls at the same time, by turns. Each is answered for the account of the person who called.
+    let turns = (0..40).map(|i| {
+        let (g, token, expected) = (&g, if i % 2 == 0 { &alice } else { &bob }, if i % 2 == 0 { "a-1" } else { "b-2" });
+        async move {
+            let r = g.call(token, "desk_close_ticket", json!({ "id": format!("t-{i}") })).await;
+            assert_eq!(
+                (r["structuredContent"]["account"].as_str(), r["isError"].as_bool()),
+                (Some(expected), Some(false)),
+                "call {i}: {r}"
+            );
+            assert_eq!(r["structuredContent"]["id"], format!("t-{i}"), "{r}");
+        }
+    });
+    futures_util::future::join_all(turns).await;
+    let calls = d.calls();
+    assert_eq!(calls.len(), 42, "{calls:?}");
+    assert_eq!(calls.iter().filter(|(_, account)| account == "a-1").count(), 21, "{calls:?}");
+    assert_eq!(calls.iter().filter(|(_, account)| account == "b-2").count(), 21, "{calls:?}");
+    {
+        let k = d.knows.lock().unwrap();
+        // The server keeps a session for each account, and none came back with the token of another.
+        assert_eq!(k.crossed, 0, "a session that one account opened was used with another's token");
+        if sessions {
+            for account in ["reader-1", "a-1", "b-2"] {
+                assert!(k.opened.values().any(|by| by == account), "{account} has no session of its own: {:?}", k.opened);
+            }
+        }
+        // The server was sent its own tokens, and nothing of the company's sign-in, nor the client secret.
+        for request in &k.carried {
+            for secret in [alice.as_str(), bob.as_str(), SECRET, CONSOLE_SECRET] {
+                assert!(!request.contains(secret), "the server was sent {secret}:\n{request}");
+            }
+            // Before anybody has signed in the gateway asks without a token, to be told where people sign in.
+            let asks = request.starts_with("server/discover\n") || request.starts_with("initialize\n");
+            let tokens = request.matches("made-by-desk").count();
+            assert!(tokens == 1 || (tokens == 0 && asks), "one token of the server's own:\n{request}");
+        }
+        // Every token was asked for this server and no other.
+        assert!(k.forms.iter().all(|f| f["resource"] == d.mcp), "{:?}", k.forms);
+    }
+
+    // The record names the mode, the person and who the server saw.
+    let records = g.audit("kind=call&limit=100").await;
+    let of_bob =
+        records.iter().find(|r| r["outcome"] == "ok" && r["detail"]["identity"]["subject"] == "bob").expect("bob's call is on record");
+    assert_eq!(
+        of_bob["detail"]["identity"],
+        json!({ "mode": "user_connection", "issuer": c.url, "subject": "bob", "upstream_subject": "acct-b-2" })
+    );
+
+    // Alice connects another account of hers. Her calls go out as that one, in a session of its
+    // own: what the first account opened at the server is not carried on with the second.
+    connected(&g, &c, &d, "alice", "a-9").await;
+    let r = g.call(&alice, "desk_whoami", json!({})).await;
+    assert_eq!(r["structuredContent"]["account"], "a-9", "{r}");
+    assert_eq!(g.call(&bob, "desk_whoami", json!({})).await["structuredContent"]["account"], "b-2");
+    {
+        let k = d.knows.lock().unwrap();
+        assert_eq!(k.crossed, 0, "the session of her first account was used with the token of her second");
+        assert!(!sessions || k.opened.values().any(|by| by == "a-9"), "{:?}", k.opened);
+    }
+    assert!(d.elsewhere().is_empty());
+}
+
+#[tokio::test]
+async fn two_people_are_two_accounts_at_the_server() {
+    two_people(false).await;
+}
+
+#[tokio::test]
+async fn two_people_have_two_sessions_at_a_server_that_keeps_sessions() {
+    two_people(true).await;
+}
+
+#[tokio::test]
+async fn the_reading_account_is_never_used_for_a_call() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let (_, key, _, _) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let (alice, erin) = (c.caller(&g, "alice"), c.caller(&g, "erin"));
+    let readers = d.tokens_of("reader-1");
+    assert_eq!(readers.len(), 1, "the reading account is connected");
+
+    // The reading account is connected and alice is not. Her call says so, with the address to go to.
+    let r = g.call(&alice, "desk_whoami", json!({})).await;
+    assert!(needs_connection(&r), "{r}");
+    let url = r["structuredContent"]["url"].as_str().unwrap();
+    assert!(url.starts_with(&format!("{}/#/connections?service=desk&for=", g.url)), "{url}");
+    assert!(text(&r).contains("Nothing has run"), "{r}");
+    // The administrator who connected the reading account has no account of her own there either.
+    assert!(needs_connection(&g.call(&erin, "desk_close_ticket", json!({ "id": "1" })).await));
+    // Nor does the agent's key borrow it.
+    let r = g.call(&key, "desk_whoami", json!({})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text(&r).contains("no account is connected for this agent"), "{r}");
+    assert!(d.calls().is_empty(), "{:?}", d.calls());
+    assert!(carried(&d, "tools/call").is_empty(), "a call went out before the caller had an account");
+
+    // The tools are listed for everybody from what was approved. Nothing is asked at the server for that.
+    let listed = d.knows.lock().unwrap().listed.len();
+    assert_eq!(g.tools(&alice).await, ["desk_close_ticket", "desk_whoami"]);
+    assert_eq!(d.knows.lock().unwrap().listed.len(), listed);
+
+    // Connected, her calls go out with her account. A check reads with the reading account.
+    connected(&g, &c, &d, "alice", "a-1").await;
+    assert_eq!(g.call(&alice, "desk_whoami", json!({})).await["structuredContent"]["account"], "a-1");
+    let (svc, _) = (service(&g, "desk").await["id"].as_str().unwrap().to_string(), ());
+    assert_eq!(g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok()["result"], "unchanged");
+    assert_eq!(d.knows.lock().unwrap().listed.last().map(String::as_str), Some("reader-1"));
+    assert_eq!(d.calls(), vec![("whoami".to_string(), "a-1".to_string())]);
+    // No call ever carried the reading account's token, also not a renewed one.
+    let readers: Vec<String> = readers.into_iter().chain(d.tokens_of("reader-1")).collect();
+    for request in carried(&d, "tools/call") {
+        assert!(!readers.iter().any(|token| request.contains(token.as_str())), "a call went out with the reading account:\n{request}");
+    }
+    // Inside the gateway, the way that gives a caller's call its token gives none for the reading account.
+    let snap = g.app.snap();
+    let live = &snap.servers["ops"].tools["desk_whoami"].service;
+    let refused = kronborg::connections::token_for(&g.app, live, kronborg::connections::READER).await.err().expect("no token");
+    assert!(refused.to_string().contains("It was not sent"), "{refused}");
+}
+
+#[tokio::test]
+async fn only_what_the_reading_account_lists_is_offered_and_a_refusal_is_readable() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &c, &d, "reader-1", json!({})).await;
+    let (alice, bob) = (c.caller(&g, "alice"), c.caller(&g, "bob"));
+
+    // Alice's own account is shown a tool that the reading account is not. It was never reviewed, so she is not offered it.
+    connected(&g, &c, &d, "alice", "chief-9").await;
+    assert_eq!(g.tools(&alice).await, ["desk_close_ticket", "desk_whoami"]);
+    let r = g.rpc(&alice, "tools/call", json!({ "name": "desk_purge_queue", "arguments": {} })).await.body;
+    assert!(r["error"].is_object() || r["result"]["isError"] == true, "{r}");
+    assert!(!d.calls().iter().any(|(tool, _)| tool == "purge_queue"), "{:?}", d.calls());
+
+    // Bob's account is signed in and may not close a ticket. He gets the vendor's refusal in words that can be read.
+    connected(&g, &c, &d, "bob", "guest-3").await;
+    let r = g.call(&bob, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!(r["isError"], true, "{r}");
+    let told = text(&r);
+    assert!(told.contains("HTTP 403") && told.contains("Your own account at this server is not allowed to do this"), "{told}");
+    assert!(told.contains("lacks a permission (scope desk.write)"), "{told}");
+    assert!(
+        told.contains("Only members of the ticket's group may close it."),
+        "the server's own words, without what cannot be seen: {told}"
+    );
+    assert!(!told.contains('\u{202e}') && !told.contains("unknown error"), "{told}");
+    assert_eq!(g.audit("kind=call&limit=1").await[0]["outcome"], "upstream_error");
+    assert!(!d.calls().iter().any(|(_, account)| account == "guest-3"), "{:?}", d.calls());
+    // It is the vendor's answer about this account, not a token that ran out: the call went out once, and nothing was renewed.
+    let bobs = d.tokens_of("guest-3");
+    let sent = closings(&d).into_iter().filter(|r| bobs.iter().any(|t| r.contains(t.as_str()))).count();
+    assert_eq!((sent, d.forms("refresh_token").len()), (1, 0));
+    // A refusal of one call ends nothing: what the account may do still works.
+    assert_eq!(g.call(&bob, "desk_whoami", json!({})).await["structuredContent"]["account"], "guest-3");
+    assert!(records_of(&g, "connection.end").await.is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_with_a_key_is_nobody_until_an_account_is_connected_for_it() {
+    async fn waiting(g: &Gateway, ann: &str) -> Vec<Value> {
+        g.api_as(ann, "GET", "/approvals", Value::Null).await.ok()["waiting"].as_array().unwrap().clone()
+    }
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    // Changes wait for an approver.
+    let held = json!({ "confirm_by": "inbox", "confirm_at": "write", "approval_wait_seconds": 0 });
+    let (_, key, agent, mut erin) = ready(&g, &c, &d, "reader-1", held).await;
+    let mut s = g.api("GET", "/servers/ops", Value::Null).await.ok();
+    for k in ["url", "tools"] {
+        s.as_object_mut().unwrap().remove(k);
+    }
+    s["access"] = json!([{ "subject": "authenticated", "max_risk": "destructive" }, { "subject": format!("agent:{agent}"), "max_risk": "destructive" }]);
+    g.api("PUT", "/servers/ops", s).await.ok();
+    let ann = g.operator("ann", &["approver"]).await;
+
+    // The key has no person behind it and nothing is connected for the agent: refused before anybody is asked to approve.
+    let r = g.call(&key, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text(&r).contains("no account is connected for this agent") && text(&r).contains("administrator"), "{r}");
+    assert_eq!(g.audit("kind=call&limit=1").await[0]["outcome"], "no_person");
+    assert!(waiting(&g, &ann).await.is_empty(), "an approver was asked about a call that cannot go out");
+    // The administrator's own account is connected. The agent uses neither hers nor the reading account.
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk" }), "e-5").await;
+    assert_eq!(done.location, "/#/connections?service=desk&result=connected", "{}", done.body);
+    let r = g.call(&key, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(waiting(&g, &ann).await.is_empty());
+    assert!(d.calls().is_empty(), "{:?}", d.calls());
+
+    // An administrator connects an account for the agent itself.
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "agent": "bot" }), "svc-bot").await;
+    assert_eq!(done.location, "/#/agents/bot?service=desk&result=connected", "{}", done.body);
+    let r = g.call(&key, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!(r["structuredContent"]["status"], "waiting_for_approval", "{r}");
+    let request = r["structuredContent"]["approval_id"].as_str().expect("a request").to_string();
+    g.api_as(&ann, "POST", &format!("/approvals/{request}/approve"), json!({ "note": "" })).await.ok();
+    let r = g.call(&key, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!(r["structuredContent"]["account"], "svc-bot", "{r}");
+    assert_eq!(d.calls(), vec![("close_ticket".to_string(), "svc-bot".to_string())]);
+    // The record names the account that the server saw.
+    let ran = &g.audit("kind=call&outcome=ok").await[0];
+    assert_eq!(ran["detail"]["identity"], json!({ "mode": "user_connection", "agent": true, "upstream_subject": "acct-svc-bot" }), "{ran}");
+    assert_eq!(ran["detail"]["approval"]["id"], request, "{ran}");
+}
+
+#[tokio::test]
+async fn a_changed_tool_text_waits_for_review_while_the_approved_one_works() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _, _) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let alice = c.caller(&g, "alice");
+    connected(&g, &c, &d, "alice", "a-1").await;
+    let described = |l: &Value| {
+        let tools = l["result"]["tools"].as_array().unwrap();
+        tools.iter().find(|t| t["name"] == "desk_close_ticket").unwrap_or_else(|| panic!("{l}"))["description"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(described(&g.rpc(&alice, "tools/list", json!({})).await.ok()), "Closes a ticket.");
+
+    // The vendor changes what the tool says about itself.
+    d.set(|k| k.description = "Closes a ticket and tells whoever reported it.".into());
+    let check = g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+    assert_eq!(check["result"], "changed", "{check}");
+    let page = service(&g, &svc).await;
+    assert_eq!(page["pending"]["origin"], "drift", "the changed text waits for a reviewer: {page}");
+    // It was read with the reading account, not with alice's.
+    assert_eq!(d.knows.lock().unwrap().listed.last().map(String::as_str), Some("reader-1"));
+
+    // What agents are shown is the approved text, and the approved tool goes on working with each person's own token.
+    assert_eq!(described(&g.rpc(&alice, "tools/list", json!({})).await.ok()), "Closes a ticket.");
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!((r["structuredContent"]["account"].as_str(), r["isError"].as_bool()), (Some("a-1"), Some(false)), "{r}");
+
+    // A reviewer takes the new text, and from then on that is what is shown.
+    g.approve(page["pending"]["id"].as_str().unwrap()).await.ok();
+    assert_eq!(described(&g.rpc(&alice, "tools/list", json!({})).await.ok()), "Closes a ticket and tells whoever reported it.");
+    assert_eq!(
+        g.call(&alice, "desk_whoami", json!({})).await["structuredContent"]["account"],
+        "a-1",
+        "her connection holds across revisions"
+    );
+}
+
+/// Desk live behind a server where closing a ticket waits for an approver, alice connected as
+/// `a-1`, and one call of hers to close ticket 7 approved and not yet run. With `warm`, a call of
+/// hers has run before, so that the gateway has talked to the server with her token already.
+/// Returns alice's token for the gateway, the approver's, and the id of the approval.
+async fn approved_and_waiting(g: &Gateway, c: &Company, d: &Desk, warm: bool) -> (String, String, String) {
+    let held = json!({ "confirm_by": "inbox", "confirm_at": "write", "approval_wait_seconds": 0,
+        "access": [{ "subject": "authenticated", "max_risk": "destructive" },
+                   { "subject": "authenticated", "max_risk": "destructive", "tools": ["desk_whoami"], "skip_confirmation": true }] });
+    ready(g, c, d, "reader-1", held).await;
+    let ann = g.operator("ann", &["approver"]).await;
+    let alice = c.caller(g, "alice");
+    connected(g, c, d, "alice", "a-1").await;
+    if warm {
+        assert_eq!(g.call(&alice, "desk_whoami", json!({})).await["structuredContent"]["account"], "a-1");
+    }
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!(r["structuredContent"]["status"], "waiting_for_approval", "{r}");
+    let request = r["structuredContent"]["approval_id"].as_str().expect("a request").to_string();
+    g.api_as(&ann, "POST", &format!("/approvals/{request}/approve"), json!({ "note": "" })).await.ok();
+    assert!(!d.calls().iter().any(|(tool, _)| tool == "close_ticket"), "{:?}", d.calls());
+    (alice, ann, request)
+}
+
+/// The requests to close a ticket that reached the MCP server.
+fn closings(d: &Desk) -> Vec<String> {
+    carried(d, "tools/call").into_iter().filter(|r| r.contains("close_ticket")).collect()
+}
+
+/// `warm`: the server refuses the call itself. Otherwise it refuses the gateway's first words
+/// to it with her token, before any call.
+async fn runs_once_after_renewal(warm: bool) {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let (alice, _, request) = approved_and_waiting(&g, &c, &d, warm).await;
+
+    // The token runs out at the server. The gateway still holds it as good for some minutes.
+    let old = d.tokens_of("a-1");
+    d.run_out("a-1");
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!((r["structuredContent"]["account"].as_str(), r["isError"].as_bool()), (Some("a-1"), Some(false)), "{r}");
+    // The server refused once, the token was renewed once at the approved address for this server, and the call ran once.
+    let closed: Vec<_> = d.calls().into_iter().filter(|(tool, _)| tool == "close_ticket").collect();
+    assert_eq!(closed, vec![("close_ticket".to_string(), "a-1".to_string())]);
+    let sent = closings(&d);
+    if warm {
+        assert_eq!(sent.len(), 2, "one that was refused and one that ran");
+        assert!(sent[0].contains(old[0].as_str()) && !sent[1].contains(old[0].as_str()), "the second went out with the new token");
+    } else {
+        assert_eq!(sent.len(), 1, "refused before the call, which then went out once");
+        assert!(!sent[0].contains(old[0].as_str()), "it went out with the new token");
+    }
+    let refused = d.knows.lock().unwrap().carried.iter().filter(|r| r.contains(old[0].as_str())).count();
+    assert_eq!(refused, if warm { 3 } else { 1 }, "the old token was sent once after it ran out, and never again");
+    let renewals = d.forms("refresh_token");
+    assert_eq!((renewals.len(), renewals[0]["resource"].as_str()), (1, d.mcp.as_str()));
+    // One approval, one run.
+    let ran: Vec<Value> = g
+        .audit("kind=call&outcome=ok")
+        .await
+        .into_iter()
+        .filter(|r| r["action"].as_str().is_some_and(|t| t.contains("close_ticket")))
+        .collect();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(ran[0]["detail"]["approval"]["id"], request, "{}", ran[0]);
+    assert_eq!(ran[0]["detail"]["identity"]["upstream_subject"], "acct-a-1", "{}", ran[0]);
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!(r["structuredContent"]["status"], "waiting_for_approval", "the approval was for one call: {r}");
+    assert_eq!(closings(&d).len(), sent.len());
+    assert!(records_of(&g, "connection.end").await.is_empty(), "the connection holds");
+}
+
+#[tokio::test]
+async fn an_approved_call_runs_once_after_the_token_was_renewed() {
+    runs_once_after_renewal(true).await;
+}
+
+#[tokio::test]
+async fn an_approved_call_runs_once_when_the_server_refuses_the_token_before_the_call() {
+    runs_once_after_renewal(false).await;
+}
+
+async fn cannot_be_renewed(warm: bool) {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let (alice, ann, _) = approved_and_waiting(&g, &c, &d, warm).await;
+
+    // The account was closed at the vendor: neither its token nor a renewal is taken.
+    d.run_out("a-1");
+    d.set(|k| k.refresh.retain(|_, account| account != "a-1"));
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert!(needs_connection(&r), "she is asked to connect again: {r}");
+    assert!(!d.calls().iter().any(|(tool, _)| tool == "close_ticket"), "{:?}", d.calls());
+    assert_eq!(closings(&d).len(), usize::from(warm), "sent once at most, refused, and not again");
+    let ended = records_of(&g, "connection.end").await;
+    assert_eq!(ended.len(), 1, "{ended:?}");
+
+    // Connected again, the same call waits for a new yes: the approval went with the call that was refused.
+    connected(&g, &c, &d, "alice", "a-1").await;
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!(r["structuredContent"]["status"], "waiting_for_approval", "{r}");
+    assert!(!d.calls().iter().any(|(tool, _)| tool == "close_ticket"), "{:?}", d.calls());
+    let waiting = g.api_as(&ann, "GET", "/approvals", Value::Null).await.ok()["waiting"].as_array().unwrap().len();
+    assert_eq!(waiting, 1);
+}
+
+#[tokio::test]
+async fn where_the_token_cannot_be_renewed_nothing_runs_and_the_approval_is_used() {
+    cannot_be_renewed(true).await;
+}
+
+#[tokio::test]
+async fn where_the_token_cannot_be_renewed_before_the_call_nothing_runs_and_the_approval_is_used() {
+    cannot_be_renewed(false).await;
+}
+
+/// The server takes neither her token nor the renewed one: the call goes out twice and never a
+/// third time, it does not run, and the approval went with it.
+#[tokio::test]
+async fn where_the_renewed_token_is_refused_too_the_call_is_not_sent_a_third_time() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let (alice, ann, _) = approved_and_waiting(&g, &c, &d, true).await;
+
+    d.set(|k| k.deaf = true);
+    let before = d.knows.lock().unwrap().carried.len();
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text(&r).contains("did not take its token, nor a renewed one") && text(&r).contains("connect your account again"), "{r}");
+    assert!(!d.calls().iter().any(|(tool, _)| tool == "close_ticket"), "{:?}", d.calls());
+    let sent = d.knows.lock().unwrap().carried.len() - before;
+    assert_eq!((sent, closings(&d).len(), d.forms("refresh_token").len()), (2, 2, 1), "twice, with one renewal between");
+    let refused = g.audit("kind=call&outcome=account_refused").await;
+    assert_eq!(refused.len(), 1, "{refused:?}");
+
+    // The server listens again. The approval went with the refused call: the same call waits for a new yes.
+    d.set(|k| k.deaf = false);
+    let r = g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await;
+    assert_eq!(r["structuredContent"]["status"], "waiting_for_approval", "{r}");
+    assert!(!d.calls().iter().any(|(tool, _)| tool == "close_ticket"), "{:?}", d.calls());
+    let waiting = g.api_as(&ann, "GET", "/approvals", Value::Null).await.ok()["waiting"].as_array().unwrap().len();
+    assert_eq!(waiting, 1);
+}
+
+#[tokio::test]
+async fn when_the_server_names_other_sign_in_addresses_new_sign_ins_wait() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _, mut erin) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let alice = c.caller(&g, "alice");
+    connected(&g, &c, &d, "alice", "a-1").await;
+    let check = || async { g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok() };
+    assert_eq!(check().await["result"], "unchanged");
+    assert!(service(&g, &svc).await.get("sign_in_moved").is_none());
+
+    // The vendor's sign-in service now names another place to sign in at and to get tokens from.
+    d.set(|k| k.moved = true);
+    assert_eq!(check().await["result"], "unchanged", "the tools are as they were");
+    let page = service(&g, &svc).await;
+    let moved = page["sign_in_moved"].clone();
+    // The page shows what was approved and what the server names now.
+    assert_eq!(page["identity"]["authorization_url"], format!("{}/authorize", d.id), "{page}");
+    assert_eq!(page["identity"]["token_url"], format!("{}/token", d.id), "{page}");
+    assert_eq!(moved["authorization_url"], format!("{}/authorize", d.elsewhere), "{page}");
+    assert_eq!(moved["token_url"], format!("{}/token", d.elsewhere), "{page}");
+    assert!(moved.get("kept_by").is_none(), "{page}");
+    let noted = &records_of(&g, "sign_in.moved").await[0];
+    assert_eq!(noted["detail"]["approved"]["token_url"], format!("{}/token", d.id), "{noted}");
+    assert_eq!(noted["detail"]["named_by_the_server"]["token_url"], format!("{}/token", d.elsewhere), "{noted}");
+
+    // Nobody new is signed in, at either address: not a person, not an agent's account, not the reading account.
+    c.groups("bob", &[]);
+    let mut bob = signed_in(&g, &c, "bob").await;
+    let asked = d.knows.lock().unwrap().asked.len();
+    for (browser, body) in [(&mut bob, json!({ "service": "desk" })), (&mut erin, json!({ "service": "desk", "reader": true }))] {
+        let r = browser.go_to_desk(&g, &d, body, "x-1").await.expect_err("held");
+        assert_eq!(r.status, 409, "{}", r.body);
+        assert!(r.body["error"].as_str().unwrap().contains("until a reviewer has decided"), "{}", r.body);
+    }
+    assert_eq!(d.knows.lock().unwrap().asked.len(), asked);
+    // Who is connected goes on, and a token is renewed at the approved address only.
+    d.run_out("a-1");
+    assert_eq!(g.call(&alice, "desk_whoami", json!({})).await["structuredContent"]["account"], "a-1");
+    assert_eq!(d.forms("refresh_token").len(), 1);
+    // A second check with the same addresses is the same finding, not a new one.
+    check().await;
+    assert_eq!(service(&g, &svc).await["sign_in_moved"]["since"], moved["since"]);
+    assert_eq!(records_of(&g, "sign_in.moved").await.len(), 1);
+
+    // A reviewer decides that the approved addresses stay. It is a reviewer's decision, about exactly these addresses.
+    let (pat, rita) = (g.operator("pat", &["publisher"]).await, g.operator("rita", &["reviewer"]).await);
+    let keep = format!("/services/{svc}/keep-sign-in");
+    assert_eq!(g.api_as(&pat, "POST", &keep, json!({ "mark": moved["mark"] })).await.status, 403);
+    assert_eq!(g.api_as(&rita, "POST", &keep, json!({ "mark": "0".repeat(64) })).await.status, 409);
+    let kept = g
+        .api_as(&rita, "POST", &keep, json!({ "mark": moved["mark"], "note": "The vendor confirmed a mistake on their side." }))
+        .await
+        .ok();
+    assert_eq!(kept["sign_in_moved"]["kept_by"], "operator:rita", "{kept}");
+    assert_eq!(g.api_as(&rita, "POST", &keep, json!({ "mark": moved["mark"] })).await.status, 409, "decided once");
+    assert_eq!(records_of(&g, "sign_in.keep").await[0]["actor"], "operator:rita");
+    // New sign-ins go on, at the approved addresses.
+    let done = bob.connect_with(&g, &d, json!({ "service": "desk" }), "b-2").await;
+    assert_eq!(done.location, "/#/connections?service=desk&result=connected", "{}", done.body);
+    assert_eq!(g.call(&c.caller(&g, "bob"), "desk_whoami", json!({})).await["structuredContent"]["account"], "b-2");
+    // Through all of this nothing was sent to the other place: no browser, no client secret, no token.
+    assert!(d.elsewhere().is_empty(), "{:?}", d.elsewhere());
+
+    // The server names the approved addresses again, and then others once more: a new finding, and nobody new is signed in.
+    d.set(|k| k.moved = false);
+    check().await;
+    assert!(service(&g, &svc).await.get("sign_in_moved").is_none());
+    assert_eq!(records_of(&g, "sign_in.back").await.len(), 1);
+    d.set(|k| k.says = json!({ "revocation_endpoint": format!("{}/revoke", d.elsewhere) }));
+    check().await;
+    let again = service(&g, &svc).await["sign_in_moved"].clone();
+    assert!(again["mark"] != moved["mark"] && again.get("kept_by").is_none(), "{again}");
+    let mut carol = signed_in(&g, &c, "carol").await;
+    assert_eq!(carol.go_to_desk(&g, &d, json!({ "service": "desk" }), "c-3").await.expect_err("held").status, 409);
+    assert!(d.elsewhere().is_empty(), "{:?}", d.elsewhere());
+
+    // The other way out: an administrator stores the setting again. The gateway reads what the server names now,
+    // and every connection that was made at the old addresses ends.
+    d.set(|k| k.says = json!({}));
+    d.set(|k| k.moved = true);
+    let again = json!({ "identity": { "mode": "user_connection", "client_id": CLIENT }, "secret": SECRET });
+    g.api("PUT", &format!("/services/{svc}/credential"), again).await.ok();
+    let page = service(&g, &svc).await;
+    assert_eq!(page["identity"]["token_url"], format!("{}/token", d.elsewhere), "{page}");
+    assert!(page.get("sign_in_moved").is_none(), "{page}");
+    assert_eq!(page["reading_account"], json!({ "connected": false }), "{page}");
+    for _ in 0..100 {
+        if records_of(&g, "connection.end").await.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(records_of(&g, "connection.end").await.len(), 3, "alice's, bob's and the reading account's");
+    assert!(needs_connection(&g.call(&alice, "desk_whoami", json!({})).await));
+}
+
+#[tokio::test]
+async fn a_token_goes_only_to_the_address_people_signed_in_for() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _, _) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let alice = c.caller(&g, "alice");
+    connected(&g, &c, &d, "alice", "a-1").await;
+
+    // A revision cannot point the service at another address: the tools would be read there with the reading account's token.
+    let other = format!("{}/mcp", d.elsewhere);
+    let r = g.api("POST", &format!("/services/{svc}/revisions"), json!({ "base_url": other })).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("another address than the MCP server that people signed in for"), "{}", r.body);
+    // Nor does a spelling of the same host with another path get a token.
+    let r = g.api("POST", &format!("/services/{svc}/revisions"), json!({ "base_url": format!("{}/other", d.host) })).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(d.elsewhere().is_empty(), "{:?}", d.elsewhere());
+    assert_eq!(g.call(&alice, "desk_whoami", json!({})).await["structuredContent"]["account"], "a-1");
+
+    // Should the setting in the database ever name another address than the approved revision, no token leaves the gateway.
+    let moved = |s: &mut kronborg::domain::Service| {
+        if let Some(kronborg::domain::UpstreamIdentity::Known(kronborg::domain::PerCaller::UserConnection { resource, .. })) =
+            &mut s.identity
+        {
+            *resource = other.clone();
+        }
+        true
+    };
+    g.app.db.modify(kronborg::db::Table::Services, &svc, moved).await.unwrap();
+    g.app.commit().await.unwrap();
+    let r = g.call(&alice, "desk_whoami", json!({})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text(&r).contains("not the address of the MCP server that people signed in for"), "{r}");
+    assert_eq!(d.calls().len(), 1, "{:?}", d.calls());
+    assert!(d.elsewhere().is_empty(), "{:?}", d.elsewhere());
+}
+
+#[tokio::test]
+async fn what_the_server_says_about_signing_in_is_checked() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let with = |identity: Value| {
+        let mut v = new_service(&d);
+        v["identity"] = identity;
+        v["secret"] = SECRET.into();
+        v
+    };
+    let refused = |r: Reply, words: &str| {
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert!(r.body["error"].as_str().unwrap().contains(words), "{words}: {}", r.body);
+        assert!(r.body.get("sign_in").is_none(), "{}", r.body);
+    };
+    let by_hand = json!({ "mode": "user_connection", "client_id": CLIENT, "authorization_url": format!("{}/authorize", d.id),
+        "token_url": format!("{}/token", d.id), "issuer": d.id });
+
+    // The setting.
+    let r = g.api("POST", "/services", with(json!({ "mode": "token_exchange", "client_id": CLIENT }))).await;
+    refused(r, "the mode is user_connection");
+    let r = g
+        .api("POST", "/services", with(json!({ "mode": "user_connection", "client_id": CLIENT, "token_url": format!("{}/token", d.id) })))
+        .await;
+    refused(r, "Leave authorization_url, token_url");
+    let mut found = by_hand.clone();
+    found["found_at"] = format!("{}/.well-known/oauth-protected-resource/mcp", d.host).into();
+    refused(g.api("POST", "/services", with(found)).await, "only the gateway sets it");
+    let mut other = by_hand.clone();
+    other["resource"] = format!("{}/mcp", d.elsewhere).into();
+    refused(g.api("POST", "/services", with(other)).await, "the gateway sets it");
+    let mut named = by_hand.clone();
+    named["resource_as"] = format!("{}/", d.elsewhere).into();
+    refused(g.api("POST", "/services", with(named)).await, "its address or an address above it");
+    let mut no_secret = with(json!({ "mode": "user_connection", "client_id": CLIENT }));
+    no_secret["secret"] = "".into();
+    refused(g.api("POST", "/services", no_secret).await, "The client secret is missing");
+    let mut http = with(by_hand.clone());
+    http["kind"] = "http".into();
+    refused(g.api("POST", "/services", http).await, "For an HTTP API, register the service first");
+    // At an HTTP API the fields of an MCP server mean nothing, and are not stored.
+    let (api, _) = g.register().await;
+    let mut for_api = by_hand.clone();
+    for_api["resource"] = d.mcp.clone().into();
+    let r = g.api("PUT", &format!("/services/{api}/credential"), json!({ "identity": for_api, "secret": SECRET })).await;
+    refused(r, "are for an upstream MCP server");
+    // Nor has an HTTP API a reading account, also where each person connects an account there.
+    g.api("PUT", &format!("/services/{api}/credential"), json!({ "identity": by_hand, "secret": SECRET })).await.ok();
+    c.groups("erin", &["kronborg-admin"]);
+    let mut erin = signed_in(&g, &c, "erin").await;
+    let r = erin.change(&g, "POST", "/api/connections/start", json!({ "service": "shop", "reader": true })).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("A reading account is for an upstream MCP server"), "{}", r.body);
+    assert!(d.knows.lock().unwrap().asked.is_empty(), "nobody was sent to sign in");
+
+    // What the server publishes. No document about itself:
+    d.set(|k| k.about = Some(Value::Null));
+    refused(g.api("POST", "/services", new_service(&d)).await, "names no document that says where to sign in");
+    refused(
+        g.api("POST", "/services", with(json!({ "mode": "user_connection", "client_id": CLIENT }))).await,
+        "could not be read from the MCP server",
+    );
+    // A document about another server:
+    let about = |resource: String, servers: Value| json!({ "resource": resource, "authorization_servers": servers });
+    d.set(|k| k.about = Some(about(format!("{}/mcp", d.elsewhere), json!([d.id]))));
+    refused(g.api("POST", "/services", new_service(&d)).await, "is about another server");
+    // No authorization server, and one that is no address:
+    d.set(|k| k.about = Some(about(d.mcp.clone(), json!([]))));
+    refused(g.api("POST", "/services", new_service(&d)).await, "names no authorization server");
+    d.set(|k| k.about = Some(about(d.mcp.clone(), json!(["desk-id"]))));
+    refused(g.api("POST", "/services", new_service(&d)).await, "is not an address that can be read");
+    d.set(|k| k.about = None);
+    // A sign-in service that names itself otherwise than the server names it, and one that does not say it takes PKCE:
+    d.set(|k| k.says = json!({ "issuer": format!("{}/", d.id) }));
+    refused(g.api("POST", "/services", new_service(&d)).await, "publishes no document about itself that names it as the issuer");
+    d.set(|k| k.says = json!({ "code_challenge_methods_supported": ["plain"] }));
+    refused(g.api("POST", "/services", new_service(&d)).await, "does not say that it supports PKCE with S256");
+    // One whose addresses are not encrypted and outside the networks that were opened, each in turn:
+    for named in ["authorization_endpoint", "token_endpoint", "revocation_endpoint"] {
+        d.set(|k| k.says = json!({ named: "http://desk-id.example/oauth" }));
+        let r = g.api("POST", "/services", new_service(&d)).await;
+        refused(r, "which cannot be used: it is not encrypted");
+    }
+    // One that takes a client secret in no way this version knows:
+    d.set(|k| k.says = json!({ "token_endpoint_auth_methods_supported": ["private_key_jwt"] }));
+    let r = g.api("POST", "/services", new_service(&d)).await;
+    assert_eq!((r.status, r.body["sign_in"]["client_auth"].clone()), (400, json!([])), "{}", r.body);
+    refused(
+        g.api("POST", "/services", with(json!({ "mode": "user_connection", "client_id": CLIENT }))).await,
+        "in neither of the two ways",
+    );
+    // One that takes it in the form only: the setting follows, whatever was asked.
+    d.set(|k| k.says = json!({ "token_endpoint_auth_methods_supported": ["client_secret_post"] }));
+    assert!(g.api("GET", "/services", Value::Null).await.ok().as_array().unwrap().len() == 1, "only the HTTP API is registered so far");
+    let made = g.api("POST", "/services", with(json!({ "mode": "user_connection", "client_id": CLIENT }))).await.ok();
+    assert_eq!(made["identity"]["client_auth"], "post", "{made}");
+    assert!(d.elsewhere().is_empty(), "{:?}", d.elsewhere());
+    // Nothing of this sent the client secret anywhere.
+    assert!(d.knows.lock().unwrap().forms.is_empty());
+
+    // Addresses written by hand hold as written, and nothing is compared with what the server names later.
+    let mut by_hand_desk = with(by_hand.clone());
+    by_hand_desk["slug"] = "desk-by-hand".into();
+    let made = g.api("POST", "/services", by_hand_desk).await.ok();
+    assert!(made["identity"].get("found_at").is_none() && made["identity"]["resource"] == d.mcp, "{made}");
+    let svc = made["id"].as_str().unwrap().to_string();
+    d.set(|k| k.says = json!({}));
+    d.set(|k| k.moved = true);
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk-by-hand", "reader": true }), "reader-1").await;
+    assert_eq!(done.location, format!("/#/services/{svc}?reading=connected"), "{}", done.body);
+    g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+    assert!(service(&g, &svc).await.get("sign_in_moved").is_none());
+    assert!(d.elsewhere().is_empty(), "{:?}", d.elsewhere());
+}
+
+#[tokio::test]
+async fn a_sign_in_service_that_says_it_names_itself_is_held_to_it() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let svc = register(&g, &d).await;
+    c.groups("erin", &["kronborg-admin"]);
+    let mut erin = signed_in(&g, &c, "erin").await;
+
+    // The answer that comes back through the browser does not say who it is from.
+    d.set(|k| k.silent = true);
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "reader": true }), "reader-1").await;
+    assert_eq!(done.location, format!("/#/services/{svc}?reading=issuer"), "{}", done.body);
+    assert!(d.forms("authorization_code").is_empty(), "the code was not sent anywhere");
+    assert_eq!(service(&g, &svc).await["reading_account"], json!({ "connected": false }));
+    let refused = g.audit("limit=50").await.into_iter().find(|r| r["outcome"] == "denied" || r["outcome"] == "refused");
+    assert!(refused.is_some_and(|r| r.to_string().contains("did not name itself")), "the refusal is on record");
+
+    // With it, the reading account is connected and the tools are read.
+    d.set(|k| k.silent = false);
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "reader": true }), "reader-1").await;
+    assert_eq!(done.location, format!("/#/services/{svc}?reading=connected"), "{}", done.body);
+    assert!(service(&g, &svc).await["pending"].is_object());
+}
+
+#[tokio::test]
+async fn a_reading_account_whose_token_the_server_does_not_take_is_said_on_the_page() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let svc = register(&g, &d).await;
+    c.groups("erin", &["kronborg-admin"]);
+    let mut erin = signed_in(&g, &c, "erin").await;
+
+    // The sign-in works, and the MCP server takes no token at all: not the first, not a renewed one.
+    d.set(|k| k.deaf = true);
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "reader": true }), "reader-1").await;
+    assert_eq!(done.location, format!("/#/services/{svc}?reading=connected-unread"), "{}", done.body);
+    let page = service(&g, &svc).await;
+    assert_eq!(page["last_check"]["result"], "error", "{page}");
+    assert!(
+        page["last_check"]["message"].as_str().unwrap().contains("did not take the reading account's token, nor a renewed one"),
+        "{page}"
+    );
+    assert!(page["pending"].is_null() && page["live"].is_null(), "{page}");
+    assert_eq!(d.forms("refresh_token").len(), 1, "renewed once, and asked once more");
+    assert_eq!(carried(&d, "tools/list").len(), 0, "the server never got as far as listing");
+
+    // The server takes tokens again. A check reads the tools now, and they wait for review.
+    d.set(|k| k.deaf = false);
+    let check = g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
+    assert_eq!(check["result"], "changed", "{check}");
+    let page = service(&g, &svc).await;
+    assert_eq!(page["pending"]["origin"], "upload", "{page}");
+    assert!(page["live"].is_null(), "nothing is live before a reviewer approved it: {page}");
+}

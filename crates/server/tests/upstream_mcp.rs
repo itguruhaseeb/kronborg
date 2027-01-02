@@ -202,8 +202,24 @@ async fn a_server_that_turns_the_gateway_away_is_named_in_plain_words() {
         let told = g.call(&key, "dir_lookup_user", json!({ "region": "EU" })).await;
         assert!(text(&told).contains("HTTP 500, and it gave no reason"), "{told}");
 
+        // Where the answer itself arrived as it should, its status says nothing and is not named.
+        shared.lock().unwrap().refuse = Some((StatusCode::OK, json!({ "jsonrpc": "2.0", "id": 2, "error": {} })));
+        let told = g.call(&key, "dir_lookup_user", json!({ "region": "EU" })).await;
+        assert!(text(&told).contains("it gave no reason") && !text(&told).contains("HTTP 200"), "{told}");
+
+        // A server's own words reach the agent without what cannot be seen in them or turns them round.
+        let turned = "The ticket \u{202e}is locked\u{200b} by\u{7} its owner.";
+        shared.lock().unwrap().refuse =
+            Some((StatusCode::OK, json!({ "jsonrpc": "2.0", "id": 2, "error": { "code": -32001, "message": turned } })));
+        let told = g.call(&key, "dir_lookup_user", json!({ "region": "EU" })).await;
+        let said = text(&told);
+        assert!(said.contains("is locked") && said.contains("its owner."), "{told}");
+        assert!(!said.chars().any(|c| matches!(c, '\u{202e}' | '\u{200b}' | '\u{7}')), "{told}");
+
         let outcomes: Vec<String> =
             g.audit("kind=call&limit=10").await.iter().rev().map(|r| r["outcome"].as_str().unwrap().to_string()).collect();
-        assert_eq!(outcomes, ["ok", "misconfigured", "upstream_error", "upstream_error", "upstream_error"], "legacy {legacy}");
+        let errors = ["upstream_error"; 5];
+        assert_eq!(outcomes[..2], ["ok", "misconfigured"], "legacy {legacy}");
+        assert_eq!(outcomes[2..], errors, "legacy {legacy}");
     }
 }
