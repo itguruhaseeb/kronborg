@@ -1287,11 +1287,25 @@ async fn hold(app: &App, svc: &Service, row: ConnectionRow, by: &str) -> anyhow:
             "replaces": replaced.as_ref().map(|r| r.id.as_str()) }),
     };
     if let Err(e) = app.audit.record(signed_in).await {
-        // Without its record it does not wait either.
-        app.db.modify_watch(&svc.id, |w| w.reader_waits.take_if(|r| r.id == waits.id).is_some()).await?;
-        let back = held(app, svc, &as_connection(&waits, &svc.id)).await;
-        if let Some(Ok(held)) = back {
-            let _ = hand_back(app, &held).await;
+        // Without its record it does not wait either. What waited before it waits again.
+        let mut undone = false;
+        app.db
+            .modify_watch(&svc.id, |w| {
+                undone = w.reader_waits.as_ref().is_some_and(|r| r.id == waits.id);
+                if undone {
+                    w.reader_waits = replaced.clone();
+                }
+                undone
+            })
+            .await?;
+        if undone {
+            if let Some(Ok(held)) = held(app, svc, &as_connection(&waits, &svc.id)).await {
+                let _ = hand_back(app, &held).await;
+            }
+        } else if let Some(old) = replaced {
+            // Somebody signed in meanwhile, which let go of this one. The one before it is gone too.
+            let back = held(app, svc, &as_connection(&old, &svc.id)).await;
+            let_go(app, svc, &old, back, by, "the reading account was signed in to again before this one was confirmed").await;
         }
         return Err(e.into());
     }
@@ -1381,17 +1395,24 @@ async fn confirm_reader(State(app): State<App>, op: Operator, Path(id): Path<Str
         Err(_) => false,
     };
     if !stored {
-        // It waits again, unless somebody signed in meanwhile.
+        // It waits again, unless somebody signed in meanwhile. Then that sign-in waits, and this
+        // one can become nothing any more: its tokens go back like those of one that was replaced.
         tracing::error!("cannot store the reading account's connection with its audit record, so it still waits");
+        let mut waits_again = false;
         app.db
             .modify_watch(&svc.id, |x| {
-                let free = x.reader_waits.is_none();
-                if free {
+                waits_again = x.reader_waits.is_none();
+                if waits_again {
                     x.reader_waits = Some(w.clone());
                 }
-                free
+                waits_again
             })
             .await?;
+        if !waits_again {
+            let back = held(&app, &svc, &as_connection(&w, &svc.id)).await;
+            let_go(&app, &svc, &w, back, &op.label, "it could not be stored, and the reading account was signed in to again meanwhile")
+                .await;
+        }
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
             "The audit log takes no record, so the reading account was not connected. Try again.".into(),
