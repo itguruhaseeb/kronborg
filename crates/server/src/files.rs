@@ -127,11 +127,22 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 }
 
 /// A setup: what a directory of files holds, or what a gateway has, in the same form.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Setup {
     pub services: BTreeMap<String, ServiceFile>,
     pub servers: BTreeMap<String, ServerFile>,
     pub agents: BTreeMap<String, AgentFile>,
+    /// What already waits for a person at a gateway, by service. Never in a file.
+    pub waits: BTreeMap<String, Waits>,
+}
+
+/// What of a service waits for a person's decision.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Waits {
+    /// The number of a revision that waits for a reviewer.
+    pub revision: Option<u64>,
+    /// A change of how calls sign in waits for a second person.
+    pub sign_in: bool,
 }
 
 /// A gateway, as these commands reach it.
@@ -139,27 +150,35 @@ pub struct Gateway {
     pub url: String,
     pub token: String,
     pub http: reqwest::Client,
+    /// The run of `kronborg apply` that requests belong to: the digest of its files.
+    pub run: Option<String>,
 }
 
 impl Gateway {
     pub fn new(url: &str, token: &str) -> Self {
-        Self { url: url.trim_end_matches('/').to_string(), token: token.to_string(), http: reqwest::Client::new() }
+        Self { url: url.trim_end_matches('/').to_string(), token: token.to_string(), http: reqwest::Client::new(), run: None }
     }
 
     async fn get(&self, path: &str) -> anyhow::Result<Value> {
-        let res = self
-            .http
-            .get(format!("{}/api{path}", self.url))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .with_context(|| format!("cannot reach {}", self.url))?;
+        Ok(self.send(reqwest::Method::GET, path, None).await?.1)
+    }
+
+    /// One request of the API. Anything but a success is an error with the gateway's own words.
+    async fn send(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> anyhow::Result<(u16, Value)> {
+        let mut req = self.http.request(method.clone(), format!("{}/api{path}", self.url)).bearer_auth(&self.token);
+        if let Some(run) = &self.run {
+            req = req.header(crate::audit::APPLY_HEADER, run);
+        }
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let res = req.send().await.with_context(|| format!("cannot reach {}", self.url))?;
         let status = res.status();
         let body: Value = res.json().await.unwrap_or_default();
         if !status.is_success() {
-            bail!("the gateway answered HTTP {status} for {path}: {}", body["error"].as_str().unwrap_or("no details"));
+            bail!("the gateway answered HTTP {status} for {method} {path}: {}", body["error"].as_str().unwrap_or("no details"));
         }
-        Ok(body)
+        Ok((status.as_u16(), body))
     }
 
     /// What the gateway has, in the form of the files.
@@ -172,7 +191,16 @@ impl Gateway {
         for s in list(&services) {
             let slug = text(&s["slug"]);
             service_slug.insert(text(&s["id"]), slug.clone());
-            let (url, live) = (text(&s["source_url"]), &s["live"]);
+            let (url, live, pending) = (text(&s["source_url"]), &s["live"], &s["pending"]);
+            // A service that no reviewer has looked at yet: where its first revision would send calls.
+            let base_url = match (live["base_url"].as_str(), pending["id"].as_str()) {
+                (Some(live), _) => live.to_string(),
+                (None, Some(id)) => text(&self.get(&format!("/revisions/{id}")).await?["base_url"]),
+                (None, None) => String::new(),
+            };
+            if !pending.is_null() || !s["sign_in_change"].is_null() {
+                out.waits.insert(slug.clone(), Waits { revision: pending["number"].as_u64(), sign_in: !s["sign_in_change"].is_null() });
+            }
             // The hash of the reviewed tools is on the revision, not in the list.
             let reviewed = match live["id"].as_str() {
                 Some(id) => text(&self.get(&format!("/revisions/{id}")).await?["catalog_hash"]),
@@ -183,7 +211,7 @@ impl Gateway {
                 kind: serde_json::from_value(s["kind"].clone()).context("a service of a kind this version does not know")?,
                 owner: text(&s["owner"]),
                 definition: Definition { file: if url.is_empty() { format!("{slug}.definition") } else { String::new() }, url, reviewed },
-                base_url: text(&live["base_url"]),
+                base_url,
                 auth: serde_json::from_value(s["auth"].clone()).unwrap_or_default(),
                 // The gateway holds a secret and says nothing of it. The reference is a proposal.
                 secret: if s["credential_origin"].is_null() { String::new() } else { format!("env:{}", env_name(&slug)) },
@@ -331,6 +359,7 @@ impl Setup {
             services: each(dir, "services", |s: &ServiceFile| &s.slug)?,
             servers: each(dir, "servers", |s: &ServerFile| &s.slug)?,
             agents: each(dir, "agents", |a: &AgentFile| &a.slug)?,
+            waits: BTreeMap::new(),
         })
     }
 }
@@ -362,9 +391,15 @@ pub struct Line {
 }
 
 /// What the files would change at a gateway.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Plan {
     pub lines: Vec<Line>,
+    /// The SHA-256 of the files the plan was made from, as the gateway would read them.
+    pub files: String,
+    /// The SHA-256 of what the gateway had when the plan was made.
+    pub gateway: String,
+    /// Whether what the files do not have is removed.
+    pub prune: bool,
 }
 
 impl Plan {
@@ -450,7 +485,7 @@ impl Lines<'_> {
 
 /// What the files would change at the gateway. `review` says whether the gateway asks a second
 /// person before a change of a live service's sign-in is in effect.
-pub fn plan(files: &Setup, gateway: &Setup, review: bool) -> Plan {
+pub fn plan(files: &Setup, gateway: &Setup, review: bool, prune: bool) -> Plan {
     let mut out = vec![];
     let whole = |object: String, action: &'static str, when: When, widening: bool, text: &str| Line {
         object,
@@ -608,18 +643,33 @@ pub fn plan(files: &Setup, gateway: &Setup, review: bool) -> Plan {
         l.plain("rate_per_minute", &g.rate_per_minute, &f.rate_per_minute, higher(g.rate_per_minute.into(), f.rate_per_minute.into()));
     }
 
-    // What the gateway has and the files do not. Listed, and never removed by a plan.
-    let gone = |kind: &str, slug: &String, text: &str| whole(format!("{kind}/{slug}"), "remove", When::Note, false, text);
-    for slug in gateway.services.keys().filter(|s| !files.services.contains_key(*s)) {
-        out.push(gone("services", slug, "the gateway has this service and the files do not. It stays"));
+    // What already waits for a person is not sent a second time: the line says so and does nothing.
+    for l in out.iter_mut().filter(|l| l.action == "change" && l.when != When::Note) {
+        let Some(w) = l.object.strip_prefix("services/").and_then(|slug| gateway.waits.get(slug)) else { continue };
+        let already = match (l.field.as_str(), w.revision, w.sign_in) {
+            ("definition.url" | "base_url", Some(n), _) => format!("Revision {n} already waits for a reviewer"),
+            ("auth" | "identity" | "secret", _, true) => "A change of how calls sign in already waits for a second person".to_string(),
+            _ => continue,
+        };
+        (l.when, l.widening, l.text) = (When::Note, false, format!("{}. {already}, so nothing more is sent until that is decided", l.text));
     }
+
+    // What the gateway has and the files do not. Listed, and removed only where that was asked for.
+    // Servers go first: a service that a server still offers cannot be removed.
+    let (when, what) = if prune { (When::AtOnce, "It is removed") } else { (When::Note, "It stays") };
+    let gone = |kind: &str, noun: &str, slug: &String| {
+        whole(format!("{kind}/{slug}"), "remove", when, false, &format!("the gateway has this {noun} and the files do not. {what}"))
+    };
     for slug in gateway.servers.keys().filter(|s| !files.servers.contains_key(*s)) {
-        out.push(gone("servers", slug, "the gateway has this server and the files do not. It stays"));
+        out.push(gone("servers", "server", slug));
+    }
+    for slug in gateway.services.keys().filter(|s| !files.services.contains_key(*s)) {
+        out.push(gone("services", "service", slug));
     }
     for slug in gateway.agents.keys().filter(|s| !files.agents.contains_key(*s)) {
-        out.push(gone("agents", slug, "the gateway has this agent and the files do not. It stays"));
+        out.push(gone("agents", "agent", slug));
     }
-    Plan { lines: out }
+    Plan { lines: out, ..Plan::default() }
 }
 
 /// Whether the gateway asks a second person before changes of a live service.
@@ -632,14 +682,239 @@ pub async fn export(g: &Gateway, dir: &Path) -> anyhow::Result<Vec<String>> {
     g.setup().await?.write(dir)
 }
 
+fn sha256(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Setup {
+    /// A digest of the setup: of the files as they are read, whatever their comments and spacing,
+    /// or of what a gateway has. No content can be read from it.
+    pub fn digest(&self) -> String {
+        sha256(&serde_json::to_string(self).unwrap_or_default())
+    }
+}
+
 /// `kronborg plan`: what the files in a directory would change at the gateway.
-pub async fn plan_for(g: &Gateway, dir: &Path) -> anyhow::Result<Plan> {
-    let files = Setup::read(dir)?;
-    Ok(plan(&files, &g.setup().await?, two_person_review(g).await?))
+pub async fn plan_for(g: &Gateway, dir: &Path, prune: bool) -> anyhow::Result<Plan> {
+    Ok(drawn(g, dir, prune).await?.2)
+}
+
+async fn drawn(g: &Gateway, dir: &Path, prune: bool) -> anyhow::Result<(Setup, Setup, Plan)> {
+    let (files, has, review) = (Setup::read(dir)?, g.setup().await?, two_person_review(g).await?);
+    let mut plan = plan(&files, &has, review, prune);
+    (plan.files, plan.gateway, plan.prune) = (files.digest(), sha256(&format!("{}{review}", has.digest())), prune);
+    Ok((files, has, plan))
+}
+
+/// What `kronborg apply` may do beyond changes that let nothing more through.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Allow {
+    /// Changes that let more through.
+    pub widening: bool,
+    /// Removing what the files do not have.
+    pub prune: bool,
+    /// With `prune`: removing a server, an agent, or a service with a live revision.
+    pub remove: bool,
+    /// Storing every secret the files name again, also where nothing else changed.
+    pub set_secrets: bool,
+}
+
+/// What a run of `kronborg apply` did.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Applied {
+    /// The run, as the audit log names it: the digest of the files.
+    pub run: String,
+    /// What was done, one line each, in order.
+    pub done: Vec<String>,
+    /// Why nothing was done, where the run was refused before its first change.
+    pub refused: Option<String>,
+}
+
+/// A secret, read where the command runs from what a file names. The value goes to the gateway and nowhere else.
+fn secret(reference: &str, at: &str) -> anyhow::Result<String> {
+    let name = reference.strip_prefix("env:").with_context(|| format!("{at}: a secret is named as env:NAME, never written out"))?;
+    match std::env::var(name) {
+        Ok(v) if !v.is_empty() => Ok(v),
+        _ => bail!("{at}: the environment has no {name}, which the file names as the secret"),
+    }
+}
+
+/// `kronborg apply`: makes the changes of the plan, and only those. It never approves anything:
+/// a definition becomes a revision that waits for a reviewer, with the token's holder as its author.
+///
+/// Nothing is changed where the plan lets more through and that was not allowed, where it removes
+/// and that was not allowed, where a secret it needs cannot be read, or where `saved` is a plan
+/// made from other files or from another state of the gateway.
+pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Value>) -> anyhow::Result<Applied> {
+    let (files, has, plan) = drawn(g, dir, allow.prune).await?;
+    let run = plan.files.clone();
+    let refused = |why: String| Ok(Applied { run: run.clone(), done: vec![], refused: Some(why) });
+    if let Some(saved) = saved {
+        if saved["files"] != plan.files.as_str() {
+            return refused("The files are not the ones the saved plan was made from. Make the plan again.".into());
+        }
+        if saved["gateway"] != plan.gateway.as_str() {
+            return refused("The gateway has changed since the saved plan was made. Make the plan again and read it.".into());
+        }
+        if saved["prune"] != plan.prune {
+            return refused("The saved plan was made with another answer to --prune.".into());
+        }
+    }
+    let todo: Vec<&Line> = plan.lines.iter().filter(|l| l.when != When::Note).collect();
+    let wide: Vec<String> = todo.iter().filter(|l| l.widening).map(|l| format!("{} {}: {}", l.object, l.field, l.text)).collect();
+    if !wide.is_empty() && !allow.widening {
+        return refused(format!("These changes let more through, and that needs --allow-widening:\n  {}", wide.join("\n  ")));
+    }
+    // A server or an agent is in use the moment it exists, and a service once a revision is live.
+    let heavy: Vec<&str> = todo
+        .iter()
+        .filter(|l| l.action == "remove")
+        .filter(|l| {
+            l.object.strip_prefix("services/").is_none_or(|slug| has.services.get(slug).is_some_and(|s| !s.definition.reviewed.is_empty()))
+        })
+        .map(|l| l.object.as_str())
+        .collect();
+    if !heavy.is_empty() && !allow.remove {
+        return refused(format!("Removing these needs --allow-remove beside --prune: {}", heavy.join(", ")));
+    }
+    let fields = |object: &str| -> BTreeSet<&str> {
+        todo.iter().filter(|l| l.object == object && l.action == "change").map(|l| l.field.as_str()).collect()
+    };
+    let adds = |object: &str| todo.iter().any(|l| l.object == object && l.action == "add");
+
+    // Every secret that will be sent is read before the first change, so that a missing one stops the run whole.
+    let mut secrets = BTreeMap::new();
+    for (slug, f) in &files.services {
+        let object = format!("services/{slug}");
+        let touched = adds(&object) || ["auth", "identity", "secret"].iter().any(|x| fields(&object).contains(x)) || allow.set_secrets;
+        if touched && !f.secret.is_empty() {
+            secrets.insert(slug.clone(), secret(&f.secret, &object)?);
+        }
+        if adds(&object) && !f.definition.file.is_empty() {
+            let path = dir.join("services").join(&f.definition.file);
+            let spec =
+                std::fs::read_to_string(&path).with_context(|| format!("{object}: cannot read the definition {}", path.display()))?;
+            secrets.insert(format!("{slug} definition"), spec);
+        }
+    }
+    for (slug, f) in &files.servers {
+        if let Some(m) = f.services.iter().find(|m| !files.services.contains_key(&m.service) && !has.services.contains_key(&m.service)) {
+            bail!("servers/{slug}: neither the files nor the gateway have a service `{}`", m.service);
+        }
+    }
+
+    g.run = Some(run.clone());
+    let mut done = vec![];
+    use reqwest::Method;
+    for (slug, f) in &files.agents {
+        let object = format!("agents/{slug}");
+        let body = json!({ "slug": f.slug, "name": f.name, "owner": f.owner, "purpose": f.purpose, "disabled": f.disabled, "daily_quota": f.daily_quota });
+        if adds(&object) {
+            g.send(Method::POST, "/consumers", Some(body)).await.with_context(|| format!("{object}, after: {done:?}"))?;
+            done.push(format!("{object}: added, without a key"));
+        } else if !fields(&object).is_empty() {
+            g.send(Method::PUT, &format!("/consumers/{slug}"), Some(body)).await.with_context(|| format!("{object}, after: {done:?}"))?;
+            done.push(format!("{object}: changed"));
+        }
+    }
+    for (slug, f) in &files.services {
+        let object = format!("services/{slug}");
+        let after = |done: &Vec<String>| format!("{object}, after: {done:?}");
+        let changed = fields(&object);
+        let credential = json!({ "auth": f.auth, "identity": f.identity, "secret": secrets.get(slug).cloned().unwrap_or_default() });
+        if adds(&object) {
+            let mut body = json!({ "slug": f.slug, "name": f.name, "kind": f.kind, "owner": f.owner, "base_url": f.base_url,
+                "source_url": f.definition.url, "spec": secrets.get(&format!("{slug} definition")).cloned().unwrap_or_default(),
+                "auth": f.auth, "secret": secrets.get(slug).cloned().unwrap_or_default(), "settings": f.settings });
+            if let Some(identity) = &f.identity {
+                body["identity"] = identity.clone();
+            }
+            g.send(Method::POST, "/services", Some(body)).await.with_context(|| after(&done))?;
+            done.push(format!("{object}: added. Its first revision waits for a reviewer"));
+            continue;
+        }
+        if changed.iter().any(|x| ["name", "owner", "definition.url"].contains(x) || x.starts_with("settings.")) {
+            let mut body = json!({ "name": f.name, "owner": f.owner, "settings": f.settings });
+            if changed.contains("definition.url") {
+                body["source_url"] = f.definition.url.clone().into();
+            }
+            g.send(Method::PATCH, &format!("/services/{slug}"), Some(body)).await.with_context(|| after(&done))?;
+            done.push(format!("{object}: changed"));
+            if changed.contains("definition.url") {
+                // Read now, so that what is found there waits for a reviewer and is not found by chance later.
+                g.send(Method::POST, &format!("/services/{slug}/check"), None).await.with_context(|| after(&done))?;
+                done.push(format!("{object}: the definition was read from its new address. A difference waits for a reviewer"));
+            }
+        }
+        if changed.contains("base_url") {
+            let body = json!({ "base_url": f.base_url, "note": "kronborg apply" });
+            g.send(Method::POST, &format!("/services/{slug}/revisions"), Some(body)).await.with_context(|| after(&done))?;
+            done.push(format!("{object}: a revision with the new address waits for a reviewer"));
+        }
+        let again = allow.set_secrets && secrets.contains_key(slug);
+        if again || ["auth", "identity", "secret"].iter().any(|x| changed.contains(x)) {
+            let (status, _) =
+                g.send(Method::PUT, &format!("/services/{slug}/credential"), Some(credential)).await.with_context(|| after(&done))?;
+            done.push(match status {
+                202 => format!("{object}: how calls sign in was stored and waits for a second person"),
+                _ => format!("{object}: how calls sign in was stored"),
+            });
+        }
+    }
+    // Servers name services and agents by slug. The gateway knows them by ids, which are read now that all exist.
+    let ids = |list: Value| -> BTreeMap<String, String> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        list.as_array().map(|l| l.iter().map(|x| (text(&x["slug"]), text(&x["id"]))).collect()).unwrap_or_default()
+    };
+    let (service_id, agent_id) = (ids(g.get("/services").await?), ids(g.get("/agents").await?));
+    for (slug, f) in &files.servers {
+        let object = format!("servers/{slug}");
+        if !adds(&object) && fields(&object).is_empty() {
+            continue;
+        }
+        let members: Vec<Value> = f
+            .services
+            .iter()
+            .map(|m| json!({ "service_id": service_id.get(&m.service).unwrap_or(&m.service), "include": m.include, "exclude": m.exclude }))
+            .collect();
+        let access: Vec<Value> = f
+            .access
+            .iter()
+            .map(|r| {
+                let subject = match r.subject.strip_prefix("agent:").and_then(|slug| agent_id.get(slug)) {
+                    Some(id) => format!("agent:{id}"),
+                    None => r.subject.clone(),
+                };
+                json!({ "subject": subject, "max_risk": r.max_risk, "tools": r.tools, "skip_confirmation": r.skip_confirmation })
+            })
+            .collect();
+        let body = json!({ "slug": f.slug, "name": f.name, "instructions": f.instructions, "mode": f.mode, "enabled": f.enabled,
+            "members": members, "prefix_names": f.prefix_names, "access": access, "confirm_at": f.confirm_at, "confirm_by": f.confirm_by,
+            "approval_wait_seconds": f.approval_wait_seconds, "keep_for_undo": f.keep_for_undo, "undo_keep_mib": f.undo_keep_mib,
+            "redact": f.redact, "rate_per_minute": f.rate_per_minute });
+        let (method, path, word) = if adds(&object) {
+            (Method::POST, "/servers".to_string(), "added")
+        } else {
+            (Method::PUT, format!("/servers/{slug}"), "changed")
+        };
+        g.send(method, &path, Some(body)).await.with_context(|| format!("{object}, after: {done:?}"))?;
+        done.push(format!("{object}: {word}"));
+    }
+    for l in todo.iter().filter(|l| l.action == "remove") {
+        let path = match l.object.split_once('/') {
+            Some(("agents", slug)) => format!("/consumers/{slug}"),
+            _ => format!("/{}", l.object),
+        };
+        g.send(Method::DELETE, &path, None).await.with_context(|| format!("{}, after: {done:?}", l.object))?;
+        done.push(format!("{}: removed", l.object));
+    }
+    Ok(Applied { run, done, refused: None })
 }
 
 /// The plan for a pipeline: the lines, and the numbers a script decides by.
 pub fn machine(p: &Plan) -> Value {
     let changes = p.lines.iter().filter(|l| l.when != When::Note).count();
-    json!({ "changes": changes, "widening": p.lines.iter().filter(|l| l.widening).count(), "exit_code": p.exit_code(), "lines": p.lines })
+    json!({ "changes": changes, "widening": p.lines.iter().filter(|l| l.widening).count(), "exit_code": p.exit_code(), "lines": p.lines,
+            "files": p.files, "gateway": p.gateway, "prune": p.prune })
 }

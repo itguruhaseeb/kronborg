@@ -73,6 +73,34 @@ enum Command {
         /// Print the plan as JSON, for a pipeline.
         #[arg(long)]
         json: bool,
+        /// Plan to remove what the gateway has and the files do not.
+        #[arg(long)]
+        prune: bool,
+        /// Save the plan to this file, for `kronborg apply --plan`.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Make the changes that `kronborg plan` shows, through the gateway's API. Never approves anything:
+    /// a definition becomes a revision that waits for a reviewer. Exits 0 when done, 3 when refused
+    /// because a change lets more through or removes and that was not allowed, 1 on an error.
+    Apply {
+        #[command(flatten)]
+        files: Files,
+        /// Allow changes that let more through: a wider rule, less asking, a higher limit.
+        #[arg(long)]
+        allow_widening: bool,
+        /// Remove what the gateway has and the files do not.
+        #[arg(long)]
+        prune: bool,
+        /// With --prune: also remove servers, agents, and services with a live revision.
+        #[arg(long)]
+        allow_remove: bool,
+        /// Store every secret the files name again, also where nothing else changed.
+        #[arg(long)]
+        set_secrets: bool,
+        /// Apply only if the files and the gateway are as they were when this plan was saved.
+        #[arg(long)]
+        plan: Option<PathBuf>,
     },
     /// Look at the settings a gateway would start with, and say what to change. Takes the settings of `serve`.
     /// Changes nothing and prints no secret. Exits 1 when it finds a problem.
@@ -113,14 +141,38 @@ async fn main() -> anyhow::Result<()> {
             println!("Wrote {} files to {}.", written.len(), f.dir.display());
             Ok(())
         }
-        Command::Plan { files: f, json } => {
-            let plan = kronborg::files::plan_for(&kronborg::files::Gateway::new(&f.url, &f.token), &f.dir).await?;
+        Command::Plan { files: f, json, prune, out } => {
+            let plan = kronborg::files::plan_for(&kronborg::files::Gateway::new(&f.url, &f.token), &f.dir, prune).await?;
+            let machine = serde_json::to_string_pretty(&kronborg::files::machine(&plan))?;
+            if let Some(out) = out {
+                std::fs::write(&out, &machine).with_context(|| format!("cannot write {}", out.display()))?;
+            }
             if json {
-                println!("{}", serde_json::to_string_pretty(&kronborg::files::machine(&plan))?);
+                println!("{machine}");
             } else {
                 print!("{}", plan.text());
             }
             std::process::exit(plan.exit_code());
+        }
+        Command::Apply { files: f, allow_widening, prune, allow_remove, set_secrets, plan } => {
+            let saved: Option<serde_json::Value> = match plan {
+                Some(p) => {
+                    Some(serde_json::from_str(&std::fs::read_to_string(&p).with_context(|| format!("cannot read {}", p.display()))?)?)
+                }
+                None => None,
+            };
+            let allow = kronborg::files::Allow { widening: allow_widening, prune, remove: allow_remove, set_secrets };
+            let mut at = kronborg::files::Gateway::new(&f.url, &f.token);
+            let did = kronborg::files::apply(&mut at, &f.dir, allow, saved.as_ref()).await?;
+            if let Some(why) = &did.refused {
+                eprintln!("Nothing was changed. {why}");
+                std::process::exit(3);
+            }
+            for line in &did.done {
+                println!("{line}");
+            }
+            println!("{} done. The audit log names this run as {}.", did.done.len(), did.run);
+            Ok(())
         }
         Command::Doctor(o) => {
             let report = kronborg::doctor::run(&o).await;
