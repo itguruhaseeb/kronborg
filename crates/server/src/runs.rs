@@ -245,6 +245,15 @@ impl Sums {
     }
 }
 
+/// A run as the list sees it: its first and last call among those read, its numbers, and the place
+/// of its newest call there.
+struct Seen {
+    first: String,
+    last: String,
+    sums: Sums,
+    place: usize,
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     #[serde(default)]
@@ -262,17 +271,20 @@ async fn list(State(app): State<App>, op: Operator, Query(q): Query<ListQuery>) 
     let rows = app.db.recent_calls(at, chain, seq, WINDOW).await?;
     // Keyed by caller and run, so the same name from two agents is two runs.
     // With each run the place of its newest call among those read: two runs can end in one millisecond.
-    let mut runs: BTreeMap<(String, &'static str, String), (String, String, Sums, usize)> = BTreeMap::new();
+    let mut runs: BTreeMap<(String, &'static str, String), Seen> = BTreeMap::new();
     let mut outside: BTreeMap<String, (i64, String)> = BTreeMap::new();
     for (place, r) in rows.iter().enumerate() {
         match run_of(&r.detail) {
             Some((by, id)) => {
-                let e = runs
-                    .entry((r.actor.clone(), by, id.to_string()))
-                    .or_insert_with(|| (r.at.clone(), r.at.clone(), Sums::default(), place));
+                let e = runs.entry((r.actor.clone(), by, id.to_string())).or_insert_with(|| Seen {
+                    first: r.at.clone(),
+                    last: r.at.clone(),
+                    sums: Sums::default(),
+                    place,
+                });
                 // Newest first, so every later record is an earlier one.
-                e.0 = r.at.clone();
-                e.2.add(r);
+                e.first = r.at.clone();
+                e.sums.add(r);
             }
             None => {
                 let e = outside.entry(r.actor.clone()).or_insert_with(|| (0, r.at.clone()));
@@ -287,15 +299,15 @@ async fn list(State(app): State<App>, op: Operator, Query(q): Query<ListQuery>) 
             let key =
                 (d.detail["caller"].as_str().unwrap_or_default().to_string(), by, d.detail[by].as_str().unwrap_or_default().to_string());
             if let Some(e) = runs.get_mut(&key) {
-                e.2.add(&d);
+                e.sums.add(&d);
             }
         }
     }
     let mut runs: Vec<_> = runs.into_iter().collect();
-    runs.sort_by_key(|(_, (_, _, _, place))| *place);
+    runs.sort_by_key(|(_, seen)| seen.place);
     let out: Vec<Value> = runs
         .into_iter()
-        .map(|((caller, by, id), (first, last, sums, _))| json!({ "caller": caller, "by": by, "id": id, "first": first, "last": last, "totals": sums.json() }))
+        .map(|((caller, by, id), seen)| json!({ "caller": caller, "by": by, "id": id, "first": seen.first, "last": seen.last, "totals": seen.sums.json() }))
         .collect();
     let outside: Vec<Value> =
         outside.into_iter().map(|(caller, (calls, last))| json!({ "caller": caller, "calls": calls, "last": last })).collect();
