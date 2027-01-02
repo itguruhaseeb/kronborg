@@ -276,10 +276,10 @@ What to know:
 
 ## Limits
 
-- **Per server:** calls per minute for each caller, in fixed one-minute windows.
+- **Per server:** calls per minute for each caller. The limit holds for any 60 seconds, not for each minute of the clock, so a caller cannot spend one allowance at the end of a minute and another at the start of the next. Time is counted in whole seconds. Only calls that were let through count, and a refused caller is told in how many seconds a call fits again.
 - **Per agent:** calls per UTC day, across all servers.
 
-With PostgreSQL, replicas share both counts. If the database is unreachable, each replica counts calls per minute by itself, and calls that depend on a daily quota are refused.
+With PostgreSQL, replicas share both counts, and the time a call is counted at is the database's, so replicas whose clocks differ count as one. If the database is unreachable, each replica counts calls per minute by itself and starts from nothing: for that time a caller can have one allowance from each replica, also a caller that had just used its own. Calls that depend on a daily quota are refused.
 
 ## Pause and stop
 
@@ -318,7 +318,7 @@ Nothing pauses an agent by itself yet. These are controls for a person.
 
 ## Masking
 
-Each server chooses which kinds of data are masked in responses: **credentials**, **payment and bank details**, **personal details**. The first two are on by default. Masking looks at field names and at known formats such as card numbers, API keys and email addresses. It covers everything a model reads from a result: text, structured content, the names of fields where a name is itself data, links and embedded resources, and the text of an error that quotes the upstream. A card number is also found where it is a bare number and not text, however the number is written, and text that is itself JSON is masked field by field wherever it stands. In an image or a sound, only the encoded bytes are left as they are. Two things it does not find: a card number written with an exponent, such as `4.111111111111111e15`, in the middle of ordinary prose, and a field name such as `password` in text that is JSON only in part, for example JSON after a prefix or several JSON documents line by line. Known formats are still found in such text. Masking is not a substitute for an API that returns less.
+Each server chooses which kinds of data are masked in responses: **credentials**, **payment and bank details**, **personal details**. The first two are on by default. Masking looks at field names and at known formats such as card numbers, API keys and email addresses. It covers everything a model reads from a result: text, structured content, the names of fields where a name is itself data, links and embedded resources, and the text of an error that quotes the upstream. A card number is also found where it is a bare number and not text, however the number is written, and text that is itself JSON is masked field by field wherever it stands. In an image or a sound, only the encoded bytes are left as they are. Two things it does not find: a card number written with an exponent, such as `4.111111111111111e15`, in the middle of ordinary prose, and a field name such as `password` in text that is JSON only in part, for example JSON after a prefix or several JSON documents line by line. Known formats are still found in such text. One thing it leaves on purpose: digits inside a UUID, such as the id of a user or of a record, are not read as a card number, because about one UUID in ten thousand has digits that pass a card number's check digit by chance. Masking is not a substitute for an API that returns less.
 
 ## Audit log
 

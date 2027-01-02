@@ -7,6 +7,9 @@ use serde::de::DeserializeOwned;
 use sqlx::any::{AnyPoolOptions, AnyRow};
 use sqlx::{AnyPool, AssertSqlSafe, Row};
 
+/// The length in seconds of the window a rate limit looks at.
+pub const WINDOW: i64 = 60;
+
 /// One change of a service's credential.
 pub struct CredentialWrite<'a> {
     /// The host that the secret is bound to and the sealed secret. `None` removes the credential.
@@ -731,6 +734,52 @@ impl Db {
         Ok(row.try_get(0)?)
     }
 
+    /// Adds one to the counter of this second, unless the 60 seconds that end with it already
+    /// hold `limit`. Says whether it was added, and which second it took as now.
+    ///
+    /// On PostgreSQL the second is the database's, not the replica's, and the count is made
+    /// under a lock for this name. Replicas whose clocks differ would otherwise write into
+    /// different seconds, and a statement does not see what another has not committed yet, so
+    /// each would take the last place. The lock is held until the count is committed, and the
+    /// statement after it starts with everything the holder before it wrote.
+    pub async fn count_within(&self, name: &str, now: i64, limit: i64) -> anyhow::Result<(bool, i64)> {
+        const ADD: &str = "INSERT INTO counters (name, bucket, n) \
+             SELECT $1, $2, 1 WHERE \
+               (SELECT COALESCE(SUM(p.n), 0) FROM counters p WHERE p.name = $1 AND p.bucket > $3 AND p.bucket < $2) < $4 \
+             ON CONFLICT (name, bucket) DO UPDATE SET n = counters.n + 1 WHERE counters.n + \
+               (SELECT COALESCE(SUM(p.n), 0) FROM counters p WHERE p.name = $1 AND p.bucket > $3 AND p.bucket < $2) < $4 \
+             RETURNING n";
+        if self.sqlite {
+            // One process writes at a time, and it has one clock.
+            let row = sqlx::query(ADD).bind(name).bind(now).bind(now - WINDOW).bind(limit).fetch_optional(&self.pool).await?;
+            return Ok((row.is_some(), now));
+        }
+        let mut tx = self.pool.begin().await?;
+        // The lock first and the clock after it: a wait for the lock must not make the second old.
+        let now: i64 = sqlx::query(
+            "SELECT CAST(floor(extract(epoch FROM clock_timestamp())) AS BIGINT) \
+             FROM (SELECT pg_advisory_xact_lock(4120340, hashtext($1)) OFFSET 0) held",
+        )
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?
+        .try_get(0)?;
+        let row = sqlx::query(ADD).bind(name).bind(now).bind(now - WINDOW).bind(limit).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok((row.is_some(), now))
+    }
+
+    /// What was counted in the 60 seconds that end with `now`, oldest first.
+    pub async fn counted_within(&self, name: &str, now: i64) -> anyhow::Result<Vec<(i64, i64)>> {
+        let rows = sqlx::query("SELECT bucket, n FROM counters WHERE name = $1 AND bucket > $2 AND bucket <= $3 ORDER BY bucket")
+            .bind(name)
+            .bind(now - WINDOW)
+            .bind(now)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).collect()
+    }
+
     /// Records a one-time token. False if it was already used.
     pub async fn redeem(&self, nonce: &str, expires_at: i64) -> anyhow::Result<bool> {
         let r = sqlx::query("INSERT INTO redeemed (nonce, expires_at) VALUES ($1, $2) ON CONFLICT (nonce) DO NOTHING")
@@ -743,7 +792,10 @@ impl Db {
 
     pub async fn sweep(&self, now: i64) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM redeemed WHERE expires_at < $1").bind(now).execute(&self.pool).await?;
-        // Minute buckets are named "m:..." and day buckets "d:...".
+        // Buckets of one second are named "s:...", day buckets "d:...". Minute buckets, "m:...",
+        // are written by 0.2 and older, which may still run beside this version. The seconds are
+        // the database's and `now` is this replica's, so what is deleted is well out of any window.
+        sqlx::query("DELETE FROM counters WHERE name LIKE 's:%' AND bucket < $1").bind(now - 10 * WINDOW).execute(&self.pool).await?;
         sqlx::query("DELETE FROM counters WHERE name LIKE 'm:%' AND bucket < $1").bind(now / 60 - 5).execute(&self.pool).await?;
         sqlx::query("DELETE FROM counters WHERE name LIKE 'd:%' AND bucket < $1").bind(now / 86_400 - 40).execute(&self.pool).await?;
         Ok(())

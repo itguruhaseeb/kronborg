@@ -349,8 +349,8 @@ def main():
           and there["_meta"][DIGEST] != listed[T("cancelOrder")]["_meta"][DIGEST], str(there.get("_meta")))
     answers = [Client(limited, reader).call(T("getOrder"), {"id": 1001})[0] for _ in range(8)]
     refused = sum("Rate limit" in text(r) for r in answers if r)
-    # Five of eight, or two if a minute boundary passes during the loop and three more are allowed.
-    check("a server limited to three calls a minute refuses the rest", refused in (5, 2), f"{refused} of 8 refused")
+    # Five of eight, also when a minute of the clock turns during the loop: the limit looks at the last 60 seconds.
+    check("a server limited to three calls a minute refuses the rest", refused == 5, f"{refused} of 8 refused")
     finder = Client(search, bot)
     two = finder.tools()
     result, error = finder.call("search_tools", {"query": "refund a customer's card"})
