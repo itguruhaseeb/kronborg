@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
 import { type Agent, ApiError, type Me, type Pause, type PauseRow, type Role, type StopState, api } from "./api";
-import { Badge, Confirm, Empty, Field, Modal, Page, Panel, Problem, Secret, num, slugify, useAction, useApi, when, named } from "./ui";
+import { Badge, Confirm, Empty, Field, Modal, Page, Panel, Problem, Secret, num, slugify, useAction, useApi, when, named, labelled } from "./ui";
 
 /** Whether this operator may do what the role allows. An administrator may do everything. */
 export const may = (me: Me, role: Role) => me.roles.includes("admin") || me.roles.includes(role);
@@ -396,7 +396,7 @@ function People({ me }: { me: Me }) {
             {people.map((p) => (
               <tr key={p.subject}>
                 <td>
-                  <span className="mono">{named(p.subject, person(p.subject, me.issuers).name)}</span>
+                  <span className="mono">{labelled(p.subject, person(p.subject, me.issuers).name)}</span>
                   {person(p.subject, me.issuers).issuer && <small>signs in at {person(p.subject, me.issuers).issuer.replace(/^https?:\/\//, "")}</small>}
                 </td>
                 <td>{who(p.by)}</td>
