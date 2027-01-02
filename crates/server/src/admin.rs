@@ -1228,14 +1228,15 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     let connects_otherwise = crate::connections::settings(s.identity.as_ref()).is_some() && json!(s.identity) != json!(identity);
     let leaving = if connects_otherwise { Some(crate::connections::leaving(&app, &s).await) } else { None };
     let live = revisions.iter().any(|r| r.status == Status::Live);
-    // People type their password where this setting sends them. So another sign-in setting is
-    // not for one person to put under tools that are in use: with two-person review it waits for
-    // a second person, whoever stores it. A new client secret alone is no other setting.
-    let signs_in_otherwise = crate::connections::settings(identity.as_ref()).is_some() && json!(s.identity) != json!(identity);
+    // People type their password where a sign-in setting sends them, and every caller's own
+    // sign-in token goes where a token exchange setting says. So another setting of either kind
+    // is not for one person to put under tools that are in use: with two-person review it waits
+    // for a second person, whoever stores it. A new client secret alone is no other setting.
+    let callers_otherwise = identity.is_some() && json!(s.identity) != json!(identity);
     let admin = op.has(Role::Admin);
     // Asked again in the transaction that writes, so that an approval at the same moment cannot
     // slip between this question and the change.
-    let unless_live = app.config.two_person_review && (!admin || signs_in_otherwise);
+    let unless_live = app.config.two_person_review && (!admin || callers_otherwise);
     // A change that waited was about the setting as it was. It goes where this one replaces that.
     let waiting = if json!(s.identity) != json!(identity) { Waiting::Goes } else { Waiting::Stays };
     let changed = if unless_live && live {
@@ -1246,8 +1247,8 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         let secret = keeps_secret.then_some((address.as_str(), b.secret.as_str()));
         write_credential(&app, &op, &s.id, &b.auth, identity.as_ref(), secret, (unless_live, waiting)).await?
     };
-    if !changed && admin && signs_in_otherwise {
-        let identity = identity.expect("a sign-in setting");
+    if !changed && admin && callers_otherwise {
+        let identity = identity.expect("a setting for each caller's own identity");
         return propose_sign_in(&app, &op, &s, identity, &address, &b.secret).await;
     }
     if !changed {
@@ -1286,8 +1287,9 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         detail["identity"] = json!(identity);
         detail["identity_before"] = json!(s.identity);
     }
-    // Without two-person review one person alone changed where people sign in under tools that are in use.
-    if live && signs_in_otherwise {
+    // Without two-person review one person alone changed where people sign in, or where callers'
+    // tokens go, under tools that are in use.
+    if live && callers_otherwise {
         detail["decided_by_one_person"] = json!(true);
     }
     // On a live service nobody reviews this change, so the record of the change is where it is said.
@@ -1317,11 +1319,13 @@ async fn forget_moved(
     Ok(())
 }
 
-/// Stores another sign-in setting beside the one a service has, for a second person to decide.
+/// Stores another setting for each caller's own identity beside the one a service has, for a
+/// second person to decide: where people sign in, or where callers' tokens are exchanged.
 ///
-/// Nothing of it is in effect: the service keeps its setting and its client secret, so the
-/// accounts that people connected go on and are renewed where they were. Nobody new is signed in
-/// meanwhile, at the old address or the new one. A change that waited already is replaced.
+/// Nothing of it is in effect: the service keeps its setting and its secret, so calls go out as
+/// they did. The accounts that people connected go on and are renewed where they were, and no
+/// caller's token is sent to an address that waits. Nobody new is signed in meanwhile, at the
+/// old address or the new one. A change that waited already is replaced.
 async fn propose_sign_in(app: &App, op: &Operator, s: &Service, identity: UpstreamIdentity, address: &str, secret: &str) -> Api<Response> {
     let (bound, sealed) = sealed_for(app, &s.id, address, secret)?;
     let at = now();
@@ -1358,8 +1362,9 @@ const NO_SUCH_CHANGE: &str = "There is no such change of the sign-in setting to 
 
 /// A second person puts a waiting change of the sign-in setting in effect.
 ///
-/// From then on people sign in where it says. The accounts that were connected under the setting
-/// before end, as with every change of it, and each person connects again.
+/// From then on people sign in where it says, or callers' tokens are exchanged where it says. The
+/// accounts that were connected under the setting before end, as with every change of it, and
+/// each person connects again.
 async fn approve_sign_in(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<DecideSignIn>) -> Api {
     need(&op, Role::Reviewer)?;
     let s = find_service(&app, &id).await?;
@@ -1369,9 +1374,14 @@ async fn approve_sign_in(State(app): State<App>, op: Operator, Path(id): Path<St
     if app.config.two_person_review && crate::auth::same_person(&c.by, &op.label) {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
-            "Two-person review is on, so someone other than the person who stored this change has to approve it. \
-             People type their password at the address it names."
-                .into(),
+            format!(
+                "Two-person review is on, so someone other than the person who stored this change has to approve it. {}",
+                if c.identity.mode() == "token_exchange" {
+                    "Every caller's sign-in token is sent to the address it names."
+                } else {
+                    "People type their password at the address it names."
+                }
+            ),
         ));
     }
     // Read while the setting that the accounts were connected under is still stored.

@@ -261,9 +261,11 @@ pub struct SignInMoved {
     pub kept_by: Option<String>,
 }
 
-/// Another sign-in setting for a service with a live revision, stored by one person and not in
-/// effect. People type their password at the address it names, so with two-person review a second
-/// person looks at it first. Until then the service keeps the setting and the client secret it has.
+/// Another setting for each caller's own identity, for a service with a live revision, stored by
+/// one person and not in effect. People type their password at the address a sign-in setting
+/// names, and every caller's sign-in token goes to the address a token exchange setting names, so
+/// with two-person review a second person looks at it first. Until then the service keeps the
+/// setting and the secret it has.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignInChange {
     /// The setting as it would be.
