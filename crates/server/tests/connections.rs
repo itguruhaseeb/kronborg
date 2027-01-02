@@ -516,6 +516,19 @@ async fn connection_rows(g: &Gateway) -> Vec<Value> {
 }
 
 /// The records of one action, newest first.
+/// The records of tokens handed back, once there are as many as expected. After a service is
+/// changed or deleted the gateway hands back after it has answered.
+async fn handed_back(g: &Gateway, expected: usize) -> Vec<Value> {
+    for _ in 0..100 {
+        let handed = records_of(g, "connection.revoke").await;
+        if handed.len() >= expected {
+            return handed;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("fewer than {expected} connections were handed back: {:?}", records_of(g, "connection.revoke").await);
+}
+
 async fn records_of(g: &Gateway, action: &str) -> Vec<Value> {
     g.audit("limit=1000").await.into_iter().filter(|r| r["action"] == action).collect()
 }
@@ -1392,8 +1405,51 @@ async fn the_setting_is_checked() {
         (Some("operator:bootstrap"), Some("the way this service connects accounts was changed")),
         "{ended:?}"
     );
-    assert!(l.revoked().is_empty(), "tokens were handed back with settings they were not made with");
     assert!(needs_connection(&g.call(&alice, "ledger_balance", json!({})).await));
+    // Her tokens go back to the API, as the client they were given to: the gateway read them before the change.
+    let handed = handed_back(&g, 1).await;
+    assert_eq!(handed[0]["outcome"], "ok", "{handed:?}");
+    assert_eq!(l.revoked().len(), 2, "{:?}", l.revoked());
+    assert!(l.knows.lock().unwrap().access.is_empty(), "the API still takes a token of a connection that ended");
+}
+
+/// A service that is deleted takes its connections with it, and the API gets the tokens back:
+/// afterwards the gateway has neither the service's client secret nor the tokens to do that with.
+#[tokio::test]
+async fn deleting_a_service_ends_its_connections_and_hands_the_tokens_back() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _) = ready(&g, &l, json!({})).await;
+    connected(&g, &c, &l, "alice", "a-100").await;
+    connected(&g, &c, &l, "bob", "b-200").await;
+    assert_eq!(l.knows.lock().unwrap().access.len(), 2);
+
+    // While a server still uses it, it is not deleted and nothing ends.
+    let r = g.api("DELETE", &format!("/services/{svc}"), Value::Null).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(connection_rows(&g).await.len(), 2);
+    assert!(l.revoked().is_empty());
+
+    let servers = g.api("GET", "/servers", Value::Null).await.ok();
+    for server in servers.as_array().unwrap() {
+        g.api("DELETE", &format!("/servers/{}", server["id"].as_str().unwrap()), Value::Null).await.ok();
+    }
+    let r = g.api("DELETE", &format!("/services/{svc}"), Value::Null).await;
+    assert_eq!(r.status, 204, "{}", r.body);
+    assert!(connection_rows(&g).await.is_empty());
+    let ended = records_of(&g, "connection.end").await;
+    assert_eq!(ended.len(), 2, "{ended:?}");
+    assert!(
+        ended
+            .iter()
+            .all(|e| e["actor"] == "operator:bootstrap" && e["target"] == "ledger" && e["detail"]["reason"] == "the service was deleted"),
+        "{ended:?}"
+    );
+    let handed = handed_back(&g, 2).await;
+    assert!(handed.iter().all(|h| h["outcome"] == "ok" && h["target"] == "ledger"), "{handed:?}");
+    assert_eq!(l.revoked().len(), 4, "two refresh tokens and two access tokens: {:?}", l.revoked());
+    let k = l.knows.lock().unwrap();
+    assert!(k.access.is_empty() && k.refresh.is_empty(), "the API still takes a token of a connection that ended");
 }
 
 #[tokio::test]

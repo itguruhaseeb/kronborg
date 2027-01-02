@@ -368,24 +368,82 @@ pub async fn refused_by_api(app: &App, used: &Connected) {
 
 // ---------- Ending ----------
 
+/// What it takes to hand one connection's tokens back to the API's authorization server: the
+/// server as the gateway is its client, and the tokens in clear. It is in memory only, between
+/// reading a connection and handing it back.
+struct Held {
+    provider: Provider,
+    tokens: Vec<String>,
+}
+
+/// Reads what it takes to hand a connection back, with the settings and the secret that are
+/// stored now. `None` where the service names no address for that.
+async fn held(app: &App, svc: &Service, row: &ConnectionRow) -> Option<Result<Held, String>> {
+    let set = settings(svc.identity.as_ref()).filter(|set| !set.revocation_url.is_empty())?;
+    let Some((secret, bound)) = crate::registry::stored_secret(app, &svc.id).await.ok().flatten() else {
+        return Some(Err("the service's client secret could not be read, so the tokens were not handed back".into()));
+    };
+    let ctx = context(&svc.id, &bound, set.token_url, &row.owner);
+    let mut tokens = vec![];
+    // The refresh token first: most servers end the whole grant with it.
+    for sealed in [&row.refresh, &row.access] {
+        if sealed.is_empty() {
+            continue;
+        }
+        match app.keys.open(&ctx, sealed) {
+            Ok(token) => tokens.push(String::from_utf8_lossy(&token).into_owned()),
+            Err(_) => return Some(Err("the tokens were stored for another address, so they were not handed back".into())),
+        }
+    }
+    Some(Ok(Held { provider: set.provider(&secret), tokens }))
+}
+
+/// Hands tokens back to the API's authorization server (RFC 7009).
+async fn hand_back(app: &App, held: &Held) -> Result<(), String> {
+    for token in &held.tokens {
+        codeflow::revoke(&app.egress, &held.provider, token).await.map_err(|e| e.to_string())?;
+    }
+    if held.tokens.is_empty() { Err("there was no token to hand back".into()) } else { Ok(()) }
+}
+
+/// Hands the tokens of a connection that was replaced back, with the settings that are stored now.
+async fn revoke(app: &App, svc: &Service, row: &ConnectionRow) -> Result<(), String> {
+    match held(app, svc, row).await {
+        Some(Ok(held)) => hand_back(app, &held).await,
+        Some(Err(e)) => Err(e),
+        None => Err("the service names no address to hand tokens back to".into()),
+    }
+}
+
 /// Ends a connection. Its tokens leave the database together with the record of why, and after
 /// that they are handed back to the API's authorization server where the service names an address
 /// for that. `true` for the one caller that ended it.
 pub async fn end(app: &App, row: &ConnectionRow, by: &str, why: &str) -> bool {
-    end_with(app, row, by, why, true).await
+    let service = app.db.get::<Service>(Table::Services, &row.service).await.ok().flatten();
+    let back = match &service {
+        Some(svc) => held(app, svc, row).await,
+        None => None,
+    };
+    let slug = service.as_ref().map_or(row.service.as_str(), |s| s.slug.as_str());
+    if !remove(app, row, by, why, slug).await {
+        return false;
+    }
+    if let Some(back) = back {
+        returned(app, row, by, slug, back).await;
+    }
+    true
 }
 
-async fn end_with(app: &App, row: &ConnectionRow, by: &str, why: &str, hand_back: bool) -> bool {
-    let service = app.db.get::<Service>(Table::Services, &row.service).await.ok().flatten();
-    let slug = service.as_ref().map_or(row.service.as_str(), |s| s.slug.as_str()).to_string();
-    let owner = shown(app, &row.owner);
+/// Takes a connection out of the database together with the record of why. `false` where another
+/// request ended it first, or where the record could not be written: then it stays.
+async fn remove(app: &App, row: &ConnectionRow, by: &str, why: &str, slug: &str) -> bool {
     let ended = Event {
         kind: "admin",
         actor: by.into(),
         action: "connection.end".into(),
-        target: slug.clone(),
+        target: slug.into(),
         outcome: "ok".into(),
-        detail: json!({ "connection": row.id, "owner": owner, "made_by": row.made_by, "reason": why }),
+        detail: json!({ "connection": row.id, "owner": shown(app, &row.owner), "made_by": row.made_by, "reason": why }),
     };
     let Ok(slot) = app.audit.reserve().await else {
         tracing::error!("the audit log takes no record, so a connection was not ended");
@@ -393,53 +451,77 @@ async fn end_with(app: &App, row: &ConnectionRow, by: &str, why: &str, hand_back
     };
     let stored = slot.fill_with(ended, Together::ConnectionEnd { id: row.id.clone() });
     match tokio::time::timeout(Duration::from_secs(10), stored).await {
-        Ok(Ok(Stored::Yes)) => {}
-        Ok(Ok(Stored::NoLonger)) => return false,
+        Ok(Ok(Stored::Yes)) => true,
+        Ok(Ok(Stored::NoLonger)) => false,
         _ => {
             tracing::error!("cannot store the end of a connection with its audit record");
-            return false;
+            false
         }
     }
-    // Handed back after it is gone here: whatever the authorization server answers, the gateway no longer has it.
-    let revocable = service.as_ref().and_then(|s| settings(s.identity.as_ref()).filter(|set| !set.revocation_url.is_empty()).map(|_| s));
-    if let Some(svc) = revocable.filter(|_| hand_back) {
-        let outcome = revoke(app, svc, row).await;
-        let e = Event {
-            kind: "admin",
-            actor: by.into(),
-            action: "connection.revoke".into(),
-            target: slug,
-            outcome: if outcome.is_ok() { "ok" } else { "failed" }.into(),
-            detail: json!({ "connection": row.id, "owner": owner, "reason": outcome.err() }),
-        };
-        if let Err(e) = app.audit.record(e).await {
-            tracing::error!(error = %e, "cannot write the audit record of a revocation");
-        }
-    }
-    true
 }
 
-/// Hands a connection's tokens back to the API's authorization server (RFC 7009). The refresh
-/// token first: most servers end the whole grant with it.
-async fn revoke(app: &App, svc: &Service, row: &ConnectionRow) -> Result<(), String> {
-    let set = settings(svc.identity.as_ref()).ok_or("the service no longer connects accounts")?;
-    let (secret, bound) = crate::registry::stored_secret(app, &svc.id)
-        .await
-        .ok()
-        .flatten()
-        .ok_or("the service's client secret could not be read, so the tokens were not handed back")?;
-    let ctx = context(&svc.id, &bound, set.token_url, &row.owner);
-    let p = set.provider(&secret);
-    let mut handed = 0;
-    for sealed in [&row.refresh, &row.access] {
-        if sealed.is_empty() {
-            continue;
-        }
-        let token = app.keys.open(&ctx, sealed).map_err(|_| "the tokens were stored for another address, so they were not handed back")?;
-        codeflow::revoke(&app.egress, &p, &String::from_utf8_lossy(&token)).await.map_err(|e| e.to_string())?;
-        handed += 1;
+/// Hands an ended connection's tokens back and records whether the API took them. This comes
+/// after the connection is gone here: whatever the authorization server answers, the gateway no
+/// longer has the tokens.
+async fn returned(app: &App, row: &ConnectionRow, by: &str, slug: &str, back: Result<Held, String>) {
+    let outcome = match back {
+        Ok(held) => hand_back(app, &held).await,
+        Err(e) => Err(e),
+    };
+    let e = Event {
+        kind: "admin",
+        actor: by.into(),
+        action: "connection.revoke".into(),
+        target: slug.into(),
+        outcome: if outcome.is_ok() { "ok" } else { "failed" }.into(),
+        detail: json!({ "connection": row.id, "owner": shown(app, &row.owner), "reason": outcome.err() }),
+    };
+    if let Err(e) = app.audit.record(e).await {
+        tracing::error!(error = %e, "cannot write the audit record of a revocation");
     }
-    if handed == 0 { Err("there was no token to hand back".into()) } else { Ok(()) }
+}
+
+/// A service's connections, each with what it takes to hand it back, read while the settings and
+/// the secret they were made with are still stored. Whoever is about to replace those settings or
+/// delete the service reads this first and ends the connections with it afterwards: by then the
+/// gateway could no longer open the tokens, and the API would keep honouring them.
+pub struct Leaving {
+    slug: String,
+    rows: Vec<(ConnectionRow, Option<Result<Held, String>>)>,
+}
+
+pub async fn leaving(app: &App, svc: &Service) -> Leaving {
+    let mut rows = vec![];
+    for row in app.db.connections(Some(&svc.id)).await.unwrap_or_default() {
+        let back = held(app, svc, &row).await;
+        rows.push((row, back));
+    }
+    Leaving { slug: svc.slug.clone(), rows }
+}
+
+impl Leaving {
+    /// Ends every connection that was read, now that the change is made. They leave the database
+    /// before this returns. Handing the tokens back goes on after it, one connection after the
+    /// other, so that a service with many connections does not hold the request that changed it.
+    pub async fn end(self, app: &App, by: &str, why: &str) {
+        let mut hand = vec![];
+        for (row, back) in self.rows {
+            if remove(app, &row, by, why, &self.slug).await
+                && let Some(back) = back
+            {
+                hand.push((row, back));
+            }
+        }
+        if hand.is_empty() {
+            return;
+        }
+        let (app, by, slug) = (app.clone(), by.to_string(), self.slug);
+        tokio::spawn(async move {
+            for (row, back) in hand {
+                returned(&app, &row, &by, &slug, back).await;
+            }
+        });
+    }
 }
 
 /// Ends what nobody uses any more: connections that were not used for the number of days the
@@ -464,12 +546,15 @@ pub async fn sweep(app: &App) {
     }
 }
 
-/// Ends every connection at one service, when the way it signs people in has changed. They are
-/// not handed back: the settings they were made with are the ones that were just replaced.
+/// Ends every connection at one service without handing anything back: for those that were made
+/// in the moment between reading a service's connections (`leaving`) and the change to it. The
+/// settings they were made with are the ones that were just replaced.
 pub async fn end_all(app: &App, service_id: &str, by: &str, why: &str) {
     let Ok(rows) = app.db.connections(Some(service_id)).await else { return };
+    let service = app.db.get::<Service>(Table::Services, service_id).await.ok().flatten();
+    let slug = service.as_ref().map_or(service_id, |s| s.slug.as_str());
     for row in rows {
-        end_with(app, &row, by, why, false).await;
+        remove(app, &row, by, why, slug).await;
     }
 }
 

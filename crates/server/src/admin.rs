@@ -906,6 +906,11 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     }
     let before = app.db.secret_stored(&s.id).await?;
     let replaces = s.auth != UpstreamAuth::None || before.is_some();
+    // Accounts that people connected under settings that are about to be replaced were given to
+    // another client or for other access. They end with the change. What it takes to hand their
+    // tokens back to the API is read now, while the settings they were made with are still stored.
+    let connects_otherwise = crate::connections::settings(s.identity.as_ref()).is_some() && json!(s.identity) != json!(identity);
+    let leaving = if connects_otherwise { Some(crate::connections::leaving(&app, &s).await) } else { None };
     let live = revisions.iter().any(|r| r.status == Status::Live);
     // Asked again in the transaction that writes, so that an approval at the same moment cannot
     // slip between this question and the change.
@@ -939,10 +944,12 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     s.auth = b.auth;
     // The change told the other replicas already. This one loads it before it answers.
     app.refresh().await?;
-    // Accounts that people connected under the settings that were just replaced were given to
-    // another client or for other access. They end here, and everybody connects again.
-    if crate::connections::settings(s.identity.as_ref()).is_some() && json!(s.identity) != json!(identity) {
-        crate::connections::end_all(&app, &s.id, &op.label, "the way this service connects accounts was changed").await;
+    // The connections that were read before the change end here, and everybody connects again.
+    if let Some(leaving) = leaving {
+        const WHY: &str = "the way this service connects accounts was changed";
+        leaving.end(&app, &op.label, WHY).await;
+        // One that was made in the moment between goes too. Its tokens cannot be opened any more.
+        crate::connections::end_all(&app, &s.id, &op.label, WHY).await;
     }
     // The secret itself is never logged.
     let was = before.map(|(o, _)| o);
@@ -1006,8 +1013,12 @@ async fn delete_service(State(app): State<App>, op: Operator, Path(id): Path<Str
     if !users.is_empty() {
         return Err(conflict(format!("Still used by: {}. Remove it from those servers first.", users.join(", "))));
     }
+    // The accounts that people connected at this service end with it. What it takes to hand their
+    // tokens back to the API is read before the service and its client secret are gone.
+    let leaving = crate::connections::leaving(&app, &s).await;
     app.db.delete(Table::Services, &s.id).await?;
     app.commit().await?;
+    leaving.end(&app, &op.label, "the service was deleted").await;
     log(&app, &op, "service.delete", &s.slug, json!({})).await?;
     Ok(StatusCode::NO_CONTENT)
 }

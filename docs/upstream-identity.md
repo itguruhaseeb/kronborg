@@ -191,9 +191,11 @@ The agent's calls then run as that account, and only that one. An account that a
 | The API refuses to renew it (`invalid_grant`): the person took the access back there, or it ran out | `connection.end`, by the gateway |
 | The API gave nothing to renew it with, and the token ran out | `connection.end`, by the gateway |
 | Nobody used it for `KRONBORG_CONNECTION_IDLE_DAYS` days (90 unless you set it; 0 keeps it for ever) | `connection.end`, by the gateway |
-| The service's settings changed, or the service is gone | `connection.end`, by whoever changed it, or the gateway |
+| An administrator changes how the service connects accounts: anything in the setting but the client secret | `connection.end`, by the administrator |
+| The service is deleted | `connection.end`, by whoever deleted it |
+| The service lost the setting another way, such as a replica of an older version that rewrote the service | `connection.end`, by the gateway, at its next hourly look |
 
-An ended connection is deleted, with its tokens, in the same step as its record. Where a revocation URL is set, the gateway then hands the refresh token and the access token back to the API, and records whether the API took them (`connection.revoke`). The next call of that person says again where to connect. It holds on every replica at once: each call reads the connection from the database.
+An ended connection is deleted, with its tokens, in the same step as its record. Where a revocation URL is set, the gateway then hands the refresh token and the access token back to the API, and records whether the API took them (`connection.revoke`). When the setting is changed or the service is deleted, it reads the tokens before the change and hands them back as the client they were given to, after it has answered the request: with many connections the last of these records come a little later. Only in the last case of the table nothing is handed back, because the gateway can no longer open the tokens: they are deleted here, and the API honours them until they run out there. The next call of that person says again where to connect. It holds on every replica at once: each call reads the connection from the database.
 
 ### Undo and approval
 
