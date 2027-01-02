@@ -709,7 +709,7 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         // Asking later, or never, lets more run without a person.
         l.plain("confirm_at", &g.confirm_at, &f.confirm_at, risk_rank(f.confirm_at) > risk_rank(g.confirm_at));
         // The approver's inbox is the one place where somebody other than the caller decides.
-        l.plain("confirm_by", &g.confirm_by, &f.confirm_by, g.confirm_by != f.confirm_by && f.confirm_by == ConfirmBy::default());
+        l.plain("confirm_by", &g.confirm_by, &f.confirm_by, g.confirm_by == ConfirmBy::Inbox && f.confirm_by != ConfirmBy::Inbox);
         l.plain("approval_wait_seconds", &g.approval_wait_seconds, &f.approval_wait_seconds, false);
         l.plain("keep_for_undo", &g.keep_for_undo, &f.keep_for_undo, false);
         l.plain("undo_keep_mib", &g.undo_keep_mib, &f.undo_keep_mib, false);

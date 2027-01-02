@@ -90,7 +90,7 @@ async fn an_export_holds_the_setup_and_no_secret_and_a_plan_of_it_has_nothing_to
 #[tokio::test]
 async fn a_plan_says_what_the_files_would_change_when_and_whether_it_lets_more_through() {
     let g = start().await;
-    g.ready(json!({ "access": [{ "subject": "authenticated", "max_risk": "read", "tools": ["shop_get_*"] }], "confirm_at": "write", "rate_per_minute": 30, "redact": ["personal"] }))
+    g.ready(json!({ "access": [{ "subject": "authenticated", "max_risk": "read", "tools": ["shop_get_*"] }], "confirm_at": "write", "confirm_by": "inbox", "rate_per_minute": 30, "redact": ["personal"] }))
         .await;
     let at = files::Gateway::new(&g.url, ADMIN);
     let dir = tempfile::tempdir().unwrap();
@@ -114,6 +114,7 @@ async fn a_plan_says_what_the_files_would_change_when_and_whether_it_lets_more_t
     edit(dir.path(), "servers/ops.yaml", "max_risk: read", "max_risk: write");
     edit(dir.path(), "servers/ops.yaml", "- shop_get_*", "- shop_*");
     edit(dir.path(), "servers/ops.yaml", "confirm_at: write", "confirm_at: destructive");
+    edit(dir.path(), "servers/ops.yaml", "confirm_by: inbox", "confirm_by: client_or_inbox");
     edit(dir.path(), "servers/ops.yaml", "rate_per_minute: 10", "rate_per_minute: 0");
     edit(dir.path(), "servers/ops.yaml", "redact:\n- personal", "redact: []");
     edit(dir.path(), "servers/ops.yaml", "access:\n", "access:\n- subject: group:everyone\n  max_risk: read\n");
@@ -127,6 +128,7 @@ async fn a_plan_says_what_the_files_would_change_when_and_whether_it_lets_more_t
             "change servers/ops access WIDENS AtOnce",
             "change servers/ops access WIDENS AtOnce",
             "change servers/ops confirm_at WIDENS AtOnce",
+            "change servers/ops confirm_by WIDENS AtOnce",
             "change servers/ops redact WIDENS AtOnce",
             "change servers/ops rate_per_minute WIDENS AtOnce",
         ],
@@ -138,7 +140,7 @@ async fn a_plan_says_what_the_files_would_change_when_and_whether_it_lets_more_t
     let machine = files::machine(&plan);
     assert_eq!(
         (&machine["exit_code"], &machine["widening"], machine["lines"].as_array().map(Vec::len)),
-        (&json!(3), &json!(6), Some(plan.lines.len()))
+        (&json!(3), &json!(7), Some(plan.lines.len()))
     );
     // The agent's limit is back where the gateway has it: no line.
     assert!(!lines(&plan).iter().any(|l| l.contains("agents/bot")), "{:?}", lines(&plan));
