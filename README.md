@@ -8,6 +8,10 @@
 
 Kronborg is a self-hosted gateway between AI agents and the systems they use: your organization's APIs, published as MCP tools once a person has reviewed them, and the models the agents call. Every model request and every tool call passes the same gate. Each agent has an owner, a person can approve or stop what it does, and one page shows what happened. It is one Rust binary with a built-in web console. It needs no other service for a single instance, and PostgreSQL for several.
 
+<p align="center"><a href="https://itguruhaseeb.github.io/kronborg/demo/"><img src="docs/images/demo.gif" alt="Twenty seconds from a screen recording of Kronborg 0.2.1: a refund that an agent asked for waits until a person approves it, a changed tool description that tells a model to hide something from the user is marked for review, and an operator pauses the agent" width="960"></a></p>
+
+*Twenty seconds of version 0.2.1. **[Watch the whole recording](https://itguruhaseeb.github.io/kronborg/demo/)**: seven steps in three minutes, no sound needed. It was recorded on the published image with the sample data; the agent is the scripted sample, and its model requests went to the built-in stand-in for a model provider.*
+
 ![One run of an agent on one page: its model calls and tool calls in order, the refund that waited, who approved it, and the pause](docs/images/run.png)
 
 *One run of the demo agent, in order. It asked a model, read an order and asked for a refund, which waited until dana approved it. Then dana paused the agent, and its next call was refused.*
