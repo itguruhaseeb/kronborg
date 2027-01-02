@@ -60,7 +60,7 @@ Version 0.2 does not have:
 
 Model routes were tested against a mock provider only, and have [limits of their own](models.md#limits).
 
-Rate limits use fixed windows, so a caller can briefly reach twice the limit across a boundary. All callers of a public server without a credential share one limit.
+All callers of a public server without a credential share one limit.
 
 ## Security releases
 
