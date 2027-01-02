@@ -328,6 +328,9 @@ impl Db {
              roles TEXT NOT NULL, csrf TEXT NOT NULL, created_at BIGINT NOT NULL, renew_at BIGINT NOT NULL, hard_end BIGINT NOT NULL, \
              renewing_until BIGINT NOT NULL, refresh TEXT NOT NULL, ended_at BIGINT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS sessions_label ON sessions (label)",
+            // What the provider called each person when they last signed in to the console, so that pages can
+            // show it beside the subject after the session is gone. For display only, and forgotten in time.
+            "CREATE TABLE IF NOT EXISTS people (label TEXT PRIMARY KEY, name TEXT NOT NULL, seen BIGINT NOT NULL)",
             // The account that a person, or an agent, connected at an API. One for each service and owner.
             // `access` and `refresh` are sealed, and a connection that ends is removed with them.
             "CREATE TABLE IF NOT EXISTS connections (id TEXT PRIMARY KEY, service TEXT NOT NULL, owner TEXT NOT NULL, \
@@ -1638,6 +1641,41 @@ impl Db {
     pub async fn sessions_forget(&self, before: i64) -> anyhow::Result<u64> {
         let q = "DELETE FROM sessions WHERE (ended_at <> 0 AND ended_at < $1) OR hard_end < $1";
         Ok(sqlx::query(q).bind(before).execute(&self.pool).await?.rows_affected())
+    }
+
+    /// Keeps what the provider calls a person, as of now. A person the provider gives no name has none kept.
+    pub async fn person_seen(&self, label: &str, name: &str, at: i64) -> anyhow::Result<()> {
+        if name.is_empty() {
+            sqlx::query("DELETE FROM people WHERE label = $1").bind(label).execute(&self.pool).await?;
+            return Ok(());
+        }
+        let q = "INSERT INTO people (label, name, seen) VALUES ($1, $2, $3) ON CONFLICT (label) DO UPDATE SET name = excluded.name, seen = excluded.seen";
+        sqlx::query(q).bind(label).bind(name).bind(at).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// The names of the people who signed in since a time, newest first, and no more than `most`.
+    pub async fn people(&self, since: i64, most: i64) -> anyhow::Result<Vec<(String, String)>> {
+        let rows = sqlx::query("SELECT label, name FROM people WHERE seen >= $1 ORDER BY seen DESC, label LIMIT $2").bind(since).bind(most);
+        Ok(rows.fetch_all(&self.pool).await?.iter().map(|r| (r.get("label"), r.get("name"))).collect())
+    }
+
+    /// Forgets the names of people who have not signed in since a time.
+    pub async fn people_forget(&self, before: i64) -> anyhow::Result<u64> {
+        Ok(sqlx::query("DELETE FROM people WHERE seen < $1").bind(before).execute(&self.pool).await?.rows_affected())
+    }
+
+    /// Forgets one person's name at once, also in their open sessions. Whether a name was kept.
+    pub async fn person_forget(&self, label: &str) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let kept = sqlx::query("DELETE FROM people WHERE label = $1").bind(label).execute(&mut *tx).await?.rows_affected();
+        let open = sqlx::query("UPDATE sessions SET name = '' WHERE label = $1 AND name <> ''")
+            .bind(label)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(kept + open > 0)
     }
 
     /// Whether operator tokens are refused, except the first administrator's.

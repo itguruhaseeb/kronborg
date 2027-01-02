@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { type ArgumentLine, type ArgumentPage, api } from "./api";
-import { Badge, Page, Panel, Problem, useAction, useApi, when } from "./ui";
+import { Badge, Page, Panel, Problem, useAction, useApi, when, named, whose } from "./ui";
 
 /** A call whose arguments were kept, as an approver sees it. */
 interface Undoable {
@@ -24,6 +24,8 @@ interface Undoable {
     text?: string;
     /** Where a reviewer at the gateway declared this undo for a vendor's tool: the sentence that says whose word it is. */
     declared_by?: string | null;
+    /** The reviewer of that sentence, as the gateway knows them. */
+    declared_label?: string | null;
     /** True where the undo goes out with the account that the caller connected at the API. */
     as_caller?: boolean;
   };
@@ -51,7 +53,7 @@ interface Ran {
   call: Undoable;
 }
 
-const who = (label: string) => label.replace(/^(operator|consumer):/, "");
+const who = (label: string) => named(label, label.replace(/^(operator|consumer):/, ""));
 
 const STATE: Record<Undoable["state"], [string, "good" | "warn" | "bad" | "plain"]> = {
   open: ["can be undone", "plain"],
@@ -183,7 +185,7 @@ export function UndoPage({ id }: { id: string }) {
           <Panel title={compensates ? "Making it good" : "Taking it back"}>
             <div className="pad">
               {c.undo.text && <p data-undo-text>{c.undo.text}</p>}
-              {c.undo.declared_by && <p className="note" data-undo-declared>{c.undo.declared_by}</p>}
+              {c.undo.declared_by && <p className="note" data-undo-declared>{whose(c.undo.declared_by, c.undo.declared_label)}</p>}
               {c.undo.as_caller && c.offered && (
                 <p className="note" data-as-caller>
                   This API sees each caller as themselves. The undo goes out with the account that {c.agent?.name ?? who(c.caller)} connected there,

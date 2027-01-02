@@ -3,7 +3,7 @@ import { PauseButton, StatusOf, may, useFresh } from "./agents";
 import { type Agent, type Inbox, type Me, api } from "./api";
 import { AgentConnections } from "./connections";
 import { RunTable, type RunRow } from "./runs";
-import { Badge, Confirm, Field, Modal, Page, Panel, Problem, RiskBadge, Secret, count, num, useAction, useApi, when } from "./ui";
+import { Badge, Confirm, Field, Modal, Page, Panel, Problem, RiskBadge, Secret, count, num, useAction, useApi, when, named, reviewer, whose } from "./ui";
 
 /** Who says yes before a call that needs a person, by the server's setting. */
 const ASKS = {
@@ -34,7 +34,7 @@ interface BudgetOf {
   resets_in_seconds: number;
 }
 
-const who = (label: string) => label.replace(/^operator:/, "");
+const who = (label: string) => named(label, label.replace(/^operator:/, ""));
 // A few hundred tokens cost less than any coin, and "$0.00" would read as free.
 const money = (n: number) => (n > 0 && n < 0.0001 ? "under $0.0001" : n.toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: n > 0 && n < 1 ? 4 : 2 }));
 
@@ -164,7 +164,7 @@ export function AgentPage({ id, me, query = "" }: { id: string; me: Me; query?: 
                     <small className="mono">{r.tool}</small>
                   </td>
                   <td>{r.server.name}</td>
-                  <td>{r.effect.text}</td>
+                  <td>{whose(r.effect.text, r.effect.declared_by)}</td>
                   <td className="nowrap">{when(r.requested_at)}</td>
                 </tr>
               ))}
@@ -312,7 +312,7 @@ export function AgentPage({ id, me, query = "" }: { id: string; me: Me; query?: 
                     <td>
                       <RiskBadge risk={t.risk} />
                     </td>
-                    <td>{t.effect && t.effect !== "read" ? <Badge tone={t.effect === "irreversible" ? "bad" : "warn"}>{t.effect}</Badge> : (t.effect ?? "not declared")}{t.effect_declared_by && <small> by the reviewer, not by the vendor: {t.effect_declared_by}</small>}</td>
+                    <td>{t.effect && t.effect !== "read" ? <Badge tone={t.effect === "irreversible" ? "bad" : "warn"}>{t.effect}</Badge> : (t.effect ?? "not declared")}{t.effect_declared_by && <small> by the reviewer, not by the vendor: {reviewer(t.effect_declared_by)}</small>}</td>
                     <td>{t.asks_first ? ASKS[s.asks] : "Nothing"}</td>
                   </tr>
                 ))}

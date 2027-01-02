@@ -2439,7 +2439,7 @@ async fn an_approver_reads_what_the_reviewer_declared_and_whose_word_it_is() {
     // Without a declaration the approver is told that nobody said it.
     let r = g.call(&alice, "desk_close_ticket", json!({ "id": "7" })).await;
     let before = told(&g, &ann, &r).await;
-    assert_eq!(before, json!({ "class": null, "text": "The API does not say whether this can be undone." }));
+    assert_eq!(before, json!({ "class": null, "text": "The API does not say whether this can be undone.", "declared_by": null }));
 
     // What cannot be declared.
     let (pending, _) = declare(&g, &svc, &rae, json!({})).await;
@@ -2494,17 +2494,23 @@ async fn an_approver_reads_what_the_reviewer_declared_and_whose_word_it_is() {
 
     let r = g.call(&alice, "desk_close_ticket", json!({ "id": "8" })).await;
     let now = told(&g, &ann, &r).await;
-    assert_eq!(now, json!({ "class": "reversible", "text": format!("Can be undone with desk_reopen_ticket for 2 days. {WHOSE}") }));
+    assert_eq!(
+        now,
+        json!({ "class": "reversible", "text": format!("Can be undone with desk_reopen_ticket for 2 days. {WHOSE}"), "declared_by": "operator:rae" })
+    );
     // With no tool named it can be made good at the vendor and not from here, and that is what the approver reads.
     let r = g.call(&alice, "desk_reopen_ticket", json!({ "id": "8" })).await;
     let elsewhere = told(&g, &ann, &r).await;
     assert_eq!(
         elsewhere,
-        json!({ "class": "compensable", "text": format!("Can be made good, but not through the gateway, and a trace remains. {WHOSE}") })
+        json!({ "class": "compensable", "text": format!("Can be made good, but not through the gateway, and a trace remains. {WHOSE}"), "declared_by": "operator:rae" })
     );
     // A tool that the vendor marks destructive still waits for a person, whatever was declared, and says whose word that was.
     let r = g.call(&alice, "desk_wipe_ticket", json!({ "id": "8" })).await;
-    assert_eq!(told(&g, &ann, &r).await, json!({ "class": "read", "text": format!("Changes nothing. {WHOSE}") }));
+    assert_eq!(
+        told(&g, &ann, &r).await,
+        json!({ "class": "read", "text": format!("Changes nothing. {WHOSE}"), "declared_by": "operator:rae" })
+    );
     let listed = g.rpc(&alice, "tools/list", json!({})).await.ok();
     let of = |name: &str| listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).cloned().unwrap_or_default();
     let wipe = of("desk_wipe_ticket");
@@ -2744,7 +2750,7 @@ async fn a_declared_undo_is_not_sent_when_the_vendor_has_changed_the_undoing_too
 }
 
 #[tokio::test]
-async fn a_reviewer_who_signed_in_is_shown_by_name_with_the_subject_beside_it() {
+async fn a_reviewer_who_signed_in_is_named_from_the_kept_names_and_nothing_else_holds_the_name() {
     let (c, d) = (company().await, desk().await);
     let g = gateway(&c, &[]).await;
     let held = json!({ "confirm_by": "inbox", "confirm_at": "write", "approval_wait_seconds": 0, "keep_for_undo": true,
@@ -2757,32 +2763,40 @@ async fn a_reviewer_who_signed_in_is_shown_by_name_with_the_subject_beside_it() 
     let said = ada.change(&g, "PATCH", &format!("/api/revisions/{pending}"), declared).await;
     assert_eq!(said.status, 200, "{}", said.body);
     let close = shown_tool(&said.body, "close_ticket");
-    // The label is what counts, for two-person review and in the record. The name is beside it for people.
-    assert_eq!(
-        (close["reviewer_declared"]["by"].as_str(), close["reviewer_declared"]["reviewer"].as_str()),
-        (Some("user:named-ada"), Some("Ada Example (named-ada)")),
-        "{close}"
-    );
+    // The label is what counts, for two-person review and in the record, and it is all the declaration keeps.
+    assert_eq!(close["reviewer_declared"]["by"], "user:named-ada", "{close}");
+    assert!(!said.body.to_string().contains("Ada Example"), "{}", said.body);
     approved_by_second(&g, &pending).await;
-    let whose = "Declared by the reviewer, not by the vendor: Ada Example (named-ada).";
+    // The gateway's own sentence names her as it knows her, and gives the label for the page to put
+    // her name beside it. The request, which is kept and can be sent to a channel, holds no name.
+    let whose = "Declared by the reviewer, not by the vendor: named-ada.";
     let r = g.call(&alice, "desk_close_ticket", json!({ "id": "3" })).await;
-    assert_eq!(told(&g, &ann, &r).await["text"], format!("Can be undone with desk_reopen_ticket. {whose}"));
-    // The agent's page names her the same way.
+    let told = told(&g, &ann, &r).await;
+    assert_eq!(
+        told,
+        json!({ "class": "reversible", "text": format!("Can be undone with desk_reopen_ticket. {whose}"), "declared_by": "user:named-ada" })
+    );
+    // The name the pages show comes from the names kept for display, and from nowhere else.
+    assert_eq!(g.api("GET", "/people", Value::Null).await.ok()["names"]["user:named-ada"], "Ada Example");
+    // The agent's page gives her label.
     let agents = g.api("GET", "/agents", Value::Null).await.ok();
     let bot = agents.as_array().unwrap().iter().find(|a| a["slug"] == "bot").unwrap_or_else(|| panic!("{agents}"))["id"]
         .as_str()
         .unwrap()
         .to_string();
     let uses = g.api("GET", &format!("/agents/{bot}/uses"), Value::Null).await.ok();
-    assert!(uses.to_string().contains("\"effect_declared_by\":\"Ada Example (named-ada)\""), "{uses}");
-    // So does the page of her calls, although the call's record keeps the label alone.
+    assert!(uses.to_string().contains("\"effect_declared_by\":\"user:named-ada\"") && !uses.to_string().contains("Ada Example"), "{uses}");
+    // So does the page of her calls, as the call's record does.
     let call = records_of(&g, "desk_close_ticket").await;
     let by: Vec<&str> = call.iter().filter_map(|r| r["detail"]["effect_declared_by"].as_str()).collect();
     assert!(!by.is_empty() && by.iter().all(|b| *b == "user:named-ada"), "{call:?}");
     let caller = call[0]["actor"].as_str().unwrap();
     let page = g.api("GET", &format!("/runs/outside?caller={caller}"), Value::Null).await.ok();
     let shown: Vec<&str> = page["steps"].as_array().unwrap().iter().filter_map(|s| s["effect_declared_by"].as_str()).collect();
-    assert!(!shown.is_empty() && shown.iter().all(|b| *b == "Ada Example (named-ada)"), "{page}");
+    assert!(!shown.is_empty() && shown.iter().all(|b| *b == "user:named-ada") && !page.to_string().contains("Ada Example"), "{page}");
+    // So forgetting her name reaches every page at once: nothing else held it.
+    assert_eq!(g.api("POST", "/people/forget", json!({ "person": "user:named-ada" })).await.ok()["forgotten"], true);
+    assert_eq!(g.api("GET", "/people", Value::Null).await.ok()["names"], json!({}));
     // The record of the change has the label and no name.
     let edit = records_of(&g, "revision.edit").await;
     assert!(edit.iter().all(|r| r["actor"] != "user:named-ada" || !r.to_string().contains("Ada Example")), "{edit:?}");

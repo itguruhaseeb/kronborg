@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
 import { type Agent, ApiError, type Me, type Pause, type PauseRow, type Role, type StopState, api } from "./api";
-import { Badge, Confirm, Empty, Field, Modal, Page, Panel, Problem, Secret, num, slugify, useAction, useApi, when } from "./ui";
+import { Badge, Confirm, Empty, Field, Modal, Page, Panel, Problem, Secret, num, slugify, useAction, useApi, when, named } from "./ui";
 
 /** Whether this operator may do what the role allows. An administrator may do everything. */
 export const may = (me: Me, role: Role) => me.roles.includes("admin") || me.roles.includes(role);
@@ -43,7 +43,7 @@ const watchStop = (w: () => void) => {
 };
 export const useStop = () => useSyncExternalStore(watchStop, () => stopState);
 
-const who = (label: string) => label.replace(/^operator:/, "");
+const who = (label: string) => named(label, label.replace(/^operator:/, ""));
 
 /** What no stop can take back, with how much of it there is right now. */
 function AtUpstream({ n, whose }: { n: number | undefined; whose: string }) {
@@ -396,7 +396,7 @@ function People({ me }: { me: Me }) {
             {people.map((p) => (
               <tr key={p.subject}>
                 <td>
-                  <span className="mono">{person(p.subject, me.issuers).name}</span>
+                  <span className="mono">{named(p.subject, person(p.subject, me.issuers).name)}</span>
                   {person(p.subject, me.issuers).issuer && <small>signs in at {person(p.subject, me.issuers).issuer.replace(/^https?:\/\//, "")}</small>}
                 </td>
                 <td>{who(p.by)}</td>

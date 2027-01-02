@@ -255,6 +255,7 @@ async fn callback(State(app): State<App>, headers: HeaderMap, Query(q): Query<Ha
             return back("unreachable");
         }
     }
+    remember(&app, &row).await;
     let mut r = to(&return_to);
     r.headers_mut().append(header::SET_COOKIE, set_cookie(COOKIE, &id, hard_end - at));
     r.headers_mut().append(header::SET_COOKIE, set_cookie(PENDING, "", 0));
@@ -265,12 +266,21 @@ async fn callback(State(app): State<App>, headers: HeaderMap, Query(q): Query<Ha
 /// beside issuer and subject and nothing else is done with it, so it is cut short and kept to one
 /// line. Characters that draw nothing or turn the direction of the text are taken out first, so a
 /// name cannot be drawn as something it does not say; a name of only such characters is no name.
+/// Whether a name a provider gave reads like one of the gateway's own labels, such as
+/// `operator:bootstrap`. Such a name is not shown: beside a subject it would read as another actor.
+pub(crate) fn like_a_label(name: &str) -> bool {
+    let kind = name.split(':').next().unwrap_or_default().trim().to_ascii_lowercase();
+    name.contains(':')
+        && ["operator", "user", "agent", "consumer", "group", "service", "server", "system", "key", "session"].contains(&kind.as_str())
+        || ["system", "public", "authenticated", "the reading account"].contains(&name.trim().to_ascii_lowercase().as_str())
+}
+
 fn display_name(claims: &Value) -> String {
     ["name", "preferred_username"]
         .iter()
         .filter_map(|c| claims[*c].as_str())
         .map(|n| shown(n, 80))
-        .find(|n| !n.is_empty())
+        .find(|n| !n.is_empty() && !like_a_label(n))
         .unwrap_or_default()
 }
 
@@ -322,6 +332,43 @@ fn identity(row: &SessionRow) -> Identity {
         csrf: row.csrf.clone(),
         name: row.name.clone(),
     }
+}
+
+/// How long a person's name is kept for display after they last signed in or their session was last renewed.
+pub const NAME_KEPT: i64 = 90 * 86_400;
+/// How many names one page is given. The newest are the ones its lines name.
+const NAMES: i64 = 10_000;
+
+/// Keeps the name for the pages that show this person after the session is gone. A sign-in does
+/// not fail for it.
+async fn remember(app: &App, row: &SessionRow) {
+    if let Err(e) = app.db.person_seen(&row.label, &row.name, now()).await {
+        tracing::warn!(error = %e, "cannot keep a person's name for display");
+    }
+}
+
+/// The names the console shows beside subjects: what the provider called each person at their
+/// last sign-in. Whoever has a role in the console sees subjects already, and gets the names with them.
+async fn people(State(app): State<App>, _op: Operator) -> Result<Json<Value>, ApiError> {
+    let names: serde_json::Map<String, Value> =
+        app.db.people(now() - NAME_KEPT, NAMES).await?.into_iter().filter(|(_, n)| !like_a_label(n)).map(|(l, n)| (l, n.into())).collect();
+    Ok(Json(json!({ "names": names, "kept_days": NAME_KEPT / 86_400 })))
+}
+
+/// Forgets one person's name at once. The record says whose, by the subject, and never the name.
+async fn forget_person(State(app): State<App>, op: Operator, Json(b): Json<EndOf>) -> Result<Json<Value>, ApiError> {
+    need(&op, Role::Admin)?;
+    // Only a label that a name is kept for is ever recorded: what somebody typed in its place, a
+    // name for one, goes into no record and no log line.
+    let label = b.person.trim();
+    if label.len() > 600 || !app.db.person_forget(label).await? {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "No name is kept for this person. Give the person as the list shows them, such as user:<subject>.".into(),
+        ));
+    }
+    crate::admin::log(&app, &op, "person.forget", label, json!({})).await?;
+    Ok(Json(json!({ "forgotten": true })))
 }
 
 async fn end(app: &App, row: &SessionRow, why: &str) {
@@ -405,6 +452,7 @@ async fn renew(app: &App, row: &SessionRow) -> Result<SessionRow, ApiError> {
         let open = app.db.session(&row.id).await?.is_some_and(|r| r.ended_at == 0);
         return Err(if open { again() } else { unauthorized("The session has ended. Sign in again.") });
     }
+    remember(app, &next).await;
     if roles != before {
         record(
             app,
@@ -676,6 +724,8 @@ pub fn router() -> Router<App> {
         .route("/session/callback", get(callback))
         .route("/sessions", get(list))
         .route("/sessions/end", post(end_of))
+        .route("/people", get(people))
+        .route("/people/forget", post(forget_person))
         .route("/settings/operator-tokens", get(token_setting).put(set_token_setting))
         .route("/settings/operator-tokens/emergency", post(issue_emergency))
 }
@@ -684,6 +734,9 @@ pub fn router() -> Router<App> {
 pub async fn sweep(app: &App) {
     if let Err(e) = app.db.sessions_forget(now() - 86_400).await {
         tracing::warn!(error = %e, "cannot remove ended console sessions");
+    }
+    if let Err(e) = app.db.people_forget(now() - NAME_KEPT).await {
+        tracing::warn!(error = %e, "cannot forget the names of people who have not signed in for long");
     }
 }
 

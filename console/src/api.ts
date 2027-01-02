@@ -266,8 +266,6 @@ export interface ReviewerDeclared {
   within?: string | null;
   within_spoken?: string | null;
   by: string;
-  /** The reviewer for display: the name they signed in with, and what the gateway knows them by. */
-  reviewer: string;
   at: string;
 }
 /** What the API definition declares a tool does. It is published to agents only while it is in force. */
@@ -384,7 +382,7 @@ export type ServerView = Server & {
     description: string;
     allowed: boolean;
     digest: string;
-    effect?: { class: EffectClass; summary: string } | null;
+    effect?: { class: EffectClass; summary: string; declared_by?: string } | null;
   }[];
 };
 export interface Key {
@@ -429,7 +427,7 @@ export interface ApprovalRequest {
   tool: string;
   title: string;
   risk: Risk;
-  effect: { class: string | null; text: string };
+  effect: { class: string | null; text: string; declared_by?: string | null };
   argument_names: string[];
   decided_by: string | null;
   decided_at: string | null;

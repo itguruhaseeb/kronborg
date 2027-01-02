@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Badge, Empty, Page, Panel, Problem, count, num, useApi, when } from "./ui";
+import { Badge, Empty, Page, Panel, Problem, count, num, useApi, when, named, reviewer } from "./ui";
 
 interface Totals {
   tools: number;
@@ -69,7 +69,7 @@ interface RunList {
   more_before: string | null;
 }
 
-const agent = (caller: string) => caller.replace(/^(consumer|agent):/, "");
+const agent = (caller: string) => named(caller, caller.replace(/^(consumer|agent):/, ""));
 // A run of a few hundred tokens costs less than any coin, and "$0.00" would read as free.
 const money = (micro: number) =>
   micro > 0 && micro < 100 ? "under $0.0001" : (micro / 1e6).toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: micro < 1e6 ? 4 : 2 });
@@ -223,7 +223,7 @@ function what(s: Step): { kind: string; name: ReactNode; about: ReactNode } {
       name: <span className="mono">{s.tool}</span>,
       about: (
         <>
-          {s.decision === "expired" ? "Nobody decided in time" : `${s.decision === "approved" ? "Approved" : "Refused"} by ${(s.by ?? "").replace(/^operator:/, "")}`}
+          {s.decision === "expired" ? "Nobody decided in time" : `${s.decision === "approved" ? "Approved" : "Refused"} by ${named(s.by, (s.by ?? "").replace(/^operator:/, ""))}`}
           {s.note ? `: ${s.note}` : ""}
         </>
       ),
@@ -242,7 +242,7 @@ function what(s: Step): { kind: string; name: ReactNode; about: ReactNode } {
       name: words[s.action ?? ""] ?? s.action,
       about: (
         <>
-          by {(s.by ?? "").replace(/^operator:/, "")}
+          by {named(s.by, (s.by ?? "").replace(/^operator:/, ""))}
           {s.reason ? `: ${s.reason}` : ""}
         </>
       ),
@@ -256,7 +256,7 @@ function what(s: Step): { kind: string; name: ReactNode; about: ReactNode } {
     about: (
       <>
         {[s.server ? `server ${s.server}` : "", args].filter(Boolean).join(", ")}
-        {s.approval?.by ? `, approved by ${s.approval.by.replace(/^operator:/, "")}` : s.confirmed ? ", confirmed by the person at the agent" : ""}
+        {s.approval?.by ? `, approved by ${named(s.approval.by, s.approval.by.replace(/^operator:/, ""))}` : s.confirmed ? ", confirmed by the person at the agent" : ""}
         {s.approval?.id && (s.outcome === "approval_requested" || s.outcome === "waiting_for_approval") && (
           <>
             , <a href={`#/approvals/${s.approval.id}`}>the request to an approver</a>
@@ -302,7 +302,7 @@ function Steps({ steps, start }: { steps: Step[]; start?: string }) {
                 <td className="stack">
                   {/* Two different things: the risk the gateway gives the tool, and the effect its definition declares and a reviewer accepted. */}
                   {s.risk && <Badge tone={s.risk === "read" ? "plain" : s.risk === "destructive" ? "bad" : "warn"}>{s.risk}</Badge>}
-                  {s.type === "tool" && s.risk && <small>{s.effect ? `declared effect: ${s.effect}${s.effect_declared_by ? `, declared by the reviewer, not by the vendor: ${s.effect_declared_by}` : ""}` : "no accepted effect"}</small>}
+                  {s.type === "tool" && s.risk && <small>{s.effect ? `declared effect: ${s.effect}${s.effect_declared_by ? `, declared by the reviewer, not by the vendor: ${reviewer(s.effect_declared_by)}` : ""}` : "no accepted effect"}</small>}
                 </td>
                 <td className="wide">{(s.type === "tool" || s.type === "model") && <Badge tone={tone(s.outcome)}>{s.outcome.replaceAll("_", " ")}</Badge>}</td>
                 <td className="n nowrap">{s.ms === undefined ? "" : lasted(s.ms)}</td>
@@ -400,7 +400,7 @@ function Outside({ caller }: { caller: string }) {
 /** What became of the undo of a call whose arguments were kept, and the way to it for an approver. */
 function Undo({ u }: { u: Step["undo"] }) {
   if (!u?.state) return null;
-  const by = u.last ? u.last.by.replace(/^operator:/, "") : "";
+  const by = u.last ? named(u.last.by, u.last.by.replace(/^operator:/, "")) : "";
   if (u.state === "done") return <>, undone by {by}</>;
   if (u.state === "running") return <>, an undo by {by} is at the API</>;
   if (u.state === "open" || u.state === "unknown") {

@@ -1708,7 +1708,7 @@ fn revision_view(r: &Revision, slug: &str, seen: &CredentialSeen, reader: &str) 
             // declared for the text before this one, and whether this tool can have a declaration.
             let mine = |d: &crate::domain::Declaration| {
                 json!({ "class": d.class, "undo": d.undo, "within": d.within, "within_spoken": d.within.as_deref().map(kronborg_compiler::effect::spoken),
-                        "by": d.by, "reviewer": crate::approvals::reviewer(&d.by, d.by_name.as_deref()), "at": d.at })
+                        "by": d.by, "at": d.at })
             };
             json!({ "name": t.name, "exposed_name": exposed_name(slug, &t.name), "enabled": r.enabled(t), "risk": e.risk,
                     "description": e.description, "est_tokens": e.est_tokens, "declared": declared,
@@ -1809,20 +1809,13 @@ fn declaration(r: &Revision, name: &str, d: Declare, by: &str) -> Result<crate::
         undo: d.undo,
         within: d.within,
         by: by.into(),
-        by_name: None,
         at: now(),
         tool_hash: tool.hash.clone(),
         undo_hash: undo.map(|t| t.hash.clone()),
     })
 }
 
-async fn patch_revision(
-    State(app): State<App>,
-    op: Operator,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Json(b): Json<PatchRevision>,
-) -> Api {
+async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<PatchRevision>) -> Api {
     if !op.has(Role::Publisher) && !op.has(Role::Reviewer) {
         need(&op, Role::Reviewer)?;
     }
@@ -1865,9 +1858,7 @@ async fn patch_revision(
                 r.declared_before.remove(&name);
             }
             Some(d) => {
-                let mut d = declaration(&r, &name, d, &op.label)?;
-                // The name the reviewer signed in with goes along for display. The label decides everything.
-                d.by_name = crate::signin::person(&app, &headers).await.map(|p| p.name).filter(|n| !n.is_empty());
+                let d = declaration(&r, &name, d, &op.label)?;
                 r.declared.insert(name, d);
             }
         }
@@ -2165,7 +2156,7 @@ async fn get_server(State(app): State<App>, _op: Operator, Path(id): Path<String
                     json!({ "name": t.name, "title": t.tool.title, "risk": t.tool.risk, "service": t.service.service.name,
                             "est_tokens": t.tool.est_tokens, "description": t.tool.description, "digest": t.digest,
                             "effect": match &t.tool.declared {
-                                Some(d) => Some(json!({ "class": crate::approvals::effect_text(t).0, "summary": crate::approvals::effect_text(t).1, "declared_by": crate::approvals::reviewer(&d.by, d.name.as_deref()) })),
+                                Some(d) => Some(json!({ "class": crate::approvals::effect_text(t).0, "summary": crate::approvals::effect_text(t).1, "declared_by": d.by })),
                                 None => t.tool.effect_in_force().map(|e| json!({ "class": e.class(), "summary": e.summary() })),
                             },
                             "allowed": l.grant(&caller, &t.name, t.tool.risk).is_some() })

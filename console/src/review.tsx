@@ -1,6 +1,6 @@
 import { Fragment, type ReactNode, useMemo, useState } from "react";
 import { type Auth, type Declared, type EffectClass, type Me, type Override, type Revision, type ReviewerDeclared, type Risk, type Tool, api } from "./api";
-import { Badge, Empty, Page, Panel, Problem, RiskBadge, StatusBadge, count, go, num, useAction, useApi, when } from "./ui";
+import { Badge, Empty, Page, Panel, Problem, RiskBadge, StatusBadge, count, go, num, useAction, useApi, when, named, reviewer } from "./ui";
 
 interface Row {
   id: string;
@@ -58,7 +58,7 @@ function CredentialPanel({ r }: { r: Revision }) {
   const c = r.credential;
   // A replica of 0.1 answers without it.
   if (!c) return null;
-  const who = c.by ? ` by ${c.by} on ${when(c.at ?? "")}` : c.at ? ` on ${when(c.at)}. The version that did it did not note who` : "";
+  const who = c.by ? ` by ${named(c.by)} on ${when(c.at ?? "")}` : c.at ? ` on ${when(c.at)}. The version that did it did not note who` : "";
   const host = <span className="mono">{c.origin}</span>;
   const calls = <span className="mono">{hostOf(r.base_url)}</span>;
   let says: ReactNode;
@@ -244,7 +244,7 @@ export function Reviews() {
                     {r.diff?.changed.some((c) => c.security.length > 0) && <Badge tone="bad">needs a close look</Badge>}
                   </td>
                   <td>
-                    {r.origin === "drift" ? "Found by the gateway" : r.created_by}
+                    {r.origin === "drift" ? "Found by the gateway" : named(r.created_by)}
                     <small>{when(r.created_at)}</small>
                   </td>
                 </tr>
@@ -273,7 +273,7 @@ const classWords: Record<EffectClass, string> = {
 function said(d: ReviewerDeclared, names: Map<string, string>) {
   const undoes = d.undo ? ` with ${names.get(d.undo) ?? d.undo}${d.within_spoken ? ` for ${d.within_spoken}` : ""}` : "";
   const elsewhere = !d.undo && (d.class === "reversible" || d.class === "compensable") ? ", but not through the gateway" : "";
-  return `${classWords[d.class]}${undoes}${elsewhere}. Declared by the reviewer, not by the vendor: ${d.reviewer}.`;
+  return `${classWords[d.class]}${undoes}${elsewhere}. Declared by the reviewer, not by the vendor: ${reviewer(d.by)}.`;
 }
 
 /**
@@ -575,10 +575,10 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
       }
       note={
         <>
-          {r.origin === "drift" ? "Found by the gateway" : `Submitted by ${r.created_by}`} on {when(r.created_at)}. Calls go to{" "}
+          {r.origin === "drift" ? "Found by the gateway" : `Submitted by ${named(r.created_by)}`} on {when(r.created_at)}. Calls go to{" "}
           <span className="mono">{r.base_url}</span>.
           {!!r.contributors?.length &&
-            ` Its content was read from an address chosen by, ${readsWithAccount ? "with a reading account connected by, " : ""}or in a check asked for by: ${r.contributors.join(", ")}.`}
+            ` Its content was read from an address chosen by, ${readsWithAccount ? "with a reading account connected by, " : ""}or in a check asked for by: ${r.contributors.map((c) => named(c)).join(", ")}.`}
           {r.origin === "drift" &&
             r.service.kind === "http" &&
             r.service.source_set_by?.length === 0 &&

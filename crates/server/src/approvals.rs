@@ -71,6 +71,9 @@ pub struct Request {
     pub effect: Option<String>,
     /// What the call does and whether it can be undone, in a sentence.
     pub effect_text: String,
+    /// The reviewer whose word the effect is, for a vendor's tool: as the gateway knows them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_by: Option<String>,
     /// The tool's compiled definition and published definition, which the request is bound to.
     pub definition: String,
     pub digest: String,
@@ -181,18 +184,16 @@ pub fn effect_text(tool: &Exposed) -> (Option<&'static str>, String) {
 }
 
 /// Whose word a reviewer's declaration is. Wherever one is shown, this goes with it.
-pub fn declared_by(by: &str, name: Option<&str>) -> String {
-    format!("Declared by the reviewer, not by the vendor: {}.", reviewer(by, name))
+pub fn declared_by(by: &str) -> String {
+    format!("Declared by the reviewer, not by the vendor: {}.", reviewer(by))
 }
 
-/// The reviewer for display: the name they signed in with and, beside it, what the gateway knows
-/// them by, without the word that says how they signed in. Where no name is known, that alone.
-pub fn reviewer(by: &str, name: Option<&str>) -> String {
-    let known_by = crate::show::label(by.strip_prefix("operator:").or(by.strip_prefix("user:")).unwrap_or(by));
-    match name.map(crate::show::label).filter(|n| !n.trim().is_empty() && *n != known_by) {
-        Some(name) => format!("{name} ({known_by})"),
-        None => known_by,
-    }
+/// The reviewer as the gateway knows them, without the word that says how they signed in. The
+/// gateway's own words never hold a person's name: the console puts the name beside this where one
+/// is kept for display, so that forgetting a name reaches every page at once and nothing that
+/// leaves the gateway, such as the message to an approvals channel, carries one.
+pub fn reviewer(by: &str) -> String {
+    crate::show::label(by.strip_prefix("operator:").or(by.strip_prefix("user:")).unwrap_or(by))
 }
 
 /// The same for a tool of an upstream MCP server, where a reviewer at the gateway declared it.
@@ -217,7 +218,7 @@ fn declared_text(tool: &Exposed, d: &kronborg_compiler::Declared) -> (Option<&'s
             "The tool named as its undo is not within reach on this server, so treat it as something that cannot be undone.".to_string(),
         ),
     };
-    (Some(class.as_str()), format!("{text} {}", declared_by(&d.by, d.name.as_deref())))
+    (Some(class.as_str()), format!("{text} {}", declared_by(&d.by)))
 }
 
 /// A call that may run: an approver said yes to exactly this call, and that yes is now used up.
@@ -301,6 +302,7 @@ pub async fn look(app: &App, server: &LiveServer, caller: &Caller, tool: &Expose
                 risk: tool.tool.risk,
                 effect: effect.map(String::from),
                 effect_text,
+                declared_by: tool.tool.declared.as_ref().map(|d| d.by.clone()),
                 definition: tool.tool.hash.clone(),
                 digest: tool.digest.clone(),
                 argument_names: show::page(args, &tool.tool.input_schema, &[], true).lines.into_iter().map(|l| l.name).take(500).collect(),
@@ -670,7 +672,7 @@ async fn view(app: &App, op: &Operator, row: &ApprovalRow, whole: bool) -> Resul
         "agent": agent.map(|c| json!({ "id": c.id, "slug": c.slug, "name": c.name, "owner": c.owner, "purpose": c.purpose })),
         "server": { "slug": doc.server, "name": doc.server_name }, "service": doc.service,
         "tool": doc.tool, "title": show::label(&doc.title), "risk": doc.risk,
-        "effect": { "class": doc.effect, "text": doc.effect_text },
+        "effect": { "class": doc.effect, "text": doc.effect_text, "declared_by": doc.declared_by },
         "argument_names": doc.argument_names, "arguments_digest": doc.arguments_digest,
         "decided_by": doc.decided_by, "decided_at": doc.decided_at, "note": doc.note, "by_key_issuer": doc.by_key_issuer,
         "tool_changed": status == "waiting" && tool.is_none(),
