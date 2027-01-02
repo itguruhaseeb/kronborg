@@ -782,7 +782,7 @@ function ReadingAccount({ s, me, word, reload }: { s: Service; me: Me; word: str
   const r = s.reading_account;
   if (!r) return null;
   const admin = me.roles.includes("admin");
-  const held = (!!s.sign_in_moved && !s.sign_in_moved.kept_by) || !!s.sign_in_change;
+  const held = (!!s.sign_in_moved && !s.sign_in_moved.kept_by) || (!!s.sign_in_change && !s.sign_in_change.lapsed);
   const said =
     word === "connected"
       ? {
@@ -1091,6 +1091,43 @@ function SignInChange({ s, me, reload }: { s: Service; me: Me; reload: () => Pro
       await api("POST", `/services/${s.id}/${what}-sign-in`, { mark: c.mark, note: why });
       await reload();
     });
+  // Stored beside a setting that this service has no more. Whoever decided would say yes to
+  // something else than what was shown when it was stored, so there is nothing to approve.
+  if (c.lapsed)
+    return (
+      <div className="notice hold" role="status">
+        <p>
+          <strong>A change that waited for a second person can no longer be put in effect.</strong>{" "}
+          {c.stored_by_you ? "You" : <bdi>{c.by}</bdi>} stored it on {when(c.at)}, beside the setting this service had then. The service has
+          another setting now: somebody replaced it, or an older version of the gateway wrote this service and dropped it. Nothing of the
+          change is in effect, and nobody can approve it. Take it away, and store it again if it is still wanted.
+        </p>
+        <dl className="held">
+          {rows.map(([what, holds, would], n) => (
+            <div key={n}>
+              <dt>{what}</dt>
+              <dd>
+                <span>Held here</span> {holds ? (what === "The API sees" ? holds : typed(holds)) : "nothing"}
+              </dd>
+              <dd>
+                <span>The change</span> {would ? (what === "The API sees" ? would : typed(would)) : "nothing"}
+              </dd>
+            </div>
+          ))}
+        </dl>
+        <Problem text={error} />
+        {!reviewer ? (
+          <p className="note">Taking it away needs the reviewer role.</p>
+        ) : (
+          <div className="actions">
+            <input aria-label="Why, for the record" placeholder="Why, for the record" value={why} onChange={(e) => setWhy(e.target.value)} />
+            <button type="button" disabled={busy} onClick={() => decide("reject")}>
+              Take it away
+            </button>
+          </div>
+        )}
+      </div>
+    );
   return (
     <div className="notice hold" role="status">
       <p>

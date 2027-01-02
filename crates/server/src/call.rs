@@ -256,6 +256,13 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     if let Some(e) = tool.tool.effect_in_force() {
         rec.detail["effect"] = e.class().as_str().into();
     }
+    // A reviewer's declaration is named as that, with the class the reviewer gave.
+    if let Some(d) = &tool.tool.declared {
+        if tool.tool.effect.is_none() {
+            rec.detail["effect"] = d.class.as_str().into();
+        }
+        rec.detail["effect_declared_by"] = d.by.as_str().into();
+    }
     rec.detail["arguments"] = json!(args.as_object().map(|m| m.keys().collect::<Vec<_>>()));
     rec.detail["arguments_digest"] = app.keys.digest(&canonical(&args)).into();
 

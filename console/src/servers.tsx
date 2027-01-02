@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { type ConfirmBy, type Consumer, type DataClass, type Me, type Risk, type Server, type ServerRow, type ServerView, type Service, api } from "./api";
-import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, RiskBadge, go, list, num, slugify, useAction, useApi, when } from "./ui";
+import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, RiskBadge, go, list, num, slugify, useAction, useApi, when, whose } from "./ui";
 
 const BLANK: Server = {
   slug: "",
@@ -565,7 +565,7 @@ export function ServerPage({ slug, me }: { slug: string; me: Me }) {
                     <td>
                       <RiskBadge risk={t.risk} />
                     </td>
-                    <td title={t.effect?.summary}>{t.effect?.class ?? "–"}</td>
+                    <td title={t.effect ? whose(t.effect.summary, t.effect.declared_by) : undefined}>{t.effect?.class ?? "–"}</td>
                     <td className="mono nowrap" title={t.digest}>
                       {t.digest.slice(7, 15)}…
                     </td>

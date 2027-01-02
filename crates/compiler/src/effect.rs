@@ -234,7 +234,7 @@ fn state(s: &str) -> Result<State, String> {
 }
 
 /// `PnYnMnWnDTnHnMnS` with at least one component, each a whole number.
-fn duration(s: &str) -> bool {
+pub fn duration(s: &str) -> bool {
     let Some(rest) = s.strip_prefix('P') else { return false };
     let (date, time) = match rest.split_once('T') {
         Some((d, t)) if !t.is_empty() => (d, t),

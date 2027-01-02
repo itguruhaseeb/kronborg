@@ -116,7 +116,24 @@ fn step(r: &AuditRow) -> Option<Value> {
             s.insert("tool".into(), r.action.clone().into());
             s.insert("server".into(), first.into());
             s.insert("service".into(), second.into());
-            copy(&mut s, d, &["ms", "risk", "effect", "arguments", "confirmed", "preview", "stopped", "status", "trace", "span", "client"]);
+            copy(
+                &mut s,
+                d,
+                &[
+                    "ms",
+                    "risk",
+                    "effect",
+                    "effect_declared_by",
+                    "arguments",
+                    "confirmed",
+                    "preview",
+                    "stopped",
+                    "status",
+                    "trace",
+                    "span",
+                    "client",
+                ],
+            );
             // Which request for approval this call made, waited for or ran under, and who decided.
             if d["approval"].is_object() {
                 let mut a = Map::new();

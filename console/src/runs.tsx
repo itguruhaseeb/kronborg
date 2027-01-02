@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Badge, Empty, Page, Panel, Problem, count, num, useApi, when, named } from "./ui";
+import { Badge, Empty, Page, Panel, Problem, count, num, useApi, when, named, reviewer } from "./ui";
 
 interface Totals {
   tools: number;
@@ -31,6 +31,8 @@ interface Step {
   service?: string;
   risk?: string;
   effect?: string;
+  /** The reviewer who declared the effect, where the tool is a vendor's and cannot say it. */
+  effect_declared_by?: string;
   arguments?: string[] | null;
   confirmed?: boolean;
   preview?: boolean;
@@ -300,7 +302,7 @@ function Steps({ steps, start }: { steps: Step[]; start?: string }) {
                 <td className="stack">
                   {/* Two different things: the risk the gateway gives the tool, and the effect its definition declares and a reviewer accepted. */}
                   {s.risk && <Badge tone={s.risk === "read" ? "plain" : s.risk === "destructive" ? "bad" : "warn"}>{s.risk}</Badge>}
-                  {s.type === "tool" && s.risk && <small>{s.effect ? `declared effect: ${s.effect}` : "no accepted effect"}</small>}
+                  {s.type === "tool" && s.risk && <small>{s.effect ? `declared effect: ${s.effect}${s.effect_declared_by ? `, declared by the reviewer, not by the vendor: ${reviewer(s.effect_declared_by)}` : ""}` : "no accepted effect"}</small>}
                 </td>
                 <td className="wide">{(s.type === "tool" || s.type === "model") && <Badge tone={tone(s.outcome)}>{s.outcome.replaceAll("_", " ")}</Badge>}</td>
                 <td className="n nowrap">{s.ms === undefined ? "" : lasted(s.ms)}</td>

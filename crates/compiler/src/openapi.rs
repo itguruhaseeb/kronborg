@@ -338,6 +338,7 @@ fn operation(doc: &Value, path: &str, method: &str, item: &Value, op: &Value, au
         sensitive,
         findings,
         effect,
+        declared: None,
         quality: 0,
         est_tokens: 0,
         hash: String::new(),

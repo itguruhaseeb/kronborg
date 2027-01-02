@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { readStop, useFresh } from "./agents";
 import { type ApprovalRequest, type ArgumentLine, type Inbox, api } from "./api";
-import { Badge, Empty, Page, Panel, Problem, RiskBadge, useAction, useApi, when, named } from "./ui";
+import { Badge, Empty, Page, Panel, Problem, RiskBadge, useAction, useApi, when, named, whose } from "./ui";
 
 const who = (label: string) => named(label, label.replace(/^(operator|consumer):/, ""));
 
@@ -148,7 +148,7 @@ function Request({ r, whole, onDone }: { r: ApprovalRequest; whole: boolean; onD
         </div>
       </header>
       <div className="pad">
-        <p className="does">{r.effect.text}</p>
+        <p className="does">{whose(r.effect.text, r.effect.declared_by)}</p>
         <dl>
           <dt>Asked by</dt>
           <dd>
@@ -205,7 +205,7 @@ function Request({ r, whole, onDone }: { r: ApprovalRequest; whole: boolean; onD
         {asking === "approve" && (
           <div className="ask">
             <p>
-              <b>Approve this one call?</b> {r.effect.text} The approval is for exactly these arguments.
+              <b>Approve this one call?</b> {whose(r.effect.text, r.effect.declared_by)} The approval is for exactly these arguments.
             </p>
             {covered.length > 0 && (
               <p data-covered>

@@ -3,7 +3,7 @@ import { PauseButton, StatusOf, may, useFresh } from "./agents";
 import { type Agent, type Inbox, type Me, api } from "./api";
 import { AgentConnections } from "./connections";
 import { RunTable, type RunRow } from "./runs";
-import { Badge, Confirm, Field, Modal, Page, Panel, Problem, RiskBadge, Secret, count, num, useAction, useApi, when, named } from "./ui";
+import { Badge, Confirm, Field, Modal, Page, Panel, Problem, RiskBadge, Secret, count, num, useAction, useApi, when, named, reviewer, whose } from "./ui";
 
 /** Who says yes before a call that needs a person, by the server's setting. */
 const ASKS = {
@@ -21,7 +21,7 @@ interface Uses {
     of: number;
     through: string[];
     asks: keyof typeof ASKS;
-    tools: { name: string; title: string; risk: "read" | "write" | "destructive"; effect: string | null; service: string; asks_first: boolean }[];
+    tools: { name: string; title: string; risk: "read" | "write" | "destructive"; effect: string | null; effect_declared_by?: string | null; service: string; asks_first: boolean }[];
   }[];
   routes: { slug: string; name: string; enabled: boolean; models: { model: string; provider: string; format: string; priced: boolean; usable: boolean }[] }[];
   turned_off: { kind: "server" | "route"; slug: string; name: string }[];
@@ -164,7 +164,7 @@ export function AgentPage({ id, me, query = "" }: { id: string; me: Me; query?: 
                     <small className="mono">{r.tool}</small>
                   </td>
                   <td>{r.server.name}</td>
-                  <td>{r.effect.text}</td>
+                  <td>{whose(r.effect.text, r.effect.declared_by)}</td>
                   <td className="nowrap">{when(r.requested_at)}</td>
                 </tr>
               ))}
@@ -312,7 +312,7 @@ export function AgentPage({ id, me, query = "" }: { id: string; me: Me; query?: 
                     <td>
                       <RiskBadge risk={t.risk} />
                     </td>
-                    <td>{t.effect && t.effect !== "read" ? <Badge tone={t.effect === "irreversible" ? "bad" : "warn"}>{t.effect}</Badge> : (t.effect ?? "not declared")}</td>
+                    <td>{t.effect && t.effect !== "read" ? <Badge tone={t.effect === "irreversible" ? "bad" : "warn"}>{t.effect}</Badge> : (t.effect ?? "not declared")}{t.effect_declared_by && <small> by the reviewer, not by the vendor: {reviewer(t.effect_declared_by)}</small>}</td>
                     <td>{t.asks_first ? ASKS[s.asks] : "Nothing"}</td>
                   </tr>
                 ))}

@@ -1,6 +1,6 @@
 import { Fragment, type ReactNode, useMemo, useState } from "react";
-import { type Auth, type Declared, type Me, type Override, type Revision, type Risk, type Tool, api } from "./api";
-import { Badge, Empty, Page, Panel, Problem, RiskBadge, StatusBadge, count, go, num, useAction, useApi, when, named } from "./ui";
+import { type Auth, type Declared, type EffectClass, type Me, type Override, type Revision, type ReviewerDeclared, type Risk, type Tool, api } from "./api";
+import { Badge, Empty, Page, Panel, Problem, RiskBadge, StatusBadge, count, go, num, useAction, useApi, when, named, reviewer } from "./ui";
 
 interface Row {
   id: string;
@@ -263,6 +263,107 @@ const rank = { read: 0, write: 1, destructive: 2 } as const;
 const claim = (d: Declared | null | undefined, risk: Risk) => !!d && !d.in_force && rank[d.risk] < rank[risk];
 /** A declared preview that no reviewer has accepted. It would let one form of the call skip the confirmation. */
 const previewClaim = (d: Declared | null | undefined) => !!d && !!d.preview && !d.preview_accepted;
+const classWords: Record<EffectClass, string> = {
+  read: "Changes nothing",
+  reversible: "Can be undone",
+  compensable: "Can be made good, and a trace remains",
+  irreversible: "Cannot be undone",
+};
+/** A reviewer's declaration in a sentence, with whose word it is. */
+function said(d: ReviewerDeclared, names: Map<string, string>) {
+  const undoes = d.undo ? ` with ${names.get(d.undo) ?? d.undo}${d.within_spoken ? ` for ${d.within_spoken}` : ""}` : "";
+  const elsewhere = !d.undo && (d.class === "reversible" || d.class === "compensable") ? ", but not through the gateway" : "";
+  return `${classWords[d.class]}${undoes}${elsewhere}. Declared by the reviewer, not by the vendor: ${reviewer(d.by)}.`;
+}
+
+/**
+ * Whether a call of a vendor's tool can be undone. An MCP server has no way to say it, so a reviewer here can,
+ * and wherever that is shown it is shown as the reviewer's word.
+ */
+function ReviewerSays({
+  name,
+  now,
+  before,
+  others,
+  names,
+  editable,
+  onDeclare,
+}: {
+  name: string;
+  now?: ReviewerDeclared | null;
+  before?: ReviewerDeclared | null;
+  others: string[];
+  names: Map<string, string>;
+  editable: boolean;
+  onDeclare: (d: { class: EffectClass; undo?: string; within?: string } | null) => void;
+}) {
+  const [cls, setCls] = useState<EffectClass | "">(now?.class ?? "");
+  const [undo, setUndo] = useState(now?.undo ?? "");
+  const [within, setWithin] = useState(now?.within ?? "");
+  const undoable = cls === "reversible" || cls === "compensable";
+  const same = !!now && cls === now.class && (undoable ? undo : "") === (now.undo ?? "") && (undoable && undo ? within : "") === (now.within ?? "");
+  return (
+    <div className="effect">
+      <h4>Whether it can be undone</h4>
+      {now ? (
+        <p>{said(now, names)}</p>
+      ) : (
+        <p className="note">
+          An MCP server has no way to say whether a call of this tool can be undone, so an approver is told that nobody said. A reviewer can declare it here. Wherever it is shown,
+          it reads “declared by the reviewer, not by the vendor”, with the reviewer's name.
+        </p>
+      )}
+      {before && !now && (
+        <p className="note">
+          For the text before this one it was declared: {said(before, names)} The vendor has since changed this tool or the tool that undoes it, so that holds no longer. Declare it
+          again if it is still true.
+        </p>
+      )}
+      {editable && (
+        <p className="actions">
+          <select aria-label={`What a call of ${name} does`} value={cls} onChange={(x) => setCls(x.target.value as EffectClass | "")}>
+            <option value="">Nothing declared</option>
+            <option value="read">Changes nothing</option>
+            <option value="reversible">Can be undone</option>
+            <option value="compensable">Can be made good</option>
+            <option value="irreversible">Cannot be undone</option>
+          </select>
+          {undoable && (
+            <select aria-label={`The tool that undoes ${name}`} value={undo} onChange={(x) => setUndo(x.target.value)}>
+              <option value="">Not with a tool of this server</option>
+              {others.map((o) => (
+                <option key={o} value={o}>
+                  with {names.get(o) ?? o}
+                </option>
+              ))}
+            </select>
+          )}
+          {undoable && undo && (
+            <select aria-label={`For how long ${name} can be undone`} value={within} onChange={(x) => setWithin(x.target.value)}>
+              <option value="">No time stated</option>
+              {within && !["PT1H", "P1D", "P7D", "P30D"].includes(within) && <option value={within}>{within}</option>}
+              <option value="PT1H">for 1 hour</option>
+              <option value="P1D">for 1 day</option>
+              <option value="P7D">for 7 days</option>
+              <option value="P30D">for 30 days</option>
+            </select>
+          )}
+          {cls !== "" && !same && (
+            <button type="button" onClick={() => onDeclare({ class: cls, undo: undoable && undo ? undo : undefined, within: undoable && undo && within ? within : undefined })}>
+              Declare
+            </button>
+          )}
+          {now && (
+            <button type="button" className="quiet" onClick={() => onDeclare(null)}>
+              Take the declaration away
+            </button>
+          )}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** Anything in a declaration that waits for a reviewer. */
 const waiting = (d: Declared | null | undefined, risk: Risk) => claim(d, risk) || previewClaim(d);
 
@@ -451,6 +552,11 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
       await api("PATCH", `/revisions/${id}`, { overrides: { [name]: { ...r.overrides[name], ...change } } });
       await reload();
     });
+  const declare = (name: string, d: { class: EffectClass; undo?: string; within?: string } | null) =>
+    act.run(async () => {
+      await api("PATCH", `/revisions/${id}`, { declared: { [name]: d } });
+      await reload();
+    });
   const decide = (what: "approve" | "reject") =>
     act.run(async () => {
       // An approval says that the warning about the token address was on the page it was given from.
@@ -597,6 +703,10 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
                           <>
                             {e.declared.class} {waiting(e.declared, e.risk) && <Badge tone="warn">claim</Badge>}
                           </>
+                        ) : e.reviewer_declared ? (
+                          <>
+                            {e.reviewer_declared.class} <small>by the reviewer</small>
+                          </>
                         ) : (
                           "–"
                         )}
@@ -615,7 +725,19 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
                             editable={editable}
                             onDescription={(d) => patch(t.name, { description: d })}
                           >
-                            <Effect
+                            {e.reviewer_declares && (
+                              <ReviewerSays
+                                key={`${r.content_hash} ${t.name}`}
+                                name={t.name}
+                                now={e.reviewer_declared}
+                                before={e.reviewer_declared_before}
+                                others={r.effective.filter((x) => x.reviewer_declares && x.name !== t.name).map((x) => x.name)}
+                                names={new Map(r.effective.map((x) => [x.name, x.exposed_name]))}
+                                editable={editable && !act.busy}
+                                onDeclare={(d) => declare(t.name, d)}
+                              />
+                            )}
+                            {!e.reviewer_declares && <Effect
                               declared={e.declared}
                               risk={e.risk}
                               accepted={!!r.overrides[t.name]?.accept_effect}
@@ -628,7 +750,7 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
                                     : { accept_effect: true, accept_preview: what === "all" && !!e.declared?.preview ? true : undefined, risk: undefined },
                                 )
                               }
-                            />
+                            />}
                           </Detail>
                         </td>
                       </tr>
