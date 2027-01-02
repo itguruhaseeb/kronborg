@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Badge, Empty, Page, Panel, Problem, count, num, useApi, when, named, reviewer } from "./ui";
+import { Badge, Empty, Page, Panel, Problem, count, num, useApi, when, named, reviewer, labelled } from "./ui";
 
 interface Totals {
   tools: number;
@@ -69,7 +69,7 @@ interface RunList {
   more_before: string | null;
 }
 
-const agent = (caller: string) => named(caller, caller.replace(/^(consumer|agent):/, ""));
+const agent = (caller: string) => labelled(caller, caller.replace(/^(consumer|agent):/, ""));
 // A run of a few hundred tokens costs less than any coin, and "$0.00" would read as free.
 const money = (micro: number) =>
   micro > 0 && micro < 100 ? "under $0.0001" : (micro / 1e6).toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: micro < 1e6 ? 4 : 2 });

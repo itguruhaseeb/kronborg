@@ -2,7 +2,7 @@ import { type ReactNode, useEffect, useState } from "react";
 import { AgentsPanel, StopButton, may, readStop, useFresh } from "./agents";
 import type { Me, Overview } from "./api";
 import { CallsChart } from "./chart";
-import { Badge, Page, Panel, Problem, num, useApi, when, named } from "./ui";
+import { Badge, Page, Panel, Problem, num, useApi, when, named, labelled } from "./ui";
 
 /** Why the gateway stopped a call, in the words of the page. The gateway sends the reason as one word. */
 const REASONS: Record<string, string> = {
@@ -71,7 +71,7 @@ function Active({ o }: { o: Overview }) {
         )}
         {busiest.slice(0, 3).map((b) => (
           <li key={b.caller}>
-            {b.agent ? <a href={`#/agents/${b.agent}`}>{b.name}</a> : <span className="mono">{named(b.caller)}</span>}, {plural(b.calls, "call", "calls")}
+            {b.agent ? <a href={`#/agents/${b.agent}`}>{b.name}</a> : <span className="mono">{labelled(b.caller)}</span>}, {plural(b.calls, "call", "calls")}
             {b.paused && (
               <>
                 {" "}
