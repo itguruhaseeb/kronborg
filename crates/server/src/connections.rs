@@ -242,6 +242,26 @@ pub async fn reading_account(app: &App, s: &Service, watch: &Watch, reader: &str
     Ok(Some(v))
 }
 
+/// The word a page is sent back with where a sign-in turned out to be the reading account.
+const IS_READER: &str = "reading-account";
+/// And where it is the account that somebody signed in as for the reading account and has not confirmed yet.
+const WAITS_AS_READER: &str = "reading-account-waits";
+
+/// Whether an account at the server is the one the gateway reads the server's tools with, as the
+/// word that says which: the reading account, or the one somebody signed in as for it and has not
+/// confirmed yet. Told by the account's id as the server's token names it. A token that names no
+/// account is nobody's.
+async fn as_reading_account(app: &App, svc: &Service, account_key: &str) -> anyhow::Result<Option<&'static str>> {
+    if account_key.is_empty() {
+        return Ok(None);
+    }
+    if app.db.connection(&svc.id, READER).await?.is_some_and(|r| r.account_key == account_key) {
+        return Ok(Some(IS_READER));
+    }
+    let waits = app.db.watch(&svc.id).await?.reader_waits.is_some_and(|w| unconfirmed(&w) && w.account_key == account_key);
+    Ok(waits.then_some(WAITS_AS_READER))
+}
+
 /// How long a sign-in for the reading account waits for the one who signed in to confirm it.
 /// After that it is let go of and its tokens are handed back.
 const UNCONFIRMED_SECONDS: i64 = 3600;
@@ -1050,6 +1070,14 @@ struct Start {
     /// An administrator connects the reading account of an upstream MCP server where people sign in.
     #[serde(default)]
     reader: bool,
+    /// The one who connects was told that the server signed them in as the reading account, and
+    /// says that this is the account they mean. Without it such a sign-in connects nothing.
+    #[serde(default)]
+    same_as_reader: bool,
+    /// The one who connects means another account than the one their browser is signed in as at
+    /// the API, so the API is asked to show its sign-in page.
+    #[serde(default)]
+    another_account: bool,
 }
 
 /// Begins a connection: answers the address of the API's authorization server, and gives the
@@ -1064,6 +1092,11 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
         if !b.agent.is_empty() {
             return Err(bad("A connection is the reading account's or an agent's, not both."));
         }
+        if b.same_as_reader || b.another_account {
+            return Err(bad(
+                "`same_as_reader` and `another_account` are for a person's or an agent's connection, not for the reading account's.",
+            ));
+        }
         // Before any revision: the tools that a reviewer looks at are read with this account.
         let svc = service_by_slug(&app, &b.service).await?;
         if !reads(&svc) {
@@ -1071,6 +1104,9 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
         }
         svc
     } else {
+        if b.same_as_reader && b.another_account {
+            return Err(bad("Either the reading account's own account is meant, or another one, not both."));
+        }
         service_to_connect(&app, &b.service).await?
     };
     let set = settings(svc.identity.as_ref()).expect("found by its setting");
@@ -1124,16 +1160,17 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
         return Err(bad("This service's client secret has not been stored yet, so nobody can connect an account."));
     };
     let mut asked = set.asked_for();
-    if b.reader {
+    if b.reader || b.another_account {
         // The administrator's browser may be signed in at the server as themselves. The reading
         // account is another one, so the server is asked to have them sign in, whoever is signed in there.
+        // The same is asked for whoever got an account that they did not mean.
         asked.push(("prompt", "login"));
     }
     let (url, pending) = codeflow::start(&set.provider(&secret), &redirect_uri(&app, &svc.slug), &asked)
         .map_err(|_| bad("This service's authorization address cannot be used. An administrator has to correct it."))?;
     let remembered = json!({
         "flow": pending, "service": svc.id, "mark": set.mark(&bound), "owner": owner, "agent": back, "reader": b.reader,
-        "issuer": who.issuer, "subject": who.subject,
+        "same_as_reader": b.same_as_reader, "issuer": who.issuer, "subject": who.subject,
     });
     let mut r = Json(json!({ "url": url })).into_response();
     r.headers_mut()
@@ -1303,18 +1340,48 @@ async fn callback(
             }
         };
     }
+    // The mirror of the reading account's confirmation. A browser in which somebody signed in as
+    // the reading account is still signed in as it at the server, and the server gives that
+    // account again without a question. Nobody's calls run as the reading account by accident:
+    // the one who connects is told which account it is, and it is taken once they said so.
+    let mirror = match as_reading_account(&app, &svc, &row.account_key).await {
+        Ok(word) => word,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot read the reading account, so no account was connected");
+            return back(&safe, &from, "unreachable");
+        }
+    };
+    if let Some(word) = mirror.filter(|_| v["same_as_reader"].as_bool() != Some(true)) {
+        let detail = json!({
+            "sign_in": row.id, "owner": shown(&app, &owner), "account": row.upstream_subject, "confirmed_as_reading_account": word == IS_READER,
+            "reason": "the server signed them in as the account that this service's tools are read with, and whoever connects has not said that it is the account they mean",
+        });
+        record(&app, &who.label, "connection.reading_account", &svc.slug, "confirmation_needed", detail).await;
+        // Nothing was stored. What the server gave is let go of: it stays valid there while the
+        // reading account is that account, and the gateway has no copy.
+        if let Some(back) = held(&app, &svc, &row).await {
+            returned(&app, &row, &who.label, &svc.slug, back).await;
+        }
+        return back(&safe, &from, word);
+    }
     // What this owner had at the service before is replaced, and handed back afterwards.
     let before = app.db.connection(&svc.id, &owner).await.ok().flatten();
+    let mut detail = json!({
+        "connection": row.id, "owner": shown(&app, &owner), "account": row.upstream_subject, "scope": row.scope,
+        "renews": !row.refresh.is_empty(), "replaces": before.as_ref().map(|b| b.id.as_str()),
+    });
+    if mirror.is_some() {
+        // Said by the one who connects, after the page told them which account it is.
+        detail["same_as_reading_account"] = true.into();
+        detail["confirmed"] = true.into();
+    }
     let connected = Event {
         kind: "admin",
         actor: who.label.clone(),
         action: "connection.create".into(),
         target: svc.slug.clone(),
         outcome: "ok".into(),
-        detail: json!({
-            "connection": row.id, "owner": shown(&app, &owner), "account": row.upstream_subject, "scope": row.scope,
-            "renews": !row.refresh.is_empty(), "replaces": before.as_ref().map(|b| b.id.as_str()),
-        }),
+        detail,
     };
     let Ok(slot) = app.audit.reserve().await else {
         tracing::error!("the audit log takes no record, so no account was connected");
