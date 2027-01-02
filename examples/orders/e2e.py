@@ -330,8 +330,10 @@ def main():
 
     section("Who may do what")
     reader_id, reader = consumer("reader")
+    capped_id, capped = consumer("capped", daily_quota=2)
     narrow = server("narrow", members=[{"service_id": svc["id"], "exclude": ["reopenOrder"]}],
-                    access=[{"subject": f"agent:{reader_id}", "max_risk": "read"}, {"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
+                    access=[{"subject": f"agent:{reader_id}", "max_risk": "read"}, {"subject": f"agent:{capped_id}", "max_risk": "read"},
+                            {"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
     limited = server("limited", members=[{"service_id": svc["id"]}], rate_per_minute=3, access=[{"subject": f"consumer:{reader_id}", "max_risk": "read"}])
     search = server("search", mode="search", confirm_by="client", members=[{"service_id": svc["id"]}], access=[{"subject": f"consumer:{bot_id}", "max_risk": "destructive"}])
     settle()
@@ -351,6 +353,9 @@ def main():
     refused = sum("Rate limit" in text(r) for r in answers if r)
     # Five of eight, also when a minute of the clock turns during the loop: the limit looks at the last 60 seconds.
     check("a server limited to three calls a minute refuses the rest", refused == 5, f"{refused} of 8 refused")
+    answers = [Client(narrow, capped).call(T("getOrder"), {"id": 1001})[0] for _ in range(4)]
+    check("an agent with two calls a day gets two and is refused after them",
+          [bool(r) and r["isError"] for r in answers] == [False, False, True, True] and "quota" in text(answers[2]).lower(), str(answers)[:300])
     finder = Client(search, bot)
     two = finder.tools()
     result, error = finder.call("search_tools", {"query": "refund a customer's card"})
