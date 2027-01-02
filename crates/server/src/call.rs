@@ -361,10 +361,35 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
     if preview {
         rec.detail["preview"] = true.into();
     }
+    // The server's rules on arguments. A set that waits for its review decides nothing: what it
+    // would have done is counted and recorded, by rule and outcome. The set in effect can refuse
+    // the call or make it wait for a person, and never lets anything through: what risk, access
+    // and confirmation hold is held below as before. Neither record has a value of an argument.
+    if let Some(waiting) = &rq.server.rules.shadow {
+        let would = waiting.judge(rq.name, &args);
+        app.shadow.count(&rq.server.server.id, &would);
+        if would.holds() {
+            rec.detail["policy_shadow"] = would.record();
+        }
+    }
+    let ruled = rq.server.rules.live.as_ref().map(|set| set.judge(rq.name, &args)).filter(|v| v.holds());
+    if let Some(v) = &ruled {
+        rec.detail["policy"] = v.record();
+        for h in &v.hits {
+            app.metrics.policy_outcomes.with_label_values(&[h.outcome.as_str()]).inc();
+        }
+        if let Some(h) = v.refuses() {
+            stop!("policy_refused", format!("A rule of this server refuses this call: {}", show::label(&h.sentence)));
+        }
+    }
+    // What a person reads who is asked because of a rule. A rule holds the declared preview form
+    // of a call like any other: that a preview changes nothing is the API's claim, and a rule whose
+    // author trusts it says so in its condition.
+    let because: Vec<String> = ruled.iter().flat_map(|v| &v.hits).map(|h| h.words()).collect();
     // The tool that runs. After a wait for an approver it is the one served then, which has to be
     // the one the approval was given for.
     let mut tool = tool.clone();
-    if rq.server.server.confirm_at.is_some_and(|c| tool.tool.risk >= c) && !grant.skip_confirmation && !preview {
+    if (rq.server.server.confirm_at.is_some_and(|c| tool.tool.risk >= c) && !grant.skip_confirmation && !preview) || !because.is_empty() {
         // Who is asked: the person at the client, or an approver. A caller without an identity
         // cannot ask an approver, so where the server would let the client ask, it does.
         let by = rq.server.server.confirm_by;
@@ -385,7 +410,7 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
             let mut rounds = 0;
             let granted = loop {
                 rounds += 1;
-                match approvals::look(app, rq.server, rq.caller, &tool, &args, &rec.detail).await {
+                match approvals::look(app, rq.server, rq.caller, &tool, &args, &rec.detail, &because).await {
                     Look::Run(g) => break g,
                     Look::Refused { id, note } => {
                         rec.detail["approval"] = json!({ "id": id });
@@ -463,6 +488,12 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
             let same = now_served
                 .and_then(|s| s.tools.get(rq.name).filter(|t| s.grant(rq.caller, &t.name, t.tool.risk).is_some()))
                 .filter(|t| t.tool.hash == tool.tool.hash && t.digest == tool.digest);
+            // The rules may be other ones by now too. A person's yes does not outweigh a rule that refuses.
+            let refused = now_served.and_then(|s| s.rules.live.as_ref()).map(|set| set.judge(rq.name, &args));
+            if let Some(h) = refused.as_ref().and_then(|v| v.refuses()) {
+                rec.detail["policy"] = refused.as_ref().expect("it refuses").record();
+                stop!("policy_refused", format!("A rule of this server refuses this call: {}", show::label(&h.sentence)));
+            }
             match same {
                 Some(t) => tool = t.clone(),
                 None => stop!(
@@ -483,7 +514,7 @@ pub async fn run(app: &App, rq: Request<'_>) -> Outcome {
                         rec.detail["shown"] = json!({ "values": shown.values, "shortened": shown.shortened, "left_out": shown.left_out });
                     }
                     let _ = rec.finish("confirmation_requested").await;
-                    return Outcome::Result(ask(&tool, &shown, &state));
+                    return Outcome::Result(ask(&tool, &shown, &state, &because));
                 }
                 Confirmed::Ask(_) if rq.modern => {
                     let _ = rec.finish("confirmation_unavailable").await;
@@ -668,13 +699,15 @@ async fn confirm(
     }
 }
 
-fn ask(tool: &Exposed, shown: &Shown, state: &str) -> Value {
+fn ask(tool: &Exposed, shown: &Shown, state: &str, because: &[String]) -> Value {
     let (title, service) = (show::label(&tool.tool.title), show::label(&tool.service.service.name));
+    // The rules that made the call wait, in the words their authors gave them.
+    let held: String = because.iter().map(|b| format!("\nHeld because: {}", show::label(b))).collect();
     json!({
         "resultType": "input_required",
         "inputRequests": { CONFIRM_KEY: { "method": "elicitation/create", "params": {
             "mode": "form",
-            "message": format!("Allow \"{title}\" ({service}, {})?\n\n{}", tool.tool.risk.as_str(), shown.text),
+            "message": format!("Allow \"{title}\" ({service}, {})?{held}\n\n{}", tool.tool.risk.as_str(), shown.text),
             "requestedSchema": {
                 "type": "object",
                 "properties": { CONFIRM_KEY: { "type": "boolean", "title": "Run this call", "default": false } },

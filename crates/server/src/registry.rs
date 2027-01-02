@@ -836,12 +836,14 @@ pub async fn background(app: App) {
             _ = app.shutdown.cancelled() => {
                 // What was counted and not yet recorded goes into the log before the process ends.
                 app.record_refused(i64::MAX).await;
+                crate::policies::flush(&app).await;
                 return;
             }
         }
         n += 1;
         let now = chrono::Utc::now().timestamp();
         app.record_refused(now).await;
+        crate::policies::flush(&app).await;
         // The calls this replica has at upstreams, for an operator who stops an agent on another one.
         let mine = app.at_upstreams();
         if !mine.is_empty() || reported {

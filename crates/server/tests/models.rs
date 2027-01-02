@@ -50,6 +50,7 @@ async fn start_models(extra: &[&str]) -> Models {
     let route = json!({ "slug": "llm", "name": "Models", "providers": ["oa", "an"],
                         "access": [{ "subject": format!("agent:{agent}"), "models": ["mock-small", "mock-cl*"] }] });
     g.api("POST", "/model-routes", route).await.ok();
+    g.second_person_approves_route("llm").await;
     Models { g, mock, mock_url, agent, key }
 }
 
@@ -1416,4 +1417,373 @@ async fn a_body_that_names_a_field_twice_is_refused_and_never_sent() {
         m.g.http.post(format!("{}/models/llm/v1/chat/completions", m.g.url)).bearer_auth(&m.key).body(inside.clone()).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(m.seen(), 1);
+}
+
+#[tokio::test]
+async fn under_two_person_review_where_prompts_go_waits_for_a_second_person() {
+    let m = start_models(&["--two-person-review"]).await;
+    let other = Mock::default();
+    let there = serve(mock_models::router(other.clone())).await;
+    let provider = |base: &str, models: Value| json!({ "slug": "oa", "name": "Mock OpenAI", "format": "openai", "base_url": format!("{base}/mock/openai/v1"), "models": models });
+    let get = || async { m.g.api("GET", "/model-providers/oa", Value::Null).await.ok() };
+
+    // Another address, by an administrator: it waits, the rest of the request is in effect, and prompts go where they went.
+    let r = m.g.api("PUT", "/model-providers/oa", provider(&there, json!(["mock-small"]))).await;
+    assert_eq!((r.status, &r.body["waits"]), (202, &json!(true)), "{}", r.body);
+    let p = get().await;
+    let change = p["credential_change"].clone();
+    assert_eq!((&p["base_url"], &p["models"]), (&json!(format!("{}/mock/openai/v1", m.mock_url)), &json!(["mock-small"])));
+    assert_eq!(
+        (&change["base_url"], &change["credential"], &change["stored_by_you"], &change["lapsed"]),
+        (&json!(format!("{there}/mock/openai/v1")), &json!("kept"), &json!(true), &json!(false)),
+        "{p}"
+    );
+    assert_eq!(m.openai(&chat("hello")).await.status, 200);
+    assert_eq!((m.seen(), other.with(|d| d.seen.len())), (1, 0));
+    // The same request again leaves the change that waits as it is.
+    assert_eq!(m.g.api("PUT", "/model-providers/oa", provider(&there, json!(["mock-small"]))).await.status, 202);
+    assert_eq!(get().await["credential_change"]["mark"], change["mark"]);
+
+    // A credential stored now is for where prompts would go, and waits with the address.
+    let r = m.g.api("PUT", "/model-providers/oa/credential", json!({ "secret": "sk-for-the-new-place-5678" })).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let p = get().await;
+    let mark = p["credential_change"]["mark"].as_str().unwrap().to_string();
+    assert_eq!((&p["credential_change"]["credential"], &p["credential"]["host"]), (&json!("new"), &json!(m.mock_url)), "{p}");
+    assert!(!p.to_string().contains("sk-for-the-new-place"), "{p}");
+
+    // Whoever stored it cannot approve it, a role without review cannot, and a decision names the change.
+    let decide = |mark: &str| json!({ "mark": mark, "note": "looked at the address" });
+    assert_eq!(m.g.api("POST", "/model-providers/oa/approve-credential-change", decide(&mark)).await.status, 403);
+    let publisher = m.g.operator("pia", &["publisher"]).await;
+    assert_eq!(m.g.api_as(&publisher, "POST", "/model-providers/oa/approve-credential-change", decide(&mark)).await.status, 403);
+    let second = m.g.operator("rita", &["reviewer"]).await;
+    let old = change["mark"].as_str().unwrap();
+    assert_eq!(m.g.api_as(&second, "POST", "/model-providers/oa/approve-credential-change", decide(old)).await.status, 409);
+    assert_eq!((m.openai(&chat("hello")).await.status, other.with(|d| d.seen.len())), (200, 0));
+
+    // A second person puts it in effect: prompts go to the new place with the credential stored for it.
+    m.g.api_as(&second, "POST", "/model-providers/oa/approve-credential-change", decide(&mark)).await.ok();
+    let p = get().await;
+    assert_eq!(
+        (&p["base_url"], &p["credential"]["usable"], &p["credential_change"]),
+        (&json!(format!("{there}/mock/openai/v1")), &json!(true), &Value::Null),
+        "{p}"
+    );
+    m.openai(&chat("hello")).await;
+    let seen = other.with(|d| d.seen.clone());
+    assert_eq!((seen.len(), seen[0].header("authorization")), (1, Some("Bearer sk-for-the-new-place-5678")));
+    assert_eq!(m.g.api_as(&second, "POST", "/model-providers/oa/approve-credential-change", decide(&mark)).await.status, 409);
+
+    // A new secret for the same host is no other setting, and does not wait.
+    let r = m.g.api("PUT", "/model-providers/oa/credential", json!({ "secret": KEY })).await;
+    assert_eq!((r.status, &r.body["credential_change"]), (200, &Value::Null), "{}", r.body);
+    // No credential at all is another one. Turned down, the provider keeps what it has.
+    let r = m.g.api("PUT", "/model-providers/oa/credential", json!({ "secret": "" })).await;
+    assert_eq!((r.status, &r.body["credential_change"]["credential"]), (202, &json!("removed")), "{}", r.body);
+    let mark = r.body["credential_change"]["mark"].as_str().unwrap().to_string();
+    m.g.api_as(&second, "POST", "/model-providers/oa/reject-credential-change", decide(&mark)).await.ok();
+    let p = get().await;
+    assert_eq!((&p["credential"]["stored"], &p["credential_change"]), (&json!(true), &Value::Null), "{p}");
+    // Another kind of provider waits like another address.
+    let mut as_anthropic = provider(&there, json!(["mock-small"]));
+    as_anthropic["format"] = "anthropic".into();
+    assert_eq!(m.g.api("PUT", "/model-providers/oa", as_anthropic).await.status, 202);
+    assert_eq!(get().await["format"], "openai");
+
+    // A provider that no route uses carries nobody's prompts: its address is changed at once.
+    let unused =
+        json!({ "slug": "x", "name": "X", "format": "openai", "base_url": format!("{}/mock/openai/v1", m.mock_url), "models": [] });
+    m.g.api("POST", "/model-providers", unused.clone()).await.ok();
+    let mut moved = unused;
+    moved["base_url"] = format!("{there}/mock/openai/v1").into();
+    assert_eq!(m.g.api("PUT", "/model-providers/x", moved).await.status, 200);
+
+    // Once no route uses the provider, its credential is one person's again. What waited was stored beside
+    // another state of it, so it ends with a record and cannot be approved afterwards.
+    let waiting = get().await["credential_change"]["mark"].as_str().unwrap().to_string();
+    assert_eq!(m.g.api("DELETE", "/model-routes/llm", Value::Null).await.status, 204);
+    let r = m.g.api("PUT", "/model-providers/oa/credential", json!({ "secret": "" })).await;
+    assert_eq!((r.status, &r.body["credential_change"]), (200, &Value::Null), "{}", r.body);
+    assert_eq!(m.g.api_as(&second, "POST", "/model-providers/oa/approve-credential-change", decide(&waiting)).await.status, 409);
+    let ended: Vec<Value> =
+        m.g.audit("limit=1000").await.into_iter().filter(|r| r["action"] == "model_provider.credential.ended").collect();
+    assert_eq!((ended.len(), &ended[0]["detail"]["mark"]), (1, &json!(waiting)), "{ended:?}");
+
+    // The records name who stored, who decided and where prompts would go, and hold no credential.
+    let records = m.g.audit("limit=1000").await;
+    let of = |action: &str| records.iter().filter(|r| r["action"] == action).count();
+    assert_eq!(
+        (of("model_provider.credential.proposed"), of("model_provider.credential.approved"), of("model_provider.credential.rejected")),
+        (4, 1, 1)
+    );
+    let approved = records.iter().find(|r| r["action"] == "model_provider.credential.approved").unwrap();
+    assert_eq!(
+        (&approved["actor"], &approved["detail"]["stored_by"], &approved["detail"]["credential"]),
+        (&json!("operator:rita"), &json!("operator:bootstrap"), &json!("new")),
+        "{approved}"
+    );
+    let all = json!(records).to_string();
+    assert!(!all.contains("sk-for-the-new-place") && !all.contains(KEY), "a credential is in a record");
+}
+
+#[tokio::test]
+async fn without_two_person_review_an_administrator_moves_a_provider_alone() {
+    let m = start_models(&[]).await;
+    let other = Mock::default();
+    let there = serve(mock_models::router(other.clone())).await;
+    let moved = json!({ "slug": "oa", "name": "Mock OpenAI", "format": "openai", "base_url": format!("{there}/mock/openai/v1"), "models": ["mock-small"] });
+    let r = m.g.api("PUT", "/model-providers/oa", moved).await;
+    assert_eq!(
+        (r.status, &r.body["credential_change"], &r.body["base_url"]),
+        (200, &Value::Null, &json!(format!("{there}/mock/openai/v1"))),
+        "{}",
+        r.body
+    );
+    assert_eq!(m.g.api("PUT", "/model-providers/oa/credential", json!({ "secret": "" })).await.status, 200);
+}
+
+/// The way around the rule for a provider's address: leave the provider alone, and give the route
+/// another one. With two-person review nobody alone makes a route's prompts go to an address they
+/// did not go to before.
+/// The route and the provider are two documents. A provider that gets another address in the very
+/// moment a second person lets it into a route, by a write that no check saw, gets no prompt: the
+/// route sends only to what it let in.
+#[tokio::test]
+async fn a_provider_moved_in_the_moment_a_route_takes_it_gets_no_prompt() {
+    use kronborg::models::{Provider, store};
+    let m = start_models(&["--two-person-review"]).await;
+    let (approved, moved) = (Mock::default(), Mock::default());
+    // Both on one host, so that the provider's key stays usable where it is moved to: the guard is what keeps prompts away, not a missing key.
+    let there =
+        serve(axum::Router::new().nest("/b", mock_models::router(moved.clone())).merge(mock_models::router(approved.clone()))).await;
+    let reached = |mock: &Mock| mock.with(|d| d.seen.len());
+    let second = m.g.operator("rita", &["reviewer"]).await;
+    let provider = json!({ "slug": "x2", "name": "x2", "format": "openai", "base_url": format!("{there}/mock/openai/v1"), "models": ["mock-small"], "secret": KEY });
+    assert_eq!(m.g.api("POST", "/model-providers", provider).await.status, 201);
+    let route = json!({ "slug": "llm", "name": "Models", "providers": ["x2", "an"], "access": [{ "subject": format!("agent:{}", m.agent), "models": ["mock-small", "mock-cl*"] }] });
+    let get = || async { m.g.api("GET", "/model-routes/llm", Value::Null).await.ok() };
+    let approve = || async {
+        let mark = get().await["providers_change"]["mark"].clone();
+        m.g.api_as(&second, "POST", "/model-routes/llm/approve-providers", json!({ "mark": mark, "note": "" })).await
+    };
+    assert_eq!(m.g.api("PUT", "/model-routes/llm", route.clone()).await.status, 202);
+    assert_eq!(approve().await.status, 200);
+    assert_eq!((m.openai(&chat("hello")).await.status, reached(&approved)), (200, 1));
+
+    // The write that a check could not see: the provider as it would be after a move that found no route using it yet.
+    let id = get().await["provider_list"][0]["id"].as_str().unwrap().to_string();
+    let to = format!("{there}/b/mock/openai/v1");
+    store::modify(&m.g.app.db, store::Docs::Providers, &id, |p: &mut Provider| {
+        p.base_url = to.clone();
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .await
+    .unwrap();
+    m.g.app.commit().await.unwrap();
+    let r = m.openai(&chat("hello")).await;
+    assert_ne!(r.status, 200, "{}", r.text);
+    assert_eq!((reached(&moved), reached(&approved)), (0, 1), "nothing goes to an address nobody approved for this route");
+    let seen = get().await;
+    assert_eq!(seen["held_back"][0]["slug"], json!("x2"), "{seen}");
+
+    // Named again it is not a provider the route has: it waits, with the address it has now, for a second person.
+    let r = m.g.api("PUT", "/model-routes/llm", route.clone()).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let waiting = get().await;
+    assert_eq!(
+        (&waiting["providers_change"]["providers"][0]["base_url"], &waiting["providers_change"]["providers"][0]["adds"]),
+        (&json!(to), &json!(true))
+    );
+    assert_eq!(
+        m.g.api("POST", "/model-routes/llm/approve-providers", json!({ "mark": waiting["providers_change"]["mark"], "note": "" }))
+            .await
+            .status,
+        403
+    );
+    m.openai(&chat("hello")).await;
+    assert_eq!(reached(&moved), 0);
+    assert_eq!(approve().await.status, 200);
+    let after = get().await;
+    assert!(after["held_back"].is_null() && after["let_in"].is_null(), "{after}");
+    m.openai(&chat("hello")).await;
+    assert_eq!(reached(&moved), 1, "approved for this route at this address, prompts go there");
+
+    // A move that a second person approves is followed by the route: it goes on sending, to the new address.
+    let back =
+        json!({ "slug": "x2", "name": "x2", "format": "openai", "base_url": format!("{there}/mock/openai/v1"), "models": ["mock-small"] });
+    let r = m.g.api("PUT", "/model-providers/x2", back).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let mark = m.g.api("GET", "/model-providers/x2", Value::Null).await.ok()["credential_change"]["mark"].clone();
+    m.g.api_as(&second, "POST", "/model-providers/x2/approve-credential-change", json!({ "mark": mark, "note": "" })).await.ok();
+    assert!(get().await["held_back"].is_null());
+    assert_eq!((m.openai(&chat("hello")).await.status, reached(&approved), reached(&moved)), (200, 2, 1));
+}
+
+/// The same by the two requests themselves, many times: a second person approves a provider for a
+/// route while the one who stored that moves the provider. Whatever each request answers, no prompt
+/// reaches the address that nobody approved for the route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approving_a_routes_provider_while_it_is_moved_never_sends_a_prompt_to_the_other_address() {
+    let m = start_models(&["--two-person-review"]).await;
+    let (approved, moved) = (Mock::default(), Mock::default());
+    // Both on one host, so that the credential stays usable where the provider is moved to.
+    let host = serve(axum::Router::new().nest("/b", mock_models::router(moved.clone())).merge(mock_models::router(approved.clone()))).await;
+    let (a, b) = (format!("{host}/mock/openai/v1"), format!("{host}/b/mock/openai/v1"));
+    let second = m.g.operator("rita", &["reviewer"]).await;
+    let provider = |url: &str| json!({ "slug": "x2", "name": "x2", "format": "openai", "base_url": url, "models": ["mock-small"] });
+    let mut first = provider(&a);
+    first["secret"] = json!(KEY);
+    assert_eq!(m.g.api("POST", "/model-providers", first).await.status, 201);
+    let route = |providers: Value| json!({ "slug": "llm", "name": "Models", "providers": providers, "access": [{ "subject": format!("agent:{}", m.agent), "models": ["mock-small", "mock-cl*"] }] });
+    let mut outcomes = std::collections::BTreeMap::new();
+    for round in 0..40u64 {
+        // As at the start: the route without the provider, the provider at the first address, nothing waiting.
+        let r = m.g.api("PUT", "/model-routes/llm", route(json!(["an"]))).await;
+        if let Some(mark) = r.ok()["providers_change"]["mark"].as_str() {
+            m.g.api("POST", "/model-routes/llm/reject-providers", json!({ "mark": mark, "note": "" })).await.ok();
+        }
+        let p = m.g.api("GET", "/model-providers/x2", Value::Null).await.ok();
+        if let Some(mark) = p["credential_change"]["mark"].as_str() {
+            m.g.api("POST", "/model-providers/x2/reject-credential-change", json!({ "mark": mark, "note": "" })).await.ok();
+        }
+        assert_eq!(m.g.api("PUT", "/model-providers/x2", provider(&a)).await.status, 200, "no route uses it");
+        let stored = m.g.api("PUT", "/model-routes/llm", route(json!(["x2", "an"]))).await;
+        assert_eq!(stored.status, 202, "{}", stored.body);
+        let mark = stored.ok()["providers_change"]["mark"].clone();
+        let gap = std::time::Duration::from_micros(round * 100 % 2000);
+        let (late_approval, late_move) = if round % 2 == 0 { (gap, Default::default()) } else { (Default::default(), gap) };
+        let approve = async {
+            tokio::time::sleep(late_approval).await;
+            m.g.api_as(&second, "POST", "/model-routes/llm/approve-providers", json!({ "mark": mark, "note": "" })).await.status
+        };
+        let moving = async {
+            tokio::time::sleep(late_move).await;
+            m.g.api("PUT", "/model-providers/x2", provider(&b)).await.status
+        };
+        let answers = tokio::join!(approve, moving);
+        *outcomes.entry(answers).or_insert(0) += 1;
+        m.openai(&chat("hello")).await;
+        assert_eq!(moved.with(|d| d.seen.len()), 0, "round {round}, approval and move answered {answers:?}");
+    }
+    eprintln!("approval and move answered: {outcomes:?}");
+}
+
+#[tokio::test]
+async fn under_two_person_review_one_more_provider_in_a_route_waits_for_a_second_person() {
+    let m = start_models(&["--two-person-review"]).await;
+    let other = Mock::default();
+    let there = serve(mock_models::router(other.clone())).await;
+    let elsewhere = other.clone();
+    let went_elsewhere = move || elsewhere.with(|d| d.seen.len());
+    let provider = |slug: &str, base: &str| json!({ "slug": slug, "name": slug, "format": "openai", "base_url": format!("{base}/mock/openai/v1"), "models": ["mock-small"], "secret": KEY });
+    let route = |providers: Value| json!({ "slug": "llm", "name": "Models", "providers": providers, "access": [{ "subject": format!("agent:{}", m.agent), "models": ["mock-small", "mock-cl*"] }] });
+    let get = || async { m.g.api("GET", "/model-routes/llm", Value::Null).await.ok() };
+    let slugs =
+        |r: &Value| r["provider_list"].as_array().unwrap().iter().map(|p| p["slug"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let decide = |mark: &Value| json!({ "mark": mark, "note": "read the addresses" });
+    let second = m.g.operator("rita", &["reviewer"]).await;
+    assert_eq!(slugs(&get().await), ["oa", "an"], "the route's first providers were approved by a second person");
+
+    // One administrator adds a provider at another address. No route names it, so that is in effect at once.
+    assert_eq!(m.g.api("POST", "/model-providers", provider("elsewhere", &there)).await.status, 201);
+    // And names it in the route in place of the first. Taking one out is in effect; the new one waits.
+    let r = m.g.api("PUT", "/model-routes/llm", route(json!(["elsewhere", "an"]))).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let waiting = get().await;
+    let change = waiting["providers_change"].clone();
+    assert_eq!(slugs(&waiting), ["an"], "{waiting}");
+    assert_eq!(
+        (&change["providers"][0]["slug"], &change["providers"][0]["adds"], &change["providers"][1]["adds"]),
+        (&json!("elsewhere"), &json!(true), &json!(false)),
+        "{change}"
+    );
+    assert_eq!(
+        (&change["providers"][0]["base_url"], &change["stored_by_you"], &change["lapsed"]),
+        (&json!(format!("{there}/mock/openai/v1")), &json!(true), &json!(false))
+    );
+    // No prompt goes there, and none to a provider that was taken out.
+    let (before, r) = (m.seen(), m.openai(&chat("hello")).await);
+    assert_ne!(r.status, 200, "{}", r.text);
+    assert_eq!((went_elsewhere(), m.seen()), (0, before));
+    // The same list again is the same change. Whoever stored it cannot approve it, nor can a role without review, nor a stale mark.
+    assert_eq!(m.g.api("PUT", "/model-routes/llm", route(json!(["elsewhere", "an"]))).await.status, 202);
+    assert_eq!(get().await["providers_change"]["mark"], change["mark"]);
+    assert_eq!(m.g.api("POST", "/model-routes/llm/approve-providers", decide(&change["mark"])).await.status, 403);
+    let publisher = m.g.operator("pia", &["publisher"]).await;
+    assert_eq!(m.g.api_as(&publisher, "POST", "/model-routes/llm/approve-providers", decide(&change["mark"])).await.status, 403);
+    assert_eq!(m.g.api_as(&publisher, "POST", "/model-routes/llm/reject-providers", decide(&change["mark"])).await.status, 403);
+    assert_eq!(m.g.api_as(&second, "POST", "/model-routes/llm/approve-providers", decide(&json!("rpc_other"))).await.status, 409);
+    m.openai(&chat("hello")).await;
+    assert_eq!(went_elsewhere(), 0);
+    // Whoever stored it takes it back, and the route is as it was left.
+    m.g.api("POST", "/model-routes/llm/reject-providers", decide(&change["mark"])).await.ok();
+    assert_eq!((slugs(&get().await), get().await["providers_change"].is_null()), (vec!["an".to_string()], true));
+
+    // Out of the route, moved, and put back: coming back waits like coming new.
+    let r = m.g.api("PUT", "/model-routes/llm", route(json!(["oa", "an"]))).await;
+    assert_eq!(r.status, 202, "oa was taken out above, so it comes back: {}", r.body);
+    m.g.api_as(&second, "POST", "/model-routes/llm/approve-providers", decide(&get().await["providers_change"]["mark"])).await.ok();
+    assert_eq!(m.openai(&chat("hello")).await.status, 200);
+    assert_eq!(m.g.api("PUT", "/model-routes/llm", route(json!(["an"]))).await.status, 200, "taking one out is in effect at once");
+    // The provider as it is changed: a change takes no secret, which has a request of its own.
+    let oa_at = |base: &str| {
+        let mut p = provider("oa", base);
+        p.as_object_mut().unwrap().remove("secret");
+        p
+    };
+    assert_eq!(
+        m.g.api("PUT", "/model-providers/oa", oa_at(&there)).await.status,
+        200,
+        "no route sends to it, so its address is one person's"
+    );
+    m.g.api("PUT", "/model-providers/oa/credential", json!({ "secret": KEY })).await.ok();
+    assert_eq!(m.g.api("PUT", "/model-routes/llm", route(json!(["oa", "an"]))).await.status, 202);
+    let before = m.seen();
+    assert_ne!(m.openai(&chat("hello")).await.status, 200);
+    assert_eq!((went_elsewhere(), m.seen()), (0, before));
+    let mark = get().await["providers_change"]["mark"].clone();
+    assert_eq!(m.g.api("POST", "/model-routes/llm/approve-providers", decide(&mark)).await.status, 403);
+    assert_eq!(went_elsewhere(), 0);
+
+    // While it waits the provider moves once more. What the second person would approve is no longer what was stored: it lapses.
+    let third = serve(mock_models::router(Mock::default())).await;
+    assert_eq!(m.g.api("PUT", "/model-providers/oa", oa_at(&third)).await.status, 200);
+    assert_eq!(get().await["providers_change"]["lapsed"], json!(true));
+    let r = m.g.api_as(&second, "POST", "/model-routes/llm/approve-providers", decide(&mark)).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!((slugs(&get().await), get().await["providers_change"].is_null()), (vec!["an".to_string()], true));
+    let ended = m.g.audit("limit=20").await.into_iter().find(|r| r["action"] == "model_route.providers.ended").expect("recorded");
+    assert!(ended["detail"]["reason"].as_str().unwrap().contains("another address"), "{ended}");
+
+    // Stored again and approved by a second person, prompts go there.
+    assert_eq!(m.g.api("PUT", "/model-providers/oa", oa_at(&there)).await.status, 200);
+    m.g.api("PUT", "/model-providers/oa/credential", json!({ "secret": KEY })).await.ok();
+    assert_eq!(m.g.api("PUT", "/model-routes/llm", route(json!(["oa", "an"]))).await.status, 202);
+    m.g.api_as(&second, "POST", "/model-routes/llm/approve-providers", decide(&get().await["providers_change"]["mark"])).await.ok();
+    assert_eq!((m.openai(&chat("hello")).await.status, went_elsewhere()), (200, 1));
+    let actions: Vec<String> = m.g.audit("limit=100").await.iter().filter_map(|r| r["action"].as_str().map(String::from)).collect();
+    for a in ["model_route.providers.proposed", "model_route.providers.approved", "model_route.providers.rejected"] {
+        assert!(actions.iter().any(|x| x == a), "{a} in {actions:?}");
+    }
+
+    // A route that is removed and made again under its name sends nowhere until a second person has looked.
+    assert_eq!(m.g.api("DELETE", "/model-routes/llm", Value::Null).await.status, 204);
+    let r = m.g.api("POST", "/model-routes", route(json!(["elsewhere"]))).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert!(slugs(&r.body).is_empty() && r.body["providers_change"]["providers"][0]["slug"] == "elsewhere", "{}", r.body);
+    let gone = went_elsewhere();
+    assert_ne!(m.openai(&chat("hello")).await.status, 200);
+    assert_eq!(went_elsewhere(), gone);
+}
+
+/// Without two-person review a route's providers are one administrator's, as before.
+#[tokio::test]
+async fn without_two_person_review_a_routes_providers_are_in_effect_at_once() {
+    let m = start_models(&[]).await;
+    let r = m.g.api("GET", "/model-routes/llm", Value::Null).await.ok();
+    assert!(r["providers_change"].is_null() && r["provider_list"].as_array().unwrap().len() == 2, "{r}");
+    let route = json!({ "slug": "llm", "name": "Models", "providers": ["an", "oa"], "access": [] });
+    let r = m.g.api("PUT", "/model-routes/llm", route).await;
+    assert_eq!((r.status, r.body["providers_change"].is_null()), (200, true), "{}", r.body);
 }

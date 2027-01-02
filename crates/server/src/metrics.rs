@@ -21,6 +21,7 @@ pub struct Metrics {
     pub approvals_waiting: IntGauge,
     pub approvals_held: IntGauge,
     pub approval_notices: IntCounterVec,
+    pub policy_outcomes: IntCounterVec,
 }
 
 const BUCKETS: &[f64] = &[0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
@@ -84,6 +85,11 @@ impl Metrics {
             approval_notices: counter(
                 "kronborg_approval_notices_total",
                 "Notices about waiting approvals, by whether they were delivered.",
+                &["outcome"],
+            ),
+            policy_outcomes: counter(
+                "kronborg_policy_outcomes_total",
+                "Calls that a rule on arguments in effect held, refused or could not evaluate, by outcome.",
                 &["outcome"],
             ),
             registry,

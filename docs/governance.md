@@ -225,6 +225,54 @@ A call that uses an operation's [declared preview](#declared-effects) is not con
 
 The client shows the question, so a malicious client could answer it by itself. Confirmation by the client protects people from a mistaken or manipulated model, not from their own client. For that, use access rules, or the approvals inbox, where the yes comes from somebody else.
 
+## Rules on arguments
+
+Risk and access decide by which tool is called. A rule decides by what the call says: "refunds over 100 need a person". Each MCP server has a set of rules, under **Rules on arguments** on its page:
+
+```yaml
+rules:
+  - id: refunds-over-100
+    sentence: Refunds over 100 need a person
+    tools: [shop_refundOrder]
+    when: args.body.amount > 100
+    effect: ask
+  - id: no-refund-over-1000
+    sentence: Nobody refunds more than 1000 through an agent
+    tools: [shop_refundOrder]
+    when: args.body.amount > 1000
+    effect: refuse
+```
+
+| Key | Meaning |
+|---|---|
+| `id` | The rule's name in records: lowercase letters, digits and hyphens |
+| `sentence` | What people read: the approver of a call the rule holds, and the caller of a call it refuses. One line |
+| `tools` | The tools it is about, by their names on this server, or `*` for all of them |
+| `when` | The condition, in [CEL](https://cel.dev). `args` are the call's arguments and `tool` is the tool's name. A tool made from an API has its request body under `args.body` |
+| `effect` | `ask`: the call waits for a person. `refuse`: the call is not run, and the caller is told the sentence |
+
+**Rules only narrow.** There is no effect that lets a call through. A call that a rule does not hold is held by risk, access and confirmation exactly as without rules, and a rule that asks holds a caller whom an access rule exempts from confirmation. Who is asked is the server's **Who is asked** setting: the person at the client reads "Held because:" and the sentence in the question, and an approver reads it on the request under Approvals, beside the arguments. A rule that refuses wins over rules that ask, and an approver's yes does not outweigh it. A rule holds the form of a call that the API declares a preview like any other form: write `!(has(args.dry_run) && args.dry_run)` into the condition where the preview should pass.
+
+**What cannot be evaluated waits.** A rule whose condition fails for a call makes that call wait for a person, with the reason "the rule could not be evaluated" and the rule's name: an amount sent as text where the rule compares numbers, an argument that is missing, an answer that is neither yes nor no, a division by zero. The same holds for a limit: the loops of one condition go round at most 10,000 times for one call, and all rules of a set together have 25 milliseconds. Nothing of this lets a call through, drops a rule silently or refuses on its own. Write `has(args.body.amount) && args.body.amount > 100` where a missing amount should pass. CEL's `&&` and `||` are as in CEL: `false && ...` is no, whatever the other side would have been.
+
+**A set is reviewed.** An administrator proposes a set, through the page or `PUT /api/servers/{id}/policies`, and it waits. An operator with the `reviewer` or `admin` role approves or turns down exactly the set they read: the decision names its hash, so a set that was changed meanwhile is another set and is not approved by it. With two-person review on, whoever proposed a set cannot approve it. Taking every rule away is a change like any other. A set is refused when it is proposed if a condition cannot be read, names a tool the server does not have, or names an argument that a tool in its scope does not have.
+
+**What a waiting set would hold less** is shown first, above its rules: each rule of the set in effect that it takes away, that would ask where it refuses now, or that would be about fewer tools, and each rule with another condition, with the condition in effect beside it. Whether another condition holds less is for the reader to judge.
+
+**A waiting set is tried on the calls that come.** Until it is decided, a waiting set decides nothing. For every call it says what it would have done, and that is counted by rule and shown to the reviewer: how many calls it looked at, and how many each rule would have held, refused, or could not evaluate. Rules cannot be tried on past calls, because the audit log holds no argument values.
+
+**On record.** A call that a rule held or refused says so in its record: `policy` with the set's hash and, for each rule, its name and `ask`, `refuse` or `unevaluated` (with `error`, `not_yes_or_no`, `limit` or `argument_gone`). A refused call has the outcome `policy_refused`. What a waiting set would have done is in `policy_shadow`, in the same form. Proposing, approving and turning down are `policy.proposed`, `policy.approved` (with the counts) and `policy.rejected`. No record, log line, metric or span holds a value of an argument or what a condition was given. The metric `kronborg_policy_outcomes_total` counts by outcome.
+
+**When a tool changes.** A revision that changes or takes away the input of a tool that a rule is about shows the rule on its review page. If the revision goes live and a rule names an argument the tool no longer has, every call of that tool waits for a person until the rules are changed, and the server's page says so beside the rule. A rule about a tool that is no longer on the server holds nothing, which the page says too.
+
+**When tools get other names.** A rule names a tool by its name on the server, and a rule whose tool is called otherwise holds nothing. A change of the server that gives tools other names while they stay, which is what turning the service's name in front of tool names on or off does, is therefore refused while a rule names one of them by the name it has now, in the set in effect or in the one that waits. The refusal lists the rules and the names. Change the set first so that it no longer names these tools (`*` and a condition on `tool` holds under either name), have it approved, and make the change then.
+
+**In files.** With [config as code](config-as-code.md), a server's rules are the file `rules/<server>.yaml`. `kronborg apply` proposes what the file says as a set that waits, and never approves one.
+
+**Cost.** Measured on a 4-core cloud machine, 50 rules add 0.07 ms to a call at the median and 0.2 ms at the 99th of 100 (`cargo test --release -p kronborg --lib fifty_rules -- --nocapture`).
+
+**Limits.** At most 100 rules in a set, and 2,000 bytes in a condition. Rules are per server: there is no rule for all servers or for one agent. A condition sees the arguments and the tool's name, not the caller, the time or earlier calls. The gateway of 0.3 and earlier does not know rules: while replicas of both versions run, a call through an older one is not held by a rule.
+
 ## Approvals inbox
 
 An agent that runs by itself has no person at its client to ask. On a server where an approver is asked, a call that needs a yes waits in the console under **Approvals** until an operator with the `approver` role approves or refuses it. The caller never decides about its own call.

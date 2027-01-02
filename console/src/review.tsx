@@ -593,6 +593,26 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
         </p>
       )}
       <CredentialPanel r={r} />
+      {!!r.rules?.length && (
+        <Panel title="Rules on arguments that this touches" note="These rules are about a tool whose input this revision changes or takes away.">
+          <ul className="changes" data-rules-touched>
+            {r.rules.map((x) => (
+              <li key={`${x.server} ${x.state} ${x.rule} ${x.tool}`}>
+                <a href={`#/servers/${x.server}`}>{x.server}</a>, {x.state}: {x.sentence} <span className="mono">({x.rule}, {x.tool})</span>{" "}
+                {x.removed ? (
+                  <Badge tone="warn">the tool goes, so the rule holds nothing</Badge>
+                ) : x.gone.length ? (
+                  <Badge tone="bad">
+                    names {x.gone.join(", ")}, which the tool no longer has: once this is live, every call of the tool waits for a person until the rules are changed
+                  </Badge>
+                ) : (
+                  <Badge>the arguments it names stay</Badge>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Panel>
+      )}
       {r.diff && (
         <Panel title="Compared with what is live">
           <ul className="changes">

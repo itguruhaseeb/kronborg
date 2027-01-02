@@ -137,6 +137,7 @@ fn every_stop_of_the_gateway_has_a_reason() {
         ("blocked", "rule"),
         ("approval_by_key_issuer", "rule"),
         ("key_revoked", "rule"),
+        ("policy_refused", "rule"),
         ("declined", "person"),
         ("approval_refused", "person"),
         ("confirmation_requested", "asked"),

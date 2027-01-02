@@ -90,8 +90,60 @@ pub struct Provider {
     pub credential_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_at: Option<String>,
+    /// Another address, another kind of provider or another state of its credential that waits
+    /// for a second person. Until then the provider keeps what it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_change: Option<ProviderWaits>,
     #[serde(default)]
     pub created_at: String,
+}
+
+/// Where a provider's prompts would go and with which credential, stored by one person and waiting
+/// for another. Prompts are the most sensitive thing the gateway carries, so with two-person review
+/// nobody alone sends those of a route that is in use to another place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderWaits {
+    pub base_url: String,
+    pub format: Format,
+    /// The credential that comes with it, sealed for the host of `base_url`. Never shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
+    /// The provider would hold no credential.
+    #[serde(default)]
+    pub removes: bool,
+    pub by: String,
+    pub at: String,
+    /// Names exactly this change, so that a decision is about it and no other.
+    pub mark: String,
+    /// What the provider had when this was stored, as `Provider::setting` names it. A decision is
+    /// about the change beside that, so over anything else it fits nothing.
+    pub against: String,
+}
+
+impl ProviderWaits {
+    /// What the API shows of it: everything but the credential.
+    pub fn shown(&self, p: &Provider) -> serde_json::Value {
+        let credential = match (&self.sealed, self.removes) {
+            (Some(_), _) => "new",
+            (None, true) => "removed",
+            (None, false) => "kept",
+        };
+        serde_json::json!({ "base_url": self.base_url, "format": self.format, "credential": credential, "by": self.by, "at": self.at,
+            "mark": self.mark, "lapsed": self.against != p.setting() })
+    }
+}
+
+impl Provider {
+    /// Whether the stored credential is for the host the provider has now. One for another host is sent nowhere.
+    pub fn credential_usable(&self) -> bool {
+        self.sealed.is_some() && self.credential_origin == crate::egress::origin(&self.base_url)
+    }
+
+    /// Where prompts go, how they are spoken, and whether a credential goes with them. A new
+    /// secret for the same host is no other setting.
+    pub fn setting(&self) -> String {
+        format!("{}|{}|{}", self.format.as_str(), self.base_url, if self.credential_usable() { "credential" } else { "none" })
+    }
 }
 
 /// Who may use which models of a route.
@@ -128,6 +180,50 @@ pub struct Route {
     pub default_max_output: u64,
     #[serde(default)]
     pub created_at: String,
+    /// The providers the route would have, where some of them are not in `providers`: with
+    /// two-person review a second person looks at that first, and until then the route sends
+    /// where it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers_change: Option<RouteWaits>,
+    /// For a provider of this route: what it had when it was let into the route, as
+    /// `Provider::setting` names it. Under two-person review the route sends only to a provider
+    /// that still has exactly that. The route and the provider are two documents, and nothing ties
+    /// a write of the one to a write of the other: this does. A provider that was moved in the very
+    /// moment the route took it is in the route's list and gets no prompt. A provider with no entry
+    /// was in the route before entries were kept.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub let_in: std::collections::BTreeMap<String, String>,
+}
+
+impl Route {
+    /// Whether the route keeps a provider of its list from getting prompts: it was let in with
+    /// another address, kind or credential than it has now. Counts only under two-person review.
+    pub fn holds_back(&self, p: &Provider) -> bool {
+        self.let_in.get(&p.id).is_some_and(|was| *was != p.setting())
+    }
+}
+
+/// More providers for a route, stored and not yet in effect. With two-person review nobody alone
+/// makes the prompts of a route go to an address they did not go to before: not by another address
+/// for a provider the route has, and not by one more provider, or one that comes back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteWaits {
+    /// The whole list the route would have, in its order.
+    pub providers: Vec<String>,
+    /// For each provider that would be added: what it had when this was stored, as `Provider::setting`
+    /// names it. A decision is about these addresses, so over another one it fits nothing.
+    pub settings: std::collections::BTreeMap<String, String>,
+    pub by: String,
+    pub at: String,
+    /// Names exactly this change, so that a decision is about it and no other.
+    pub mark: String,
+}
+
+impl RouteWaits {
+    /// Whether this can no longer be put in effect: a provider it adds is gone or has another setting.
+    pub fn lapsed(&self, providers: &[Provider]) -> bool {
+        self.settings.iter().any(|(id, was)| providers.iter().find(|p| p.id == *id).is_none_or(|p| p.setting() != *was))
+    }
 }
 
 /// What one agent may use in a UTC day, across all routes. Zero means no limit of that kind.
@@ -244,17 +340,20 @@ pub struct Models {
     pub running: DashMap<String, Arc<AtomicI64>>,
     /// The day that old usage was last cleared away on.
     pub swept: AtomicI64,
+    /// Whether two-person review is on: then a route sends only to providers as they were let in.
+    review: bool,
 }
 
 impl Models {
     /// Prepares the tables and reads what is stored.
-    pub async fn start(db: &Db, keys: &Keys) -> anyhow::Result<Self> {
+    pub async fn start(db: &Db, keys: &Keys, review: bool) -> anyhow::Result<Self> {
         store::prepare(db).await?;
         let m = Self {
             snapshot: ArcSwap::from_pointee(ModelSnapshot::default()),
             breakers: DashMap::new(),
             running: DashMap::new(),
             swept: AtomicI64::new(0),
+            review,
         };
         m.reload(db, keys).await?;
         Ok(m)
@@ -293,7 +392,13 @@ impl Models {
             .into_iter()
             .filter(|r| r.enabled)
             .map(|r| {
-                let providers = r.providers.iter().filter_map(|id| live.get(id).cloned()).collect();
+                let providers = r
+                    .providers
+                    .iter()
+                    .filter_map(|id| live.get(id))
+                    .filter(|p| !(self.review && r.holds_back(&p.provider)))
+                    .cloned()
+                    .collect();
                 (r.slug.clone(), Arc::new(LiveRoute { route: r, providers }))
             })
             .collect();

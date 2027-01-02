@@ -161,6 +161,7 @@ pub fn router() -> Router<App> {
         .route("/audit/verify", get(verify_audit))
         .merge(crate::approvals::router())
         .merge(crate::undo::router())
+        .merge(crate::policies::router())
         .merge(crate::signin::router())
         .fallback(|| async { missing("endpoint") })
 }
@@ -236,7 +237,7 @@ async fn me(State(app): State<App>, headers: HeaderMap, op: Result<Operator, Api
 pub fn stopped_because(outcome: &str) -> Option<&'static str> {
     Some(match outcome {
         "paused" => "paused",
-        "denied" | "unknown_tool" | "unknown_model" | "blocked" | "approval_by_key_issuer" | "key_revoked" => "rule",
+        "denied" | "unknown_tool" | "unknown_model" | "blocked" | "approval_by_key_issuer" | "key_revoked" | "policy_refused" => "rule",
         "declined" | "approval_refused" => "person",
         "confirmation_requested" | "confirmation_unavailable" | "approval_requested" | "waiting_for_approval" | "connection_needed" => {
             "asked"
@@ -1791,7 +1792,26 @@ async fn get_revision(State(app): State<App>, op: Operator, Path(id): Path<Strin
                 .map(|t| (t.name.clone(), json!(t)))
                 .collect::<serde_json::Map<_, _>>()
                 .into();
-            v["previous_base_url"] = l.base_url.into();
+            v["previous_base_url"] = l.base_url.clone().into();
+            // The rules on arguments that are about a tool whose input this revision changes or
+            // takes away, on every server the service is part of: whoever approves the revision
+            // sees which rules it touches, and which would make calls wait afterwards.
+            let stored = crate::policies::all(&app.db).await?;
+            let mut rules = vec![];
+            for server in app.db.list::<Server>(Table::Servers).await?.iter().filter(|x| x.members.iter().any(|m| m.service_id == s.id)) {
+                let name = |t: &str| if server.prefix_names { crate::state::exposed_name(&s.slug, t) } else { t.to_string() };
+                let changed = l
+                    .catalog
+                    .tools
+                    .iter()
+                    .filter_map(|old| match r.catalog.tools.iter().find(|t| t.name == old.name) {
+                        Some(new) if new.input_schema == old.input_schema => None,
+                        new => Some((name(&old.name), new.map(|t| t.input_schema.clone()))),
+                    })
+                    .collect();
+                rules.extend(crate::policies::touched(&stored, server, &changed));
+            }
+            v["rules"] = rules.into();
         }
     }
     Ok(Json(v))
@@ -2238,6 +2258,18 @@ async fn put_server(State(app): State<App>, op: Operator, Path(id): Path<String>
         s.undo_keep_mib = old.undo_keep_mib;
     }
     check_server(&app, &s, Some(&old)).await?;
+    let renamed = crate::policies::renamed(&app.db, &old, &s).await?;
+    if !renamed.is_empty() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "This change gives tools of this server other names, and rules on arguments name them by the names they have now: {}. \
+                 A rule that names no tool holds nothing. Change the set of rules first, so that it no longer names these tools, \
+                 have it approved, and make this change then.",
+                renamed.join(", ")
+            ),
+        ));
+    }
     app.db.put(Table::Servers, &s.id, &s.slug, &s).await?;
     // A server that stops keeping arguments for undo has none the moment it says so.
     if old.keep_for_undo && !s.keep_for_undo {
@@ -2253,6 +2285,7 @@ async fn delete_server(State(app): State<App>, op: Operator, Path(id): Path<Stri
     let s = find_server(&app, &id).await?;
     app.db.delete(Table::Servers, &s.id).await?;
     app.db.erase_undo_of(&s.id).await?;
+    crate::policies::forget(&app.db, &s.id).await?;
     app.commit().await?;
     log(&app, &op, "server.delete", &s.slug, json!(s)).await?;
     Ok(StatusCode::NO_CONTENT)

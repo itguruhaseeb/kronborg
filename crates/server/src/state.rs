@@ -60,6 +60,8 @@ pub struct Inner {
     decisions: std::sync::atomic::AtomicI64,
     /// Calls held open for an approver right now, by caller.
     held: DashMap<String, usize>,
+    /// What waiting sets of rules would have done, counted here until it is stored.
+    pub shadow: crate::policies::Shadow,
 }
 
 #[derive(Clone)]
@@ -109,6 +111,8 @@ pub struct LiveServer {
     pub tools: BTreeMap<String, Arc<Exposed>>,
     /// Names that more than one tool claimed. None of the claimants is among `tools`.
     pub clashes: Vec<Clash>,
+    /// The rules on the arguments of this server's calls: the set in effect and the one that waits.
+    pub rules: crate::policies::Rules,
 }
 
 /// A name that more than one tool would answer to on one server.
@@ -189,6 +193,19 @@ pub fn clashes(server: &Server, services: &ToolNames) -> Vec<Clash> {
     claims.into_iter().filter(|(_, c)| c.len() > 1).map(|(name, c)| Clash { name, tools: c.into_iter().collect() }).collect()
 }
 
+/// The name each tool has on `server`, by its service's id and its own name.
+pub fn names_on(server: &Server, services: &ToolNames) -> BTreeMap<(String, String), String> {
+    let mut out = BTreeMap::new();
+    for m in &server.members {
+        let Some((slug, tools)) = services.get(&m.service_id) else { continue };
+        for t in tools.iter().filter(|t| takes(m, t)) {
+            let name = if server.prefix_names { exposed_name(slug, t) } else { t.clone() };
+            out.insert((m.service_id.clone(), t.clone()), name);
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 pub struct Snapshot {
     pub epoch: i64,
@@ -236,6 +253,7 @@ impl Snapshot {
             db.revisions_with(Status::Live).await?.into_iter().map(|r| (r.service_id.clone(), r)).collect();
         let pending = db.revisions_with(Status::Pending).await?;
         let watches = db.watches().await?;
+        let rules = crate::policies::all(db).await?;
         let mut secrets: HashMap<String, (String, String)> = db.secrets().await?.into_iter().map(|(id, o, s)| (id, (o, s))).collect();
 
         let mut by_id: HashMap<String, Arc<LiveService>> = HashMap::new();
@@ -312,8 +330,10 @@ impl Snapshot {
                     })
                     .collect();
                 settle_reach(&server.access, &mut members);
-                let tools = members.into_iter().map(|(name, t, svc, undo)| (name.clone(), Arc::new(expose(name, t, svc, undo)))).collect();
-                (server.slug.clone(), Arc::new(LiveServer { server, tools, clashes }))
+                let tools: BTreeMap<String, Arc<Exposed>> =
+                    members.into_iter().map(|(name, t, svc, undo)| (name.clone(), Arc::new(expose(name, t, svc, undo)))).collect();
+                let rules = crate::policies::Rules::new(rules.get(&server.id), &tools);
+                (server.slug.clone(), Arc::new(LiveServer { server, tools, clashes, rules }))
             })
             .collect();
         Ok(Self {
@@ -525,6 +545,7 @@ pub struct Grant {
 impl App {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(config: Config, db: Db, keys: Keys, audit: Audit, egress: Egress) -> anyhow::Result<Self> {
+        crate::policies::prepare(&db).await?;
         let snapshot = Snapshot::load(&db, &keys).await?;
         // Read before the first request is served, so that a stop holds across a restart.
         let pauses: HashMap<String, Pause> = db.pauses().await?.into_iter().map(|p| (p.subject.clone(), p)).collect();
@@ -544,11 +565,12 @@ impl App {
             in_flight: DashMap::new(),
             refused: DashMap::new(),
             replica: new_id("rep"),
-            models: crate::models::Models::start(&db, &keys).await?,
+            models: crate::models::Models::start(&db, &keys, config.two_person_review).await?,
             decided: watch::Sender::new(Arc::default()),
             // Not a count that the database can have, so the first pass reads what was decided lately.
             decisions: std::sync::atomic::AtomicI64::new(-1),
             held: DashMap::new(),
+            shadow: Default::default(),
             config,
             db,
             keys,
