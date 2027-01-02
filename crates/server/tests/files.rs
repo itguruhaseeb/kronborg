@@ -317,7 +317,7 @@ async fn apply_never_approves_and_never_sends_a_secret_it_was_not_given() {
     let waiting = shop(g.api("GET", "/services", Value::Null).await.ok());
     assert_eq!((&waiting["live"]["base_url"], &waiting["pending"]["number"]), (&json!(g.demo_url), &json!(2)), "{waiting}");
     let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
-    assert_eq!((lines(&plan), plan.exit_code()), (vec!["change services/shop base_url Note".to_string()], 0), "{}", plan.text());
+    assert_eq!((lines(&plan), plan.exit_code()), (vec!["change services/shop base_url Note".to_string()], 4), "{}", plan.text());
     assert!(plan.text().contains("Revision 2 already waits for a reviewer"), "{}", plan.text());
     let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
     assert!(did.done.is_empty(), "{did:?}");
@@ -457,7 +457,7 @@ async fn apply_is_held_to_the_role_of_its_token_and_to_two_person_review() {
     assert_eq!(did.done, ["services/shop: how calls sign in was stored and waits for a second person"]);
     assert_eq!(g.api("GET", "/services", Value::Null).await.ok()[0]["auth"]["name"], "X-Api-Key");
     let plan = files::plan_for(&admin, dir.path(), allow()).await.unwrap();
-    assert_eq!((lines(&plan), plan.exit_code()), (vec!["change services/shop auth Note".to_string()], 0), "{}", plan.text());
+    assert_eq!((lines(&plan), plan.exit_code()), (vec!["change services/shop auth Note".to_string()], 4), "{}", plan.text());
     assert!(files::apply(&mut admin, dir.path(), allow(), None).await.unwrap().done.is_empty());
     edit(dir.path(), "services/shop.yaml", "name: X-Key", "name: X-Api-Key");
 
@@ -539,6 +539,7 @@ async fn with_models(g: &common::Gateway) -> String {
     let route = json!({ "slug": "llm", "name": "Models", "providers": ["oa"],
         "access": [{ "subject": format!("agent:{agent}"), "models": ["small"] }] });
     g.api("POST", "/model-routes", route).await.ok();
+    g.second_person_approves_route("llm").await;
     g.api("PUT", "/agents/bot/budget", json!({ "daily_tokens": 100_000, "daily_cost": 2.5 })).await.ok();
     agent
 }
@@ -774,7 +775,7 @@ async fn under_two_person_review_a_providers_new_address_is_applied_as_a_change_
 
     // While it waits, the plan notes it and a second run sends nothing, so the change and its credential stay as stored.
     let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
-    assert_eq!((lines(&plan), plan.exit_code()), (vec!["change model-providers/oa base_url Note".to_string()], 0), "{}", plan.text());
+    assert_eq!((lines(&plan), plan.exit_code()), (vec!["change model-providers/oa base_url Note".to_string()], 4), "{}", plan.text());
     assert!(plan.text().contains("already waits for a second person"), "{}", plan.text());
     assert!(files::apply(&mut at, dir.path(), allow(), None).await.unwrap().done.is_empty());
     assert_eq!(g.api("GET", "/model-providers/oa", Value::Null).await.ok()["credential_change"]["mark"], mark);
@@ -785,4 +786,142 @@ async fn under_two_person_review_a_providers_new_address_is_applied_as_a_change_
     let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
     assert_eq!((lines(&plan), plan.exit_code()), (vec![], 0), "{}", plan.text());
     assert!(!json!(g.audit("limit=1000").await).to_string().contains(env!("CARGO_MANIFEST_DIR")));
+}
+
+/// What lets more through without looking like it: a lower price under a budget in money, more
+/// output reserved, no keeping for undo, other names for every tool. Each is marked and needs the word.
+#[tokio::test]
+async fn what_takes_a_safeguard_away_is_marked_and_refused_without_the_word() {
+    let g = start().await;
+    let (svc, rev) = g.register().await;
+    g.approve(&rev).await.ok();
+    g.api("POST", "/servers", json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "keep_for_undo": true }))
+        .await
+        .ok();
+    with_models(&g).await;
+    let mut at = files::Gateway::new(&g.url, ADMIN);
+    let dir = tempfile::tempdir().unwrap();
+    files::export(&at, dir.path()).await.unwrap();
+    let exported = Setup::read(dir.path()).unwrap();
+    type Edit = fn(&mut Setup);
+    let edits: [(&str, Edit); 5] = [
+        // Tokens read from the provider's cache cost what input costs until they have a price of their own.
+        ("change model-providers/oa prices WIDENS AtOnce", |s| {
+            s.providers.get_mut("oa").unwrap().prices.get_mut("small").unwrap().cached_input = Some(0.1)
+        }),
+        ("change model-providers/oa prices WIDENS AtOnce", |s| {
+            s.providers.get_mut("oa").unwrap().prices.get_mut("small").unwrap().output = 1.0
+        }),
+        ("change model-routes/llm default_max_output WIDENS AtOnce", |s| s.routes.get_mut("llm").unwrap().default_max_output += 1),
+        ("change servers/ops prefix_names WIDENS AtOnce", |s| s.servers.get_mut("ops").unwrap().prefix_names = false),
+        ("change servers/ops keep_for_undo WIDENS AtOnce", |s| s.servers.get_mut("ops").unwrap().keep_for_undo = false),
+    ];
+    let before = changes(&g).await;
+    for (line, edit) in edits {
+        let mut one = exported.clone();
+        edit(&mut one);
+        one.write(dir.path()).unwrap();
+        let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+        assert_eq!((lines(&plan), plan.exit_code()), (vec![line.to_string()], 3), "{}", plan.text());
+        let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
+        assert!(did.done.is_empty() && did.refused.as_deref().is_some_and(|w| w.contains("--allow-widening")), "{line}: {did:?}");
+        if line.contains("keep_for_undo") {
+            assert!(plan.text().contains("takes a safeguard away"), "{}", plan.text());
+        }
+    }
+    assert_eq!(changes(&g).await, before, "nothing was changed");
+    // The other way is not marked: a higher price, less output reserved, keeping for undo turned on.
+    let mut less = exported.clone();
+    less.providers.get_mut("oa").unwrap().prices.get_mut("small").unwrap().output = 9.0;
+    less.routes.get_mut("llm").unwrap().default_max_output -= 1;
+    less.write(dir.path()).unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!(plan.exit_code(), 2, "{}", plan.text());
+
+    // A new service whose definition is not beside the files: the plan says that apply stops at it.
+    let mut new = exported.clone();
+    let mut extra = new.services["shop"].clone();
+    (extra.slug, extra.definition) =
+        ("extra".into(), files::Definition { url: String::new(), file: "extra.definition".into(), reviewed: String::new() });
+    extra.secret = "env:CARGO_MANIFEST_DIR".into();
+    new.services.insert("extra".into(), extra);
+    new.write(dir.path()).unwrap();
+    let text = files::plan_for(&at, dir.path(), allow()).await.unwrap().text();
+    assert!(text.contains("The definition extra.definition is not beside the files, and apply stops at that"), "{text}");
+    let e = files::apply(&mut at, dir.path(), allow(), None).await.expect_err("no definition").to_string();
+    assert!(e.contains("extra.definition"), "{e}");
+    assert_eq!(changes(&g).await, before);
+}
+
+/// With two-person review, apply does not send a route's prompts elsewhere alone: one more provider
+/// in a route waits at the gateway, and the plan has its own exit code while it does.
+#[tokio::test]
+async fn under_two_person_review_one_more_provider_for_a_route_is_applied_as_a_change_that_waits() {
+    let g = common::start_with(&["--two-person-review"]).await;
+    with_models(&g).await;
+    let mut at = files::Gateway::new(&g.url, ADMIN);
+    let dir = tempfile::tempdir().unwrap();
+    files::export(&at, dir.path()).await.unwrap();
+    let mut setup = Setup::read(dir.path()).unwrap();
+    let mut other = setup.providers["oa"].clone();
+    (other.slug, other.base_url, other.secret) = ("elsewhere".into(), "http://localhost:1/v1".into(), "env:CARGO_MANIFEST_DIR".into());
+    setup.providers.insert("elsewhere".into(), other);
+    setup.routes.get_mut("llm").unwrap().providers = vec!["elsewhere".into()];
+    setup.write(dir.path()).unwrap();
+
+    // The plan says that the provider waits, marks it, and counts it apart in the line a reader stops at.
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!(
+        lines(&plan),
+        ["add model-providers/elsewhere  AtOnce", "change model-routes/llm providers WIDENS Waits"],
+        "{}",
+        plan.text()
+    );
+    assert!(plan.text().contains("elsewhere waits for a second person"), "{}", plan.text());
+    assert!(plan.text().ends_with("2 changes: 0 let more through at once, 1 waits for a person after apply.\n"), "{}", plan.text());
+    assert!(files::apply(&mut at, dir.path(), allow(), None).await.unwrap().refused.is_some());
+
+    let did = files::apply(&mut at, dir.path(), files::Allow { widening: true, ..allow() }, None).await.unwrap();
+    assert!(did.done.iter().any(|d| d.starts_with("model-routes/llm: changed. More providers for it wait for a second person")), "{did:?}");
+    // The route sends to no address it did not send to before, and nothing was approved.
+    let route = g.api("GET", "/model-routes/llm", Value::Null).await.ok();
+    assert_eq!(
+        (route["provider_list"].as_array().map(Vec::len), &route["providers_change"]["providers"][0]["slug"]),
+        (Some(0), &json!("elsewhere")),
+        "{route}"
+    );
+    // The one approval on record is the second person's at the start, for the provider the route had.
+    assert_eq!(g.audit("limit=100").await.iter().filter(|r| r["action"] == "model_route.providers.approved").count(), 1);
+
+    // While it waits: nothing to send, the files and what is in effect differ, and the exit code says so.
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!((lines(&plan), plan.exit_code()), (vec!["change model-routes/llm providers Note".to_string()], 4), "{}", plan.text());
+    assert!(plan.text().contains("1 already waits for a person at the gateway."), "{}", plan.text());
+    let machine = files::machine(&plan);
+    assert_eq!((&machine["exit_code"], &machine["already_waiting"], &machine["changes"]), (&json!(4), &json!(1), &json!(0)), "{machine}");
+    let mark = route["providers_change"]["mark"].clone();
+    assert!(files::apply(&mut at, dir.path(), allow(), None).await.unwrap().done.is_empty());
+    assert_eq!(
+        g.api("GET", "/model-routes/llm", Value::Null).await.ok()["providers_change"]["mark"],
+        mark,
+        "the same change, still by its first author"
+    );
+
+    // A second person decides. Then the gateway has what the files say.
+    let second = g.operator("rita", &["reviewer"]).await;
+    g.api_as(&second, "POST", "/model-routes/llm/approve-providers", json!({ "mark": mark })).await.ok();
+    assert_eq!(files::plan_for(&at, dir.path(), allow()).await.unwrap().exit_code(), 0);
+
+    // A new route under two-person review is added without its providers, and the plan says so before.
+    let mut more = Setup::read(dir.path()).unwrap();
+    let mut new = more.routes["llm"].clone();
+    new.slug = "second".into();
+    more.routes.insert("second".into(), new);
+    more.write(dir.path()).unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert!(plan.text().contains("the route is added without providers, and they wait for a second person"), "{}", plan.text());
+    files::apply(&mut at, dir.path(), files::Allow { widening: true, ..allow() }, None).await.unwrap();
+    let route = g.api("GET", "/model-routes/second", Value::Null).await.ok();
+    assert!(route["provider_list"].as_array().unwrap().is_empty() && route["providers_change"]["mark"].is_string(), "{route}");
+    assert_eq!(files::plan_for(&at, dir.path(), allow()).await.unwrap().exit_code(), 4);
 }

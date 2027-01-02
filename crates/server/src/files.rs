@@ -211,6 +211,8 @@ pub struct Setup {
     pub unusable: BTreeSet<String>,
     /// For a gateway: the providers at which a change of where prompts go waits for a second person. Never in a file.
     pub provider_waits: BTreeSet<String>,
+    /// For a gateway: the providers a route would have where more of them wait for a second person, by route. Never in a file.
+    pub route_waits: BTreeMap<String, Vec<String>>,
     /// What already waits for a person at a gateway, by service. Never in a file.
     pub waits: BTreeMap<String, Waits>,
     /// For a directory: the hash of the tools in each definition that lies beside the files, by
@@ -382,6 +384,10 @@ impl Gateway {
                 default_max_output: r["default_max_output"].as_u64().unwrap_or_else(default_output),
                 slug: slug.clone(),
             };
+            if let Some(waiting) = r["providers_change"]["providers"].as_array() {
+                let wanted = waiting.iter().map(|p| p["slug"].as_str().map(String::from).unwrap_or_else(|| text(&p["id"]))).collect();
+                out.route_waits.insert(slug.clone(), wanted);
+            }
             out.routes.insert(slug, file);
         }
         for s in list(&servers) {
@@ -533,6 +539,7 @@ impl Setup {
             routes: each(dir, "model-routes", |r: &RouteFile| &r.slug)?,
             unusable: BTreeSet::new(),
             provider_waits: BTreeSet::new(),
+            route_waits: BTreeMap::new(),
             waits: BTreeMap::new(),
             definitions,
         })
@@ -571,6 +578,9 @@ pub struct Line {
     pub when: When,
     /// Lets more through than before: a wider rule, less asking, a higher limit.
     pub widening: bool,
+    /// A note that what the files say already waits for a person at the gateway: nothing is sent,
+    /// and the files and what is in effect differ until that person decides.
+    pub waiting: bool,
     pub text: String,
 }
 
@@ -587,10 +597,12 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// 0 nothing to do, 2 changes, 3 changes of which some widen. 1 is an error, and never comes from here.
+    /// 0 nothing to do, 2 changes, 3 changes of which some widen, 4 nothing to send while what the
+    /// files say waits for a person at the gateway. 1 is an error, and never comes from here.
     pub fn exit_code(&self) -> i32 {
         let changes: Vec<&Line> = self.lines.iter().filter(|l| l.when != When::Note).collect();
         match (changes.is_empty(), changes.iter().any(|l| l.widening)) {
+            (true, _) if self.lines.iter().any(|l| l.waiting) => 4,
             (true, _) => 0,
             (false, false) => 2,
             (false, true) => 3,
@@ -599,8 +611,11 @@ impl Plan {
 
     pub fn text(&self) -> String {
         let nothing = self.lines.iter().all(|l| l.when == When::Note);
+        let already = self.lines.iter().filter(|l| l.waiting).count();
         let mut out = String::new();
-        if nothing {
+        if nothing && already > 0 {
+            out.push_str("Nothing to send, and the gateway does not have what the files say yet: a person there has to decide.\n");
+        } else if nothing {
             out.push_str("Nothing to do: the gateway has what the files say.\n");
         }
         if self.lines.is_empty() {
@@ -626,8 +641,21 @@ impl Plan {
         }
         let (changes, wide) =
             (self.lines.iter().filter(|l| l.when != When::Note).count(), self.lines.iter().filter(|l| l.widening).count());
-        if !nothing {
-            out.push_str(&format!("\n{changes} change{}, {wide} of them let more through.\n", if changes == 1 { "" } else { "s" }));
+        let waits = self.lines.iter().filter(|l| l.when == When::Waits).count();
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        if !nothing && waits + already == 0 {
+            out.push_str(&format!("\n{changes} change{}, {wide} of them let more through.\n", s(changes)));
+        } else if !nothing {
+            // A reader stops at this line, so it tells what is in effect after apply from what a person still decides.
+            let at_once = self.lines.iter().filter(|l| l.widening && l.when == When::AtOnce).count();
+            out.push_str(&format!(
+                "\n{changes} change{}: {at_once} let more through at once, {waits} wait{} for a person after apply.\n",
+                s(changes),
+                if waits == 1 { "s" } else { "" }
+            ));
+        }
+        if already > 0 {
+            out.push_str(&format!("{already} already wait{} for a person at the gateway.\n", if already == 1 { "s" } else { "" }));
         }
         out
     }
@@ -678,7 +706,7 @@ struct Lines<'a> {
 
 impl Lines<'_> {
     fn change(&mut self, field: &str, when: When, widening: bool, text: String) {
-        self.out.push(Line { object: self.object.clone(), action: "change", field: field.into(), when, widening, text });
+        self.out.push(Line { object: self.object.clone(), action: "change", field: field.into(), when, widening, waiting: false, text });
     }
 
     /// A plain field: at once, and said as from and to.
@@ -701,6 +729,7 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         field: String::new(),
         when,
         widening,
+        waiting: false,
         text: text.into(),
     };
 
@@ -711,7 +740,13 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
                 "" => String::new(),
                 from => format!(". Its secret is read from {from} and stored"),
             };
-            let text = format!("a new service. Its definition becomes a revision that a reviewer has to approve{secret}");
+            let mut text = format!("a new service. Its definition becomes a revision that a reviewer has to approve{secret}");
+            if !f.definition.file.is_empty() && !files.definitions.contains_key(slug) {
+                text.push_str(&format!(
+                    ". The definition {} is not beside the files, and apply stops at that before it changes anything",
+                    f.definition.file
+                ));
+            }
             out.push(whole(object, "add", When::Waits, false, &text));
             continue;
         };
@@ -866,7 +901,15 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         } else if g.models != f.models {
             l.change("models", When::AtOnce, false, format!("the same models in another order{role}"));
         }
-        l.plain("prices", &g.prices, &f.prices, false);
+        // A budget in money lets more tokens through at a lower price, and all of them at none.
+        let cheaper = g.prices.iter().any(|(model, was)| {
+            f.prices.get(model).is_none_or(|now| {
+                now.input < was.input
+                    || now.output < was.output
+                    || now.cached_input.unwrap_or(now.input) < was.cached_input.unwrap_or(was.input)
+            })
+        });
+        l.plain("prices", &g.prices, &f.prices, cheaper);
         l.plain("usage_in_stream", &g.usage_in_stream, &f.usage_in_stream, false);
         // For each credential the files name, whether this run sends it.
         let stale = gateway.unusable.contains(slug);
@@ -900,12 +943,16 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         let Some(g) = gateway.routes.get(slug) else {
             // A new way to models. Whether anybody gets through is in its rules.
             let open = f.enabled && !f.access.is_empty() && !f.providers.is_empty();
+            let held = match review.on && !f.providers.is_empty() {
+                true => ". Two-person review is on, so the route is added without providers, and they wait for a second person",
+                false => "",
+            };
             out.push(whole(
                 object,
                 "add",
-                When::AtOnce,
+                if held.is_empty() { When::AtOnce } else { When::Waits },
                 open,
-                &format!("a new model route, with the providers and rules the file names{role}"),
+                &format!("a new model route, with the providers and rules the file names{role}{held}"),
             ));
             continue;
         };
@@ -918,7 +965,22 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
                 true => format!("{:?} in place of {:?}", f.providers, g.providers),
                 false => format!("{:?} in place of {:?}: the models of {} can be reached", f.providers, g.providers, new.join(", ")),
             };
-            l.change("providers", When::AtOnce, !new.is_empty(), text);
+            if gateway.route_waits.get(slug) == Some(&f.providers) {
+                let text =
+                    format!("{text}. These providers already wait for a second person, so nothing more is sent until that is decided");
+                l.change("providers", When::Note, false, text);
+                if let Some(line) = l.out.last_mut() {
+                    line.waiting = true;
+                }
+            } else if review.on && !new.is_empty() {
+                let text = format!(
+                    "{text}. Two-person review is on, so {} for a second person, and until then the route sends where it does now",
+                    if new.len() == 1 { format!("{} waits", new[0]) } else { format!("{} wait", new.join(", ")) }
+                );
+                l.change("providers", When::Waits, true, text);
+            } else {
+                l.change("providers", When::AtOnce, !new.is_empty(), text);
+            }
         }
         let by = |rules: &[ModelRuleFile]| -> BTreeMap<String, Vec<String>> {
             rules.iter().map(|r| (r.subject.clone(), r.models.clone())).collect()
@@ -936,7 +998,7 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         for subject in was.keys().filter(|s| !now.contains_key(*s)) {
             l.change("access", When::AtOnce, false, format!("{subject} may no longer use this route"));
         }
-        l.plain("default_max_output", &g.default_max_output, &f.default_max_output, false);
+        l.plain("default_max_output", &g.default_max_output, &f.default_max_output, f.default_max_output > g.default_max_output);
     }
 
     for (slug, f) in &files.servers {
@@ -952,7 +1014,8 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         l.plain("instructions", &g.instructions, &f.instructions, false);
         l.plain("mode", &g.mode, &f.mode, false);
         l.plain("enabled", &g.enabled, &f.enabled, !g.enabled && f.enabled);
-        l.plain("prefix_names", &g.prefix_names, &f.prefix_names, false);
+        // Other names for every tool: an access rule or a list of tools that goes by name fits other tools, or none.
+        l.plain("prefix_names", &g.prefix_names, &f.prefix_names, true);
         for m in &f.services {
             match g.services.iter().find(|x| x.service == m.service) {
                 None => l.change("services", When::AtOnce, true, format!("service {} is added", m.service)),
@@ -998,7 +1061,12 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         // The approver's inbox is the one place where somebody other than the caller decides.
         l.plain("confirm_by", &g.confirm_by, &f.confirm_by, g.confirm_by == ConfirmBy::Inbox && f.confirm_by != ConfirmBy::Inbox);
         l.plain("approval_wait_seconds", &g.approval_wait_seconds, &f.approval_wait_seconds, false);
-        l.plain("keep_for_undo", &g.keep_for_undo, &f.keep_for_undo, false);
+        if g.keep_for_undo && !f.keep_for_undo {
+            let text = "true becomes false. This takes a safeguard away: no call of this server can be undone from then on, and what was kept is erased";
+            l.change("keep_for_undo", When::AtOnce, true, text.into());
+        } else {
+            l.plain("keep_for_undo", &g.keep_for_undo, &f.keep_for_undo, false);
+        }
         l.plain("undo_keep_mib", &g.undo_keep_mib, &f.undo_keep_mib, false);
         let (had, has): (BTreeSet<&String>, BTreeSet<&String>) = (g.redact.iter().collect(), f.redact.iter().collect());
         // Fewer kinds of data masked in what agents are given back.
@@ -1014,7 +1082,8 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
             ("auth" | "identity" | "secret", _, true) => "A change of how calls sign in already waits for a second person".to_string(),
             _ => continue,
         };
-        (l.when, l.widening, l.text) = (When::Note, false, format!("{}. {already}, so nothing more is sent until that is decided", l.text));
+        (l.when, l.widening, l.waiting, l.text) =
+            (When::Note, false, true, format!("{}. {already}, so nothing more is sent until that is decided", l.text));
     }
     for l in out.iter_mut().filter(|l| l.action == "change" && l.when == When::Waits) {
         let waits = l.object.strip_prefix("model-providers/").is_some_and(|slug| gateway.provider_waits.contains(slug));
@@ -1023,7 +1092,7 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
                 "{}. A change of where its prompts go already waits for a second person, so nothing more is sent until that is decided",
                 l.text
             );
-            (l.when, l.widening, l.text) = (When::Note, false, text);
+            (l.when, l.widening, l.waiting, l.text) = (When::Note, false, true, text);
         }
     }
 
@@ -1343,8 +1412,11 @@ pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Val
         } else {
             (Method::PUT, format!("/model-routes/{slug}"), "changed")
         };
-        g.send(method, &path, Some(body)).await.with_context(|| format!("{object}, after: {done:?}"))?;
-        done.push(format!("{object}: {word}"));
+        let (_, answer) = g.send(method, &path, Some(body)).await.with_context(|| format!("{object}, after: {done:?}"))?;
+        done.push(match answer["providers_change"]["mark"].is_string() {
+            true => format!("{object}: {word}. More providers for it wait for a second person, and until then it sends where it did"),
+            false => format!("{object}: {word}"),
+        });
     }
     for (slug, f) in &files.servers {
         let object = format!("servers/{slug}");
@@ -1393,6 +1465,8 @@ pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Val
 /// The plan for a pipeline: the lines, and the numbers a script decides by.
 pub fn machine(p: &Plan) -> Value {
     let changes = p.lines.iter().filter(|l| l.when != When::Note).count();
-    json!({ "changes": changes, "widening": p.lines.iter().filter(|l| l.widening).count(), "exit_code": p.exit_code(), "lines": p.lines,
+    json!({ "changes": changes, "widening": p.lines.iter().filter(|l| l.widening).count(),
+            "waits": p.lines.iter().filter(|l| l.when == When::Waits).count(),
+            "already_waiting": p.lines.iter().filter(|l| l.waiting).count(), "exit_code": p.exit_code(), "lines": p.lines,
             "files": p.files, "gateway": p.gateway, "prune": p.prune })
 }

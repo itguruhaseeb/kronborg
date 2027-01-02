@@ -206,6 +206,16 @@ impl Gateway {
     }
 
     /// An operator token with the given roles.
+    /// Under two-person review the providers of a route wait for a second person. This is that
+    /// person, for tests that are about something else. Does nothing where nothing waits.
+    pub async fn second_person_approves_route(&self, slug: &str) {
+        let r = self.api("GET", &format!("/model-routes/{slug}"), Value::Null).await.ok();
+        if let Some(mark) = r["providers_change"]["mark"].as_str() {
+            let second = self.operator(&format!("second-for-{slug}"), &["reviewer"]).await;
+            self.api_as(&second, "POST", &format!("/model-routes/{slug}/approve-providers"), json!({ "mark": mark })).await.ok();
+        }
+    }
+
     pub async fn operator(&self, name: &str, roles: &[&str]) -> String {
         self.api("POST", "/operators", json!({ "name": name, "roles": roles })).await.ok()["token"].as_str().unwrap().into()
     }

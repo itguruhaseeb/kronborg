@@ -1,7 +1,7 @@
 //! The management API of the model gateway, under `/api`: providers, routes, budgets and usage.
 
 use super::store::{self, Docs};
-use super::{Budget, Format, ModelRule, Price, Provider, ProviderWaits, Route, secret_context};
+use super::{Budget, Format, ModelRule, Price, Provider, ProviderWaits, Route, RouteWaits, secret_context};
 use crate::audit::{AuditUnavailable, Event};
 use crate::auth::{self, Operator};
 use crate::db::{Table, is_unique_violation};
@@ -70,6 +70,8 @@ pub fn router() -> Router<App> {
         .route("/model-providers/{id}/reject-credential-change", post(reject_change))
         .route("/model-routes", get(list_routes).post(create_route))
         .route("/model-routes/{id}", get(get_route).put(put_route).delete(delete_route))
+        .route("/model-routes/{id}/approve-providers", post(approve_providers))
+        .route("/model-routes/{id}/reject-providers", post(reject_providers))
         .route("/model-budgets", get(list_budgets))
         .route("/agents/{id}/budget", get(get_budget).put(put_budget))
         .route("/consumers/{id}/budget", get(get_budget).put(put_budget))
@@ -520,7 +522,132 @@ fn route_view(app: &App, r: &Route, providers: &[Provider]) -> Value {
         }
     }
     v["attention"] = attention.into();
+    if let Some(c) = &r.providers_change {
+        v["providers_change"] = json!({
+            "providers": c.providers.iter().map(|id| {
+                let p = providers.iter().find(|p| p.id == *id);
+                json!({ "id": id, "slug": p.map(|p| &p.slug), "name": p.map(|p| &p.name), "base_url": p.map(|p| &p.base_url),
+                        "format": p.map(|p| p.format), "adds": c.settings.contains_key(id) })
+            }).collect::<Vec<_>>(),
+            "by": c.by, "at": c.at, "mark": c.mark, "lapsed": c.lapsed(providers),
+        });
+    }
     v
+}
+
+/// A route with whose providers changed for an operator: whether a waiting change is their own.
+fn route_yours(mut v: Value, r: &Route, op: &Operator) -> Value {
+    if let Some(c) = &r.providers_change {
+        v["providers_change"]["stored_by_you"] = json!(auth::same_person(&c.by, &op.label));
+    }
+    v
+}
+
+/// Takes the providers a route would have and gives what is in effect at once and what waits.
+/// Taking a provider out and another order are in effect at once. One more provider, or one that
+/// comes back, waits for a second person under two-person review.
+fn split(
+    app: &App,
+    op: &Operator,
+    wanted: &[String],
+    has: &[String],
+    waiting: Option<RouteWaits>,
+    providers: &[Provider],
+) -> (Vec<String>, Option<RouteWaits>) {
+    let adds: Vec<&String> = wanted.iter().filter(|id| !has.contains(id)).collect();
+    if !app.config.two_person_review || adds.is_empty() {
+        return (wanted.to_vec(), None);
+    }
+    let settings: std::collections::BTreeMap<String, String> =
+        adds.iter().filter_map(|id| providers.iter().find(|p| p.id == **id)).map(|p| (p.id.clone(), p.setting())).collect();
+    let now_in_effect = wanted.iter().filter(|id| has.contains(id)).cloned().collect();
+    // The same list at the same addresses again stays the change of whoever stored it first.
+    let change = match waiting {
+        Some(w) if w.providers == wanted && w.settings == settings => w,
+        _ => RouteWaits { providers: wanted.to_vec(), settings, by: op.label.clone(), at: now(), mark: new_id("rpc") },
+    };
+    (now_in_effect, Some(change))
+}
+
+/// What a record keeps of a change of a route's providers that waits or waited.
+fn providers_record(r: &Route, c: &RouteWaits, providers: &[Provider], note: &str) -> Value {
+    let named = |ids: &[String]| -> Vec<Value> {
+        ids.iter()
+            .map(|id| match providers.iter().find(|p| p.id == *id) {
+                Some(p) => json!({ "id": id, "slug": p.slug, "base_url": p.base_url }),
+                None => json!({ "id": id }),
+            })
+            .collect()
+    };
+    json!({ "providers": named(&c.providers), "providers_before": named(&r.providers), "adds": c.settings.keys().collect::<Vec<_>>(),
+            "mark": c.mark, "stored_by": c.by, "stored_at": c.at, "note": note })
+}
+
+const NO_SUCH_ROUTE_CHANGE: &str = "No such change waits for this route. It was decided, replaced or taken away. Load the route again.";
+
+/// A second person lets a route send to the providers that were added to it. Where one of them has
+/// another address or credential than when the change was stored, or is gone, it is taken away
+/// instead, with a record, and nobody can approve it.
+async fn approve_providers(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<Decide>) -> Api {
+    if !op.has(Role::Reviewer) && !op.has(Role::Admin) {
+        return Err(Fail(StatusCode::FORBIDDEN, "This needs the reviewer or the admin role.".into()));
+    }
+    let old = find_route(&app, &id).await?;
+    let Some(c) = old.providers_change.clone().filter(|c| c.mark == b.mark) else {
+        return Err(Fail(StatusCode::CONFLICT, NO_SUCH_ROUTE_CHANGE.into()));
+    };
+    let providers = store::providers(&app.db).await?;
+    let lapsed = c.lapsed(&providers);
+    if !lapsed && app.config.two_person_review && auth::same_person(&c.by, &op.label) {
+        return Err(Fail(
+            StatusCode::FORBIDDEN,
+            "Two-person review is on, so someone other than the person who stored this change has to approve it. Prompts of this route would go to the providers it adds.".into(),
+        ));
+    }
+    let changed = store::modify(&app.db, Docs::Routes, &old.id, |r: &mut Route| {
+        if r.providers_change.as_ref().is_none_or(|w| w.mark != c.mark) {
+            return Err(Fail(StatusCode::CONFLICT, NO_SUCH_ROUTE_CHANGE.into()));
+        }
+        r.providers_change = None;
+        if !lapsed {
+            r.providers = c.providers.clone();
+        }
+        Ok(())
+    })
+    .await?;
+    let r = changed.ok_or_else(|| missing("model route"))??;
+    app.commit().await?;
+    if lapsed {
+        let mut detail = providers_record(&old, &c, &providers, &b.note);
+        detail["reason"] = "a provider it adds is gone, or has another address or credential than when this was stored".into();
+        log(&app, &op, "model_route.providers.ended", &r.slug, detail).await?;
+        return Err(Fail(
+            StatusCode::CONFLICT,
+            "A provider this change adds is gone, or has another address or credential than when the change was stored, so nobody can approve it. It was taken away. Store it again if it is still wanted.".into(),
+        ));
+    }
+    log(&app, &op, "model_route.providers.approved", &r.slug, providers_record(&old, &c, &providers, &b.note)).await?;
+    Ok(Json(route_yours(route_view(&app, &r, &providers), &r, &op)))
+}
+
+/// A waiting change of a route's providers is turned down, or taken back by whoever stored it.
+async fn reject_providers(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<Decide>) -> Api {
+    if !op.has(Role::Reviewer) && !op.has(Role::Admin) {
+        return Err(Fail(StatusCode::FORBIDDEN, "This needs the reviewer or the admin role.".into()));
+    }
+    let old = find_route(&app, &id).await?;
+    let mut gone = None;
+    let changed = store::modify(&app.db, Docs::Routes, &old.id, |r: &mut Route| {
+        gone = r.providers_change.take_if(|c| c.mark == b.mark);
+        Ok::<_, Fail>(())
+    })
+    .await?;
+    let r = changed.ok_or_else(|| missing("model route"))??;
+    let Some(c) = gone else { return Err(Fail(StatusCode::CONFLICT, NO_SUCH_ROUTE_CHANGE.into())) };
+    app.commit().await?;
+    let providers = store::providers(&app.db).await?;
+    log(&app, &op, "model_route.providers.rejected", &r.slug, providers_record(&old, &c, &providers, &b.note)).await?;
+    Ok(Json(route_yours(route_view(&app, &r, &providers), &r, &op)))
 }
 
 #[derive(Deserialize)]
@@ -584,6 +711,7 @@ impl RouteInput {
             access: self.access,
             default_max_output,
             created_at: String::new(),
+            providers_change: None,
         })
     }
 }
@@ -594,13 +722,13 @@ async fn find_route(app: &App, id: &str) -> Result<Route, Fail> {
 
 async fn list_routes(State(app): State<App>, _op: Operator) -> Api {
     let providers = store::providers(&app.db).await?;
-    let out: Vec<Value> = store::routes(&app.db).await?.iter().map(|r| route_view(&app, r, &providers)).collect();
+    let out: Vec<Value> = store::routes(&app.db).await?.iter().map(|r| route_yours(route_view(&app, r, &providers), r, &_op)).collect();
     Ok(Json(json!(out)))
 }
 
 async fn get_route(State(app): State<App>, _op: Operator, Path(id): Path<String>) -> Api {
     let r = find_route(&app, &id).await?;
-    Ok(Json(route_view(&app, &r, &store::providers(&app.db).await?)))
+    Ok(Json(route_yours(route_view(&app, &r, &store::providers(&app.db).await?), &r, &_op)))
 }
 
 async fn create_route(State(app): State<App>, op: Operator, Json(b): Json<RouteInput>) -> Api<Response> {
@@ -608,26 +736,49 @@ async fn create_route(State(app): State<App>, op: Operator, Json(b): Json<RouteI
     let providers = store::providers(&app.db).await?;
     let mut r = b.checked(&providers)?;
     (r.id, r.created_at) = (new_id("mrt"), now());
+    // A new route sends nowhere before. Under two-person review its providers wait like any that are
+    // added: a route that was removed and made again under its name would otherwise send elsewhere.
+    (r.providers, r.providers_change) = split(&app, &op, &r.providers.clone(), &[], None, &providers);
     store::insert(&app.db, Docs::Routes, &r.id, &r.slug, &r.created_at, &r).await?;
     app.commit().await?;
     log(&app, &op, "model_route.create", &r.slug, json!(r)).await?;
-    Ok((StatusCode::CREATED, Json(route_view(&app, &r, &providers))).into_response())
+    if let Some(c) = &r.providers_change {
+        log(&app, &op, "model_route.providers.proposed", &r.slug, providers_record(&r, c, &providers, "")).await?;
+    }
+    Ok((StatusCode::CREATED, Json(route_yours(route_view(&app, &r, &providers), &r, &op))).into_response())
 }
 
-async fn put_route(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<RouteInput>) -> Api {
+async fn put_route(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<RouteInput>) -> Api<Response> {
     admin(&op)?;
     let old = find_route(&app, &id).await?;
     let providers = store::providers(&app.db).await?;
     let new = b.checked(&providers)?;
+    let mut replaced = None;
     let changed = store::modify(&app.db, Docs::Routes, &old.id, |r: &mut Route| {
-        *r = Route { id: r.id.clone(), created_at: r.created_at.clone(), ..new.clone() };
+        let waiting = r.providers_change.take();
+        let (in_effect, change) = split(&app, &op, &new.providers, &r.providers, waiting.clone(), &providers);
+        replaced = waiting.filter(|w| change.as_ref().is_none_or(|c| c.mark != w.mark));
+        *r = Route { id: r.id.clone(), created_at: r.created_at.clone(), providers: in_effect, providers_change: change, ..new.clone() };
         Ok::<_, Fail>(())
     })
     .await?;
     let r = changed.ok_or_else(|| missing("model route"))??;
     app.commit().await?;
     log(&app, &op, "model_route.update", &r.slug, json!(r)).await?;
-    Ok(Json(route_view(&app, &r, &providers)))
+    if let Some(w) = &replaced {
+        let mut detail = providers_record(&old, w, &providers, "");
+        detail["reason"] = "the route's providers were stored again".into();
+        log(&app, &op, "model_route.providers.ended", &r.slug, detail).await?;
+    }
+    let v = route_yours(route_view(&app, &r, &providers), &r, &op);
+    match &r.providers_change {
+        Some(c) if old.providers_change.as_ref().is_none_or(|w| w.mark != c.mark) => {
+            log(&app, &op, "model_route.providers.proposed", &r.slug, providers_record(&old, c, &providers, "")).await?;
+            Ok((StatusCode::ACCEPTED, Json(v)).into_response())
+        }
+        Some(_) => Ok((StatusCode::ACCEPTED, Json(v)).into_response()),
+        None => Ok(Json(v).into_response()),
+    }
 }
 
 async fn delete_route(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api<StatusCode> {

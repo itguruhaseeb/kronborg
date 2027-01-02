@@ -85,6 +85,7 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `POST /api/model-providers/{id}/approve-credential-change`, `.../reject-credential-change` | reviewer or admin | `{"mark", "note"}` decides the change that waits at a provider. Approving is 403 for whoever stored it under two-person review, and 409 where the change is gone or no longer fits the provider |
 | `GET /api/model-routes`, `POST /api/model-routes` | any, admin | [Model routes](models.md#routes). `POST` takes `slug`, `name`, `enabled`, `providers`, `access` and `default_max_output`. The answer adds `provider_list`, `endpoints` (the base URL for each SDK) and `attention` (rules that match nobody or no model, each with the reason) |
 | `GET`, `PUT`, `DELETE /api/model-routes/{id}` | any, admin, admin | One route |
+| `POST /api/model-routes/{id}/approve-providers`, `reject-providers` | reviewer or admin | Decides on more providers for a route that wait under two-person review. Takes the change's `mark`. `PUT` answers 202 while they wait |
 | `GET /api/model-budgets` | any | Every agent with its daily budget and what it used today, and everyone else who called a model today |
 | `GET /api/agents/{id}/budget`, `PUT /api/agents/{id}/budget` | any, admin | An agent's [daily budget](models.md#usage-budgets-and-money): `daily_tokens` and `daily_cost` in US dollars. `0` or no value is no limit. `GET` adds `used` |
 
