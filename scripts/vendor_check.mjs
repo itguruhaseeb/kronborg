@@ -11,7 +11,11 @@
 // approves them. Two people then connect their own accounts, and the server sees each call come from the
 // caller's account and never from the reading account, also in parallel and after its tokens ran out. An
 // agent's key is nobody there. Another sign-in setting, stored by one administrator, waits for a second person.
-import { readFileSync } from "node:fs";
+// At the end the server is started again with another sign-in server, as a vendor that moves its sign-in:
+// nobody new is signed in until a reviewer has decided. For that, MCP_PYTHON, MCP_PID and MCP_LOG name the
+// Python that runs the server, the file with its process id, and its log.
+import { spawn } from "node:child_process";
+import { openSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
@@ -61,6 +65,29 @@ const seenByTheServer = () =>
     .split("\n")
     .filter(Boolean)
     .map((l) => JSON.parse(l));
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Stops the MCP server and starts it again with another sign-in server, as a vendor does that moves its sign-in. */
+async function serverWith(issuer) {
+  const { MCP_PYTHON: python, MCP_PID: pidFile, MCP_LOG: out } = process.env;
+  if (!python || !pidFile || !out) throw new Error("MCP_PYTHON, MCP_PID and MCP_LOG are not set: scripts/vendor_check.sh sets them.");
+  process.kill(Number(readFileSync(pidFile, "utf8")));
+  for (let i = 0; i < 100; i++) {
+    if (!(await fetch(mcp, { method: "POST" }).catch(() => null))) break;
+    await sleep(100);
+  }
+  const to = openSync(out, "a");
+  const args = ["examples/vendor-mcp/reference_server.py", "--issuer", issuer, "--port", new URL(mcp).port, "--calls", callsFile];
+  const child = spawn(python, args, { detached: true, stdio: ["ignore", to, to], env: { ...process.env, NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" } });
+  child.unref();
+  writeFileSync(pidFile, String(child.pid));
+  for (let i = 0; i < 150; i++) {
+    const r = await fetch(mcp, { method: "POST" }).catch(() => null);
+    if (r?.status === 401) return;
+    await sleep(100);
+  }
+  throw new Error("The MCP server did not start again.");
+}
 
 /** A tool call as an MCP client of 2026-07-28 sends it. */
 async function call(bearer, name, args = {}) {
@@ -296,6 +323,51 @@ try {
   }
   await back.waitFor();
   check("and people are signed in again where the service holds", (await call(await own("dana"), "desk_whoami")).structuredContent?.account === "dana.desk");
+
+  // ---- The vendor moves its sign-in: the server now names another sign-in server than the one that was approved.
+  await serverWith(company);
+  const there = `${company}/protocol/openid-connect/auth`;
+  await admin.goto(`${url}/#/services/${service.id}`);
+  await admin.getByRole("button", { name: "Check for changes" }).click();
+  const moved = admin.locator("main .notice.hold").filter({ hasText: "now names other addresses to sign in at" });
+  await moved.waitFor();
+  const says = await moved.innerText();
+  check("when the server names another sign-in server, the page says so and shows both", says.includes("Held here") && says.includes("Named now") && says.includes(`${oidc}/auth`) && says.includes(there), says.slice(0, 700));
+  await shot(admin, "7-sign-in-moved");
+  check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "7-sign-in-moved"));
+  const noted = await records("sign_in.moved");
+  check("it is on record, once", noted.length === 1, JSON.stringify(noted).slice(0, 300));
+  const held = await asThePage(page, "POST", "/connections/start", { service: "desk" });
+  check("nobody new is signed in, at the old address or the new one", held.status === 409 && !JSON.stringify(held.json).includes("/auth?"), JSON.stringify(held).slice(0, 300));
+  // An administrator takes the new addresses. With two-person review that waits for a second person too.
+  await moved.getByRole("button", { name: "Take the new addresses" }).click();
+  const take = admin.getByRole("dialog", { name: "Take the addresses the server names now" });
+  await take.waitFor();
+  const offered = await take.innerText();
+  check("the dialog shows the addresses the server names now, and says that they wait for a second person", offered.includes(there) && offered.includes("wait for a second person"), offered.slice(0, 500));
+  await shot(admin, "8-take-the-new-addresses");
+  check("on a phone the dialog is not wider than the screen", await fitsAPhone(admin, "8-take-the-new-addresses"));
+  await take.getByRole("textbox", { name: /^Client ID/ }).fill("kronborg-at-the-new-place");
+  await take.getByRole("textbox", { name: /^Client secret/ }).fill("another-secret-for-the-new-place");
+  await take.getByRole("button", { name: "Take these addresses" }).click();
+  await waits.waitFor();
+  const taken = await must("GET", `/services/${service.id}`);
+  check("taken by one administrator, the new addresses are not in effect", taken.identity.authorization_url === `${oidc}/auth` && taken.sign_in_change?.identity?.authorization_url === there && !!taken.sign_in_moved, JSON.stringify(taken.sign_in_change).slice(0, 400));
+  const sideBySide = await admin.locator("main .notice.hold").filter({ hasText: "waits for a second person" }).first().innerText();
+  check("the page shows the address people would be sent to beside the one they are sent to now", sideBySide.includes(`${oidc}/auth`) && sideBySide.includes(there), sideBySide.slice(0, 600));
+  await must("POST", `/services/${service.id}/reject-sign-in`, { mark: taken.sign_in_change.mark, note: "The vendor says nothing about a move." });
+  // A reviewer keeps the addresses the service holds.
+  await admin.reload();
+  await moved.waitFor();
+  await moved.getByLabel("Why, for the record").fill("The vendor says nothing about a move.");
+  await moved.getByRole("button", { name: "Keep the addresses this service holds" }).click();
+  const kept = admin.locator("main details.notice");
+  await kept.waitFor();
+  check("a reviewer keeps the addresses the service holds, and the page says who decided", (await kept.innerText()).includes("decided that the addresses this service holds stay"), (await kept.innerText()).slice(0, 300));
+  check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "9-kept"));
+  const again = await asThePage(page, "POST", "/connections/start", { service: "desk" });
+  check("and people are signed in at those again", again.status === 200 && String(again.json?.url).startsWith(`${oidc}/auth?`), JSON.stringify(again).slice(0, 300));
+  check("the decision is on record", (await records("sign_in.keep")).length === 1);
 
   // ---- Nothing secret was written anywhere.
   const all = JSON.stringify(await audit());

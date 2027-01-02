@@ -74,6 +74,8 @@ function Where({ rows }: { rows: [string, ReactNode][] }) {
 }
 
 const typed = (x?: string) => <span className="mono">{x ?? ""}</span>;
+/** What the gateway says about a failure, closed as a sentence where it is not one yet. */
+const sentence = (m: string) => (/[.!?]$/.test(m.trim()) ? m.trim() : `${m.trim()}.`);
 const plainHttp = (addresses: (string | undefined)[]) => addresses.filter((a): a is string => !!a?.startsWith("http://"));
 
 /** How the sign-in server takes the client secret, where it takes it both ways. */
@@ -886,8 +888,8 @@ function SignInMoved({ s, me, reload, onTake }: { s: Service; me: Me; reload: ()
     return (
       <details className="notice">
         <summary>
-          This server names other addresses to sign in at than the ones this service holds, since {when(m.since)}. <bdi>{m.kept_by}</bdi> decided that
-          the addresses this service holds stay.
+          This server names other addresses to sign in at than the ones this service holds, since {when(m.since)}.{" "}
+          {m.kept_by === me.label ? "You" : <bdi>{m.kept_by}</bdi>} decided that the addresses this service holds stay.
         </summary>
         {compared}
         <p>People are signed in at the addresses this service holds. If the server names yet other addresses later, a reviewer is asked again.</p>
@@ -1049,7 +1051,7 @@ export function ServicePage({ id, me, query }: { id: string; me: Me; query: stri
                   r?.result === "changed"
                     ? `The source differs from the live revision. ${r.message || "Nothing new was put up for review: the difference already waits, or a reviewer decided against it."}`
                     : r?.result === "error"
-                      ? `The check failed. ${r.message}`
+                      ? `The check failed: ${sentence(r.message)}`
                       : "No changes upstream.",
                 );
                 await reload();

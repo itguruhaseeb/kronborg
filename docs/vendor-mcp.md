@@ -60,6 +60,7 @@ You have a use for it when agents act by themselves on more than one system, whe
 | A call with an agent's key | Refused. No account was used for it |
 | The server's tokens ran out, after 30 seconds | The next calls of both people ran: the gateway had renewed their tokens |
 | The administrator stored another client for the live service | Nothing of it was in effect. The page showed what the service holds and what it would hold, she could not approve it herself, a new sign-in was held, and a second person turned it down |
+| The server was started again with another sign-in server, as a vendor that moves its sign-in | The page showed the addresses the service holds beside the ones the server named now, and nobody new was signed in at either. The administrator took the new ones, and that waited for a second person. A reviewer kept the old ones, and people were signed in there again |
 | The record and the log | No token and no client secret in either |
 
 You can repeat it. It needs Docker, Python 3.10 or later and Node.js with Playwright:

@@ -31,6 +31,8 @@ work=$(mktemp -d)
 pids=()
 stop() {
   for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
+  # The walk stops the MCP server and starts it again once. The one that runs now is named here.
+  [ -f "$work/mcp.pid" ] && kill "$(cat "$work/mcp.pid")" 2>/dev/null || true
   wait 2>/dev/null || true
   docker rm -f "$container" >/dev/null 2>&1 || true
   rm -rf "$work"
@@ -91,7 +93,7 @@ kc update "clients/$client/optional-client-scopes/$scope" -r desk </dev/null
 NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}" no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}" \
   "$python" examples/vendor-mcp/reference_server.py --issuer "$desk" --port 18082 --calls "$work/calls.jsonl" \
   >"$work/mcp.log" 2>&1 &
-pids+=($!)
+echo $! >"$work/mcp.pid"
 : >"$work/calls.jsonl"
 
 KRONBORG_LISTEN="$gateway" KRONBORG_PUBLIC_URL="http://$gateway" KRONBORG_DATA_DIR="$work/data" \
@@ -119,7 +121,8 @@ if [ -z "$ready" ]; then
 fi
 
 status=0
-node scripts/vendor_check.mjs "http://$gateway" "$keycloak" "$token" "$mcp" "$work/calls.jsonl" "$work/gateway.log" || status=$?
+MCP_PYTHON="$python" MCP_PID="$work/mcp.pid" MCP_LOG="$work/mcp.log" \
+  node scripts/vendor_check.mjs "http://$gateway" "$keycloak" "$token" "$mcp" "$work/calls.jsonl" "$work/gateway.log" || status=$?
 if [ "$status" -ne 0 ]; then
   echo "Last lines of the gateway log:" >&2
   tail -n 30 "$work/gateway.log" >&2
