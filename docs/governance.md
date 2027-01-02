@@ -336,7 +336,7 @@ The console opens with four answers, so that nobody has to go looking for them:
 
 - **Waiting for a person.** The calls that wait for an approver, and the changes of an API that wait for a reviewer. Each links to where it is decided.
 - **Active agents.** How many of the agents called a tool or a model in the last 24 hours, and the five that called most. A paused agent that keeps calling is marked.
-- **Stopped by the gateway.** What the gateway itself ended in the last 24 hours, so that it never reached an API or a model, by reason: the agent was paused, a rule does not allow it, a person said no, it is held for a person to decide, a rate limit or a quota, the budget of the day, a check of the gateway, or a limit that could not be checked. Each reason links to the audit log with exactly those records. [The API](api.md#shapes) lists the outcomes behind each reason.
+- **Stopped by the gateway.** What the gateway itself ended in the last 24 hours, so that nothing of it ran at an API or a model, by reason: the agent was paused, a rule does not allow it, a person said no, it is held for a person to decide, a rate limit or a quota, the budget of the day, a check of the gateway, or a limit that could not be checked. Each reason links to the audit log with exactly those records. [The API](api.md#shapes) lists the outcomes behind each reason.
 - **Cost today.** The tokens of the UTC day over all agents, in money where the models have prices, and when the day starts again.
 
 Under them, the steps to set a gateway up stay until each is done: a service, a live revision, an MCP server, an agent with a key, and, for models, a provider and a route. The steps for models can be set aside with **Not now**.

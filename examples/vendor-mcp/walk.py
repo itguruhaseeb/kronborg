@@ -108,6 +108,16 @@ try:
         time.sleep(0.1)
     else:
         sys.exit(f"{BIN} did not start a gateway within 15 seconds. Is it the gateway's program?")
+    # The stand-in is asked about in the first step, so it has to answer before that.
+    for _ in range(150):
+        try:
+            if http("GET", f"{vendor}/seen")[0] == 200:
+                break
+        except OSError:
+            pass
+        time.sleep(0.1)
+    else:
+        sys.exit("The stand-in for the vendor's server did not start within 15 seconds.")
     say("The gateway", subprocess.run([BIN, "--version"], capture_output=True, text=True).stdout.strip())
 
     mcp = {"slug": "tickets", "name": "Vendor tickets", "kind": "mcp", "base_url": f"{vendor}/mcp"}

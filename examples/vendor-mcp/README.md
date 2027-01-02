@@ -9,3 +9,13 @@ python3 examples/vendor-mcp/walk.py /path/to/kronborg
 ```
 
 It needs Python 3.9 or later and the gateway's program, uses two free ports on this machine and leaves nothing behind. It checks nothing: it is a record of what a version does, to compare with what the guide says.
+
+## A server that checks its tokens itself
+
+`reference_server.py` is an MCP server built with the official MCP Python SDK. It takes the tokens of an authorization server that you name, and checks the signature, issuer, audience and scope of each one itself. Each of its tools answers for the account that the token names, so it shows whom a server behind the gateway sees. `scripts/vendor_check.sh` starts it with Keycloak as its authorization server, puts the gateway in front, and walks through [each person signing in there](../../docs/upstream-identity.md#an-upstream-mcp-server-where-each-person-signs-in) in a browser. The project's CI runs that on every change.
+
+```bash
+scripts/vendor_check.sh
+```
+
+It needs Docker, Python 3.10 or later and Node.js with Playwright.
