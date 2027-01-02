@@ -416,8 +416,9 @@ export function Services() {
 
 /** The settings of token exchange: where the caller's sign-in is exchanged, and for what. */
 /**
- * With two-person review, another setting for each caller's own identity under tools that are in
- * use waits for a second person: where people sign in, and where callers' tokens are exchanged.
+ * With two-person review, another way for the calls to reach the API under tools that are in use
+ * waits for a second person: another credential or none, another host, where people sign in, and
+ * where callers' tokens are exchanged. A new secret alone does not.
  */
 const waitsForSecond = (s: Service, me: Me) => me.two_person_review && !!s.live;
 
@@ -649,7 +650,17 @@ function CredentialForm({ s, me, onDone, take }: { s: Service; me: Me; onDone: (
         ) : id ? (
           <ExchangeFields id={id} secret={secret} onId={setId} onSecret={setSecret} s={s} me={me} />
         ) : (
-          <AuthFields auth={auth} secret={secret} onAuth={setAuth} onSecret={setSecret} />
+          <>
+            {waitsForSecond(s, me) && (
+              <p className="notice">
+                Two-person review is on, and tools of this service are in use. What the calls carry decides what those tools can do at the
+                API, so another kind of credential, another host or none at all waits for a second person, and calls go on as they are
+                until then. A new secret of the same kind is in effect at once.
+                {s.identity?.mode === "user_connection" ? " Approved, every account that people connected ends." : ""}
+              </p>
+            )}
+            <AuthFields auth={auth} secret={secret} onAuth={setAuth} onSecret={setSecret} />
+          </>
         )}
         <Problem text={error} />
         <footer>
@@ -1041,49 +1052,89 @@ const EXCHANGE_SETTING: [string, (i: Identity) => string | undefined][] = [
   ["It is asked for with the scope", (i) => i.scope],
 ];
 
-/** Who the API sees under a setting, in a few words. */
-const seenAs = (i?: Identity) =>
-  !i
-    ? "the gateway, with one credential for every caller"
-    : i.mode === "token_exchange"
-      ? "each caller, by exchanging their sign-in token"
-      : i.mode === "user_connection"
-        ? "each person, with the account they connected"
-        : `each caller, in a way this console does not know (${i.mode})`;
+/** How a service's calls reach its API: a shared credential or none, the setting for each caller's own identity, and the host the stored secret is bound to. */
+type Reach = { auth: Auth; identity?: Identity | null; origin?: string | null };
 
-const partsOf = (i?: Identity) => (i?.mode === "token_exchange" ? EXCHANGE_SETTING : i?.mode === "user_connection" ? SETTING : []);
+/** Who the API sees under a setting, in a few words. */
+const seenAs = (r: Reach) =>
+  !r.identity
+    ? r.auth.type === "none"
+      ? "the gateway, without a credential"
+      : "the gateway, with one credential for every caller"
+    : r.identity.mode === "token_exchange"
+      ? "each caller, by exchanging their sign-in token"
+      : r.identity.mode === "user_connection"
+        ? "each person, with the account they connected"
+        : `each caller, in a way this console does not know (${r.identity.mode})`;
+
+/** How one shared credential is sent, in words. Nothing where there is none. */
+const sentAs = (a: Auth) =>
+  a.type === "none"
+    ? undefined
+    : a.type === "bearer"
+      ? "as a bearer token"
+      : a.type === "basic"
+        ? "as user name and password (Basic)"
+        : a.type === "header"
+          ? `in the header ${a.name}`
+          : a.type === "query"
+            ? `in the query parameter ${a.name}`
+            : "as a token that the gateway gets with its own client credentials";
+
+/** What one shared credential says, part by part, in the order a reviewer reads it. */
+const SHARED: [string, (a: Auth) => string | undefined][] = [
+  ["The credential is sent", sentAs],
+  ["The gateway gets that token at", (a) => (a.type === "client_credentials" ? a.token_url : undefined)],
+  ["As the client", (a) => (a.type === "client_credentials" ? a.client_id : undefined)],
+  ["With the scope", (a) => (a.type === "client_credentials" ? a.scope : undefined)],
+];
+
+/** The rows whose values are words of this console, not something an operator typed. */
+const WORDS = new Set(["The API sees", "The credential is sent"]);
+
+/** The parts of one way to reach the API, each with how to read it. Its kind names which parts there are. */
+function partsOf(r: Reach): { kind: string; parts: [string, string | undefined][] } {
+  const i = r.identity;
+  if (i?.mode === "token_exchange") return { kind: i.mode, parts: EXCHANGE_SETTING.map(([what, of]) => [what, of(i)]) };
+  if (i?.mode === "user_connection") return { kind: i.mode, parts: SETTING.map(([what, of]) => [what, of(i)]) };
+  if (i) return { kind: i.mode, parts: [] };
+  return { kind: "shared", parts: SHARED.map(([what, of]) => [what, of(r.auth)]) };
+}
 
 /**
  * What a setting that waits would change: each part that differs, with what the service holds
  * and what it would hold. Two settings of one kind are compared part by part. Where the kind
- * changes, the parts of the old one go and the parts of the new one come.
+ * changes, the parts of the old one go and the parts of the new one come. The host that the
+ * stored secret is bound to is a part of every kind.
  */
-function changedParts(now: Identity | undefined, would: Identity): [string, string | undefined, string | undefined][] {
+function changedParts(now: Reach, would: Reach): [string, string | undefined, string | undefined][] {
   const rows: [string, string | undefined, string | undefined][] = [];
-  if (now?.mode === would.mode) {
-    for (const [what, of] of partsOf(would)) rows.push([what, of(now), of(would)]);
+  const [held, next] = [partsOf(now), partsOf(would)];
+  if (held.kind === next.kind) {
+    next.parts.forEach(([what, value], n) => rows.push([what, held.parts[n][1], value]));
   } else {
     rows.push(["The API sees", seenAs(now), seenAs(would)]);
-    for (const [what, of] of partsOf(now)) rows.push([what, of(now!), undefined]);
-    for (const [what, of] of partsOf(would)) rows.push([what, undefined, of(would)]);
+    for (const [what, value] of held.parts) rows.push([what, value, undefined]);
+    for (const [what, value] of next.parts) rows.push([what, undefined, value]);
   }
+  rows.push(["For calls to", now.origin ?? undefined, would.origin ?? undefined]);
   return rows.filter(([, a, b]) => (a ?? "") !== (b ?? ""));
 }
 
 /**
- * Another setting for each caller's own identity that waits for a second person: what the
- * service holds and what it would hold, side by side, and the decision. People type their
- * password where a sign-in setting says, and every caller's sign-in token goes where a token
- * exchange setting says.
+ * Another way for this service's calls to reach the API that waits for a second person: what
+ * the service holds and what it would hold, side by side, and the decision. What the calls
+ * carry decides what the tools can do at the API, people type their password where a sign-in
+ * setting says, and every caller's sign-in token goes where a token exchange setting says.
  */
 function SignInChange({ s, me, reload }: { s: Service; me: Me; reload: () => Promise<void> }) {
   const [why, setWhy] = useState("");
   const { busy, error, run } = useAction();
   const c = s.sign_in_change;
   if (!c) return null;
-  const now = s.identity?.mode === "user_connection" ? s.identity : undefined;
-  const exchange = c.identity.mode === "token_exchange";
-  const rows = changedParts(s.identity ?? undefined, c.identity);
+  const connected = s.identity?.mode === "user_connection";
+  const kind = c.identity?.mode === "token_exchange" ? "exchange" : c.identity ? "sign-in" : c.auth.type === "none" ? "none" : "shared";
+  const rows = changedParts({ auth: s.auth, identity: s.identity, origin: s.credential_origin }, c);
   const reviewer = me.roles.includes("admin") || me.roles.includes("reviewer");
   const own = !!c.stored_by_you && me.two_person_review;
   const decide = (what: "approve" | "reject") =>
@@ -1091,6 +1142,7 @@ function SignInChange({ s, me, reload }: { s: Service; me: Me; reload: () => Pro
       await api("POST", `/services/${s.id}/${what}-sign-in`, { mark: c.mark, note: why });
       await reload();
     });
+  const shown = (what: string, value?: string) => (value ? (WORDS.has(what) ? value : typed(value)) : "nothing");
   // Stored beside a setting that this service has no more. Whoever decided would say yes to
   // something else than what was shown when it was stored, so there is nothing to approve.
   if (c.lapsed)
@@ -1107,10 +1159,10 @@ function SignInChange({ s, me, reload }: { s: Service; me: Me; reload: () => Pro
             <div key={n}>
               <dt>{what}</dt>
               <dd>
-                <span>Held here</span> {holds ? (what === "The API sees" ? holds : typed(holds)) : "nothing"}
+                <span>Held here</span> {shown(what, holds)}
               </dd>
               <dd>
-                <span>The change</span> {would ? (what === "The API sees" ? would : typed(would)) : "nothing"}
+                <span>The change</span> {shown(what, would)}
               </dd>
             </div>
           ))}
@@ -1128,28 +1180,39 @@ function SignInChange({ s, me, reload }: { s: Service; me: Me; reload: () => Pro
         )}
       </div>
     );
+  const ends = connected ? " Every account that is connected ends." : s.identity?.mode === "token_exchange" ? " No caller's sign-in token is exchanged any more." : "";
   return (
     <div className="notice hold" role="status">
       <p>
         <strong>
-          {exchange ? "Another token exchange setting for this service waits for a second person." : "Another sign-in setting for this service waits for a second person."}
+          {kind === "exchange"
+            ? "Another token exchange setting for this service waits for a second person."
+            : kind === "sign-in"
+              ? "Another sign-in setting for this service waits for a second person."
+              : kind === "none"
+                ? "Taking this service's credential away waits for a second person."
+                : s.identity
+                  ? "One shared credential for every caller of this service waits for a second person."
+                  : "Another credential for this service's calls waits for a second person."}
         </strong>{" "}
         {c.stored_by_you ? "You" : <bdi>{c.by}</bdi>} stored it on {when(c.at)}.{" "}
-        {now
+        {connected
           ? "Nothing of it is in effect: people who are connected go on, and their tokens are renewed where this service holds. Nobody new is signed in until it is decided."
-          : exchange
+          : kind === "exchange"
             ? "Nothing of it is in effect: calls go out as they did, and no caller's token is sent where it says until it is decided."
-            : "Nothing of it is in effect: calls go out as they did, and nobody is signed in where it says until it is decided."}
+            : kind === "sign-in"
+              ? "Nothing of it is in effect: calls go out as they did, and nobody is signed in where it says until it is decided."
+              : "Nothing of it is in effect: calls go out as they did until it is decided."}
       </p>
       <dl className="held">
         {rows.map(([what, holds, would], n) => (
           <div key={n}>
             <dt>{what}</dt>
             <dd>
-              <span>Held here</span> {holds ? (what === "The API sees" ? holds : typed(holds)) : "nothing"}
+              <span>Held here</span> {shown(what, holds)}
             </dd>
             <dd>
-              <span>Would be</span> {would ? (what === "The API sees" ? would : typed(would)) : "nothing"}
+              <span>Would be</span> {shown(what, would)}
             </dd>
           </div>
         ))}
@@ -1161,11 +1224,15 @@ function SignInChange({ s, me, reload }: { s: Service; me: Me; reload: () => Pro
         )}
       </dl>
       <p>
-        {exchange
-          ? `Every caller's sign-in token is sent to the address it names, and what comes back decides what each call may do at the API. Approved, calls are exchanged as it says from then on.${now ? " Every account that is connected ends." : ""} The client secret that was stored with it is not shown.`
-          : now
-            ? "People type their password at the sign-in address. Approved, every account that is connected ends, and each person connects again under the new setting. The client secret that was stored with it is not shown."
-            : "From then on each person signs in with their own account, and types a password at the sign-in address. The client secret that was stored with it is not shown."}
+        {kind === "exchange"
+          ? `Every caller's sign-in token is sent to the address it names, and what comes back decides what each call may do at the API. Approved, calls are exchanged as it says from then on.${connected ? " Every account that is connected ends." : ""} The client secret that was stored with it is not shown.`
+          : kind === "sign-in"
+            ? connected
+              ? "People type their password at the sign-in address. Approved, every account that is connected ends, and each person connects again under the new setting. The client secret that was stored with it is not shown."
+              : "From then on each person signs in with their own account, and types a password at the sign-in address. The client secret that was stored with it is not shown."
+            : kind === "none"
+              ? `Approved, the calls of this service go out without a credential.${ends}`
+              : `What the calls carry decides what this service's tools can do at the API. Approved, every call carries this credential, whoever calls, with the rights it has there.${ends} The secret that was stored with it is not shown.`}
       </p>
       <Problem text={error} />
       {!reviewer ? (

@@ -260,19 +260,28 @@ pub struct SignInMoved {
     pub kept_by: Option<String>,
 }
 
-/// Another setting for each caller's own identity, for a service with a live revision, stored by
-/// one person and not in effect. People type their password at the address a sign-in setting
-/// names, and every caller's sign-in token goes to the address a token exchange setting names, so
-/// with two-person review a second person looks at it first. Until then the service keeps the
-/// setting and the secret it has.
+/// Another way for a live service's calls to reach its API, stored by one person and not in
+/// effect: another shared credential or none, another host that the secret is bound to, or
+/// another setting for each caller's own identity. What calls carry decides what the approved
+/// tools can do at the API; people type their password at the address a sign-in setting names,
+/// and every caller's sign-in token goes to the address a token exchange setting names. So with
+/// two-person review a second person looks at it first. Until then the service keeps the setting
+/// and the secret it has.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignInChange {
-    /// The setting as it would be.
-    pub identity: UpstreamIdentity,
-    /// The host that its client secret is bound to.
-    pub origin: String,
-    /// The client secret that comes with it, sealed as a service's stored secret is. Never shown.
-    pub sealed: String,
+    /// How one shared credential would be sent. `none` beside a setting for each caller's own
+    /// identity, and where calls would go out without a credential.
+    #[serde(default)]
+    pub auth: UpstreamAuth,
+    /// The setting for each caller's own identity as it would be. `None` for one shared credential, and for none.
+    #[serde(default)]
+    pub identity: Option<UpstreamIdentity>,
+    /// The host that its secret is bound to. `None` where it keeps no secret.
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// The secret that comes with it, sealed as a service's stored secret is. Never shown.
+    #[serde(default)]
+    pub sealed: Option<String>,
     pub by: String,
     pub at: String,
     /// Names exactly this change, so that a decision is about it and no other.
@@ -287,26 +296,36 @@ pub struct SignInChange {
 impl SignInChange {
     /// What the API shows of it: everything but the secret.
     pub fn shown(&self) -> serde_json::Value {
-        serde_json::json!({ "identity": self.identity, "by": self.by, "at": self.at, "mark": self.mark })
+        let mut v = serde_json::json!({ "auth": self.auth, "origin": self.origin, "by": self.by, "at": self.at, "mark": self.mark });
+        if let Some(i) = &self.identity {
+            v["identity"] = serde_json::json!(i);
+        }
+        v
     }
 
-    /// Whether the service still has the setting that this was stored against. If somebody
-    /// replaced it since, or an older version wrote the service during a way back and dropped
-    /// it, this change would go in effect over a setting that nobody saw beside it. So it
-    /// cannot be put in effect any more.
-    pub fn fits(&self, s: &Service) -> bool {
-        self.against == setting_mark(&s.auth, s.identity.as_ref())
+    /// The secret that comes with it, as it is stored: the host it is bound to, and the sealed secret.
+    pub fn secret(&self) -> Option<(&str, &str)> {
+        self.origin.as_deref().zip(self.sealed.as_deref())
+    }
+
+    /// Whether the service still has the setting that this was stored against: `bound` is the
+    /// host its stored secret is bound to. If somebody replaced it since, or an older version
+    /// wrote the service during a way back and dropped it, this change would go in effect over a
+    /// setting that nobody saw beside it. So it cannot be put in effect any more.
+    pub fn fits(&self, s: &Service, bound: Option<&str>) -> bool {
+        self.against == setting_mark(&s.auth, s.identity.as_ref(), bound)
     }
 }
 
-/// Names how a service's calls reach its API: how a shared credential is sent, and the setting
-/// for each caller's own identity. Not the secret: a new secret alone is no other setting.
+/// Names how a service's calls reach its API: how a shared credential is sent, the setting for
+/// each caller's own identity, and the host that the stored secret is bound to. Not the secret:
+/// a new secret alone is no other setting.
 ///
 /// It is compared only with a mark that a gateway took before. A version that writes a setting
 /// in another way names it otherwise, and a change that waited is then one that fits no more,
 /// which is the careful side.
-pub fn setting_mark(auth: &UpstreamAuth, identity: Option<&UpstreamIdentity>) -> String {
-    crate::crypto::token_hash(&kronborg_compiler::canonical(&serde_json::json!([auth, identity])))
+pub fn setting_mark(auth: &UpstreamAuth, identity: Option<&UpstreamIdentity>, bound: Option<&str>) -> String {
+    crate::crypto::token_hash(&kronborg_compiler::canonical(&serde_json::json!([auth, identity, bound])))
 }
 
 /// A sign-in for the reading account of an upstream MCP server, from the moment the browser came

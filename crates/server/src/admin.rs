@@ -377,7 +377,7 @@ fn summary(app: &App, s: &Service, watch: &Watch, revisions: &[Revision], bound:
                 "destructive": by(Risk::Destructive), "tokens": on.iter().map(|t| u64::from(t.est_tokens)).sum::<u64>(),
                 "quality": on.iter().map(|t| u64::from(t.quality)).sum::<u64>() / on.len().max(1) as u64 })
     };
-    let mut v = with_watch(s, watch);
+    let mut v = with_watch(s, watch, bound.map(String::as_str));
     v["live"] = live.map(|r| json!({ "id": r.id, "number": r.number, "base_url": r.base_url, "tools": tools(r) })).unwrap_or_default();
     v["pending"] =
         pending.map(|r| json!({ "id": r.id, "number": r.number, "origin": r.origin, "catalog": r.catalog_hash })).unwrap_or_default();
@@ -387,7 +387,8 @@ fn summary(app: &App, s: &Service, watch: &Watch, revisions: &[Revision], bound:
 }
 
 /// A service as the API shows it: with who chose its source, and what a check found there.
-fn with_watch(s: &Service, watch: &Watch) -> Value {
+/// `bound` is the host that its stored secret is bound to.
+fn with_watch(s: &Service, watch: &Watch, bound: Option<&str>) -> Value {
     let mut v = serde_json::to_value(s).unwrap_or_default();
     let shown = [
         ("source_set_by", json!(watch.chosen(s))),
@@ -402,10 +403,15 @@ fn with_watch(s: &Service, watch: &Watch) -> Value {
         }
     }
     // A change that waits and cannot be put in effect any more: the page says so, and offers only to take it away.
-    if watch.sign_in_change.as_ref().is_some_and(|c| !c.fits(s)) {
+    if watch.sign_in_change.as_ref().is_some_and(|c| !c.fits(s, bound)) {
         v["sign_in_change"]["lapsed"] = json!(true);
     }
     v
+}
+
+/// The host that a service's stored secret is bound to, where it has one.
+async fn bound_of(app: &App, service_id: &str) -> Result<Option<String>, ApiError> {
+    Ok(app.db.secret_stored(service_id).await?.map(|(o, _)| o))
 }
 
 async fn bindings(app: &App) -> anyhow::Result<HashMap<String, String>> {
@@ -1002,18 +1008,18 @@ async fn write_credential(
     auth: &UpstreamAuth,
     identity: Option<&UpstreamIdentity>,
     secret: Option<(&str, &str)>,
-    how: (bool, Waiting<'_>),
+    how: (bool, Waiting<'_>, Option<&str>),
 ) -> Result<Written, ApiError> {
     let sealed = secret.map(|(base, secret)| sealed_for(app, service_id, base, secret)).transpose()?;
     let secret = sealed.as_ref().map(|(o, s)| (o.as_str(), s.as_str()));
-    let (unless_live, waiting) = how;
-    let change = crate::db::CredentialWrite { secret, auth, identity, by: &op.label, unless_live, waiting };
+    let (unless_live, waiting, over) = how;
+    let change = crate::db::CredentialWrite { secret, auth, identity, by: &op.label, unless_live, waiting, over };
     Ok(app.db.change_credential(service_id, &change).await?)
 }
 
 /// How the credential of a service that was just made is written: whatever its revisions are, and
 /// nothing waits on it yet.
-const FIRST: (bool, Waiting<'static>) = (false, Waiting::Stays);
+const FIRST: (bool, Waiting<'static>, Option<&'static str>) = (false, Waiting::Stays, None);
 
 /// A service's secret as it is stored: the host that it is bound to, and the secret sealed for
 /// this service and that host.
@@ -1176,7 +1182,7 @@ async fn patch_service(State(app): State<App>, op: Operator, Path(id): Path<Stri
         json!({ "source_url": s.source_url, "source_set_by": watch.chosen(&s), "settings": s.settings }),
     )
     .await?;
-    Ok(Json(with_watch(&s, &watch)))
+    Ok(Json(with_watch(&s, &watch, bound_of(&app, &s.id).await?.as_deref())))
 }
 
 #[derive(Deserialize)]
@@ -1226,24 +1232,33 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     }
     let before = app.db.secret_stored(&s.id).await?;
     let replaces = s.auth != UpstreamAuth::None || before.is_some();
-    // Accounts that people connected under settings that are about to be replaced were given to
-    // another client or for other access. They end with the change. What it takes to hand their
-    // tokens back to the API is read now, while the settings they were made with are still stored.
-    let connects_otherwise = crate::connections::settings(s.identity.as_ref()).is_some() && json!(s.identity) != json!(identity);
+    // How the calls reach the API now, and how they would: how a shared credential is sent, the
+    // setting for each caller's own identity, and the host that the stored secret is bound to.
+    // A new secret of the same kind for the same host is no other setting.
+    let bound_before = before.as_ref().map(|(o, _)| o.as_str());
+    let bound = if keeps_secret { origin(&address) } else { None };
+    let held = setting_mark(&s.auth, s.identity.as_ref(), bound_before);
+    let replaces_setting = held != setting_mark(&b.auth, identity.as_ref(), bound.as_deref());
+    // Accounts that people connected under a setting that is about to be replaced were given to
+    // another client, for other access or for another host. They end with the change. What it
+    // takes to hand their tokens back to the API is read now, while the settings they were made
+    // with are still stored.
+    let connects_otherwise = crate::connections::settings(s.identity.as_ref()).is_some() && replaces_setting;
     let leaving = if connects_otherwise { Some(crate::connections::leaving(&app, &s).await) } else { None };
     let live = revisions.iter().any(|r| r.status == Status::Live);
-    // People type their password where a sign-in setting sends them, and every caller's own
-    // sign-in token goes where a token exchange setting says. So another setting of either kind
-    // is not for one person to put under tools that are in use: with two-person review it waits
-    // for a second person, whoever stores it. A new client secret alone is no other setting.
-    let callers_otherwise = identity.is_some() && json!(s.identity) != json!(identity);
+    // What calls carry decides what the approved tools can do at the API. People type their
+    // password where a sign-in setting sends them, and every caller's own sign-in token goes
+    // where a token exchange setting says. So another setting is not for one person to put under
+    // tools that are in use: with two-person review it waits for a second person, whoever stores
+    // it. That holds for a first credential, for none at all, for another host, and for going
+    // back to one shared credential, under which every caller acts with that credential's
+    // rights. A new secret alone is no other setting: a leaked one is replaced without waiting.
     let admin = op.has(Role::Admin);
     // Asked again in the transaction that writes, so that an approval at the same moment cannot
     // slip between this question and the change.
-    let unless_live = app.config.two_person_review && (!admin || callers_otherwise);
+    let unless_live = app.config.two_person_review && (!admin || replaces_setting);
     // A change that waited was stored against the setting as it was. It goes where this one
     // replaces that setting, and stays over a new secret alone.
-    let replaces_setting = setting_mark(&s.auth, s.identity.as_ref()) != setting_mark(&b.auth, identity.as_ref());
     let waiting = if replaces_setting { Waiting::Goes } else { Waiting::Stays };
     let written = if unless_live && live {
         Written::Live
@@ -1251,15 +1266,22 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         // The secret, how it is sent and who changed it are one change. A reviewer never reads a
         // credential of which only a part is written yet.
         let secret = keeps_secret.then_some((address.as_str(), b.secret.as_str()));
-        write_credential(&app, &op, &s.id, &b.auth, identity.as_ref(), secret, (unless_live, waiting)).await?
+        // Written only over the setting that all of this was asked about. A change that a second
+        // person approved in this moment made it another one, and then this is not one person's to write.
+        write_credential(&app, &op, &s.id, &b.auth, identity.as_ref(), secret, (unless_live, waiting, Some(&held))).await?
     };
     let (changed, went) = match written {
         Written::Done(went) => (true, went),
+        Written::Moved => {
+            return Err(conflict(
+                "The credential of this service was changed while you stored this, so nothing was written. Load the service again and store it once more.",
+            ));
+        }
         _ => (false, None),
     };
-    if !changed && admin && callers_otherwise {
-        let identity = identity.expect("a setting for each caller's own identity");
-        return propose_sign_in(&app, &op, &s, identity, &address, &b.secret).await;
+    if !changed && admin && replaces_setting {
+        let secret = keeps_secret.then_some(b.secret.as_str());
+        return propose_sign_in(&app, &op, &s, (b.auth, identity), &address, secret, bound_before).await;
     }
     if !changed {
         let detail = json!({ "auth": b.auth, "identity": identity, "origin": origin(&address), "reason": "live_credential" });
@@ -1297,9 +1319,9 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         detail["identity"] = json!(identity);
         detail["identity_before"] = json!(s.identity);
     }
-    // Without two-person review one person alone changed where people sign in, or where callers'
-    // tokens go, under tools that are in use.
-    if live && callers_otherwise {
+    // Without two-person review one person alone changed how the calls reach the API under tools
+    // that are in use.
+    if live && replaces_setting {
         detail["decided_by_one_person"] = json!(true);
     }
     // On a live service nobody reviews this change, so the record of the change is where it is said.
@@ -1310,7 +1332,8 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     // A change that waited for a second person was about the setting that is replaced now.
     // Nobody can put it in effect any more, and its end is a record of its own.
     if let Some(c) = went {
-        let detail = json!({ "identity": c.identity, "mark": c.mark, "stored_by": c.by, "stored_at": c.at, "reason": ENDED_REPLACED });
+        let detail = json!({ "auth": c.auth, "identity": c.identity, "origin": c.origin, "mark": c.mark, "stored_by": c.by,
+            "stored_at": c.at, "reason": ENDED_REPLACED });
         log(&app, &op, "sign_in.ended", &s.slug, detail).await?;
     }
     Ok(Json(json!({ "ok": true })).into_response())
@@ -1335,20 +1358,31 @@ async fn forget_moved(
     Ok(())
 }
 
-/// Stores another setting for each caller's own identity beside the one a service has, for a
-/// second person to decide: where people sign in, or where callers' tokens are exchanged.
+/// Stores another way for a service's calls to reach its API beside the one it has, for a second
+/// person to decide: another shared credential or none, another host for the secret, where
+/// people sign in, or where callers' tokens are exchanged. `bound_before` is the host that the
+/// stored secret is bound to.
 ///
 /// Nothing of it is in effect: the service keeps its setting and its secret, so calls go out as
 /// they did. The accounts that people connected go on and are renewed where they were, and no
 /// caller's token is sent to an address that waits. Nobody new is signed in meanwhile, at the
 /// old address or the new one. A change that waited already is replaced.
-async fn propose_sign_in(app: &App, op: &Operator, s: &Service, identity: UpstreamIdentity, address: &str, secret: &str) -> Api<Response> {
-    let (bound, sealed) = sealed_for(app, &s.id, address, secret)?;
+async fn propose_sign_in(
+    app: &App,
+    op: &Operator,
+    s: &Service,
+    setting: (UpstreamAuth, Option<UpstreamIdentity>),
+    address: &str,
+    secret: Option<&str>,
+    bound_before: Option<&str>,
+) -> Api<Response> {
+    let (auth, identity) = setting;
+    let (bound, sealed) = secret.map(|secret| sealed_for(app, &s.id, address, secret)).transpose()?.unzip();
     let at = now();
     // The mark names the setting, who stored it and when: a second change is never taken for the first.
-    let mark = token_hash(&json!([identity, op.label, at]).to_string())[..16].to_string();
-    let against = setting_mark(&s.auth, s.identity.as_ref());
-    let change = SignInChange { identity, origin: bound, sealed, by: op.label.clone(), at, mark, against };
+    let mark = token_hash(&json!([auth, identity, op.label, at]).to_string())[..16].to_string();
+    let against = setting_mark(&s.auth, s.identity.as_ref(), bound_before);
+    let change = SignInChange { auth, identity, origin: bound, sealed, by: op.label.clone(), at, mark, against };
     let mut replaced = None;
     let put = |w: &mut Watch| {
         replaced = w.sign_in_change.replace(change.clone()).map(|c| c.mark);
@@ -1356,9 +1390,9 @@ async fn propose_sign_in(app: &App, op: &Operator, s: &Service, identity: Upstre
     };
     app.db.modify_watch(&s.id, put).await?;
     app.commit().await?;
-    let mut detail = json!({ "identity": change.identity, "identity_before": s.identity, "origin": change.origin, "mark": change.mark,
-        "replaces": replaced });
-    if let Some(same) = same_machine(app, Some(&change.identity), address).await {
+    let mut detail = json!({ "auth": change.auth, "identity": change.identity, "origin": change.origin, "auth_before": s.auth,
+        "identity_before": s.identity, "origin_before": bound_before, "mark": change.mark, "replaces": replaced });
+    if let Some(same) = same_machine(app, change.identity.as_ref(), address).await {
         detail["token_address_same_machine"] = same;
     }
     log(app, op, "sign_in.proposed", &s.slug, detail).await?;
@@ -1375,7 +1409,7 @@ struct DecideSignIn {
     note: String,
 }
 
-const NO_SUCH_CHANGE: &str = "There is no such change of the sign-in setting to decide about. Somebody may have decided, or stored another one; load the service again.";
+const NO_SUCH_CHANGE: &str = "There is no such change of this service's setting to decide about. Somebody may have decided, or stored another one; load the service again.";
 
 /// Why a waiting change ended when somebody replaced the setting it was about.
 const ENDED_REPLACED: &str = "the setting it was stored against was replaced";
@@ -1402,8 +1436,9 @@ async fn end_unfitting(app: &App, op: &Operator, service_id: &str, c: &SignInCha
     app.commit().await?;
     // Read now: the setting in the record is the one it did not fit.
     let s = find_service(app, service_id).await?;
-    let detail = json!({ "identity": c.identity, "mark": c.mark, "stored_by": c.by, "stored_at": c.at, "reason": ENDED_NO_FIT,
-        "auth_now": s.auth, "identity_now": s.identity, "note": note });
+    let bound = bound_of(app, service_id).await?;
+    let detail = json!({ "auth": c.auth, "identity": c.identity, "origin": c.origin, "mark": c.mark, "stored_by": c.by,
+        "stored_at": c.at, "reason": ENDED_NO_FIT, "auth_now": s.auth, "identity_now": s.identity, "origin_now": bound, "note": note });
     log(app, op, "sign_in.ended", &s.slug, detail).await?;
     Ok(conflict(
         "This change was stored against a setting that the service no longer has, so it cannot be put in effect. \
@@ -1411,11 +1446,11 @@ async fn end_unfitting(app: &App, op: &Operator, service_id: &str, c: &SignInCha
     ))
 }
 
-/// A second person puts a waiting change of the sign-in setting in effect.
+/// A second person puts a waiting change in effect.
 ///
-/// From then on people sign in where it says, or callers' tokens are exchanged where it says. The
-/// accounts that were connected under the setting before end, as with every change of it, and
-/// each person connects again.
+/// From then on the calls carry the credential it names, or people sign in where it says, or
+/// callers' tokens are exchanged where it says. The accounts that were connected under the
+/// setting before end, as with every change of it, and each person connects again.
 async fn approve_sign_in(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<DecideSignIn>) -> Api {
     need(&op, Role::Reviewer)?;
     let s = find_service(&app, &id).await?;
@@ -1424,7 +1459,8 @@ async fn approve_sign_in(State(app): State<App>, op: Operator, Path(id): Path<St
     };
     // Nobody puts it in effect over another setting than the one it was stored against, so this
     // comes before the question who may.
-    if !c.fits(&s) {
+    let bound = bound_of(&app, &s.id).await?;
+    if !c.fits(&s, bound.as_deref()) {
         return Err(end_unfitting(&app, &op, &s.id, &c, &b.note).await?);
     }
     if app.config.two_person_review && crate::auth::same_person(&c.by, &op.label) {
@@ -1432,10 +1468,11 @@ async fn approve_sign_in(State(app): State<App>, op: Operator, Path(id): Path<St
             StatusCode::FORBIDDEN,
             format!(
                 "Two-person review is on, so someone other than the person who stored this change has to approve it. {}",
-                if c.identity.mode() == "token_exchange" {
-                    "Every caller's sign-in token is sent to the address it names."
-                } else {
-                    "People type their password at the address it names."
+                match (c.identity.as_ref().map(UpstreamIdentity::mode), &c.auth) {
+                    (Some("token_exchange"), _) => "Every caller's sign-in token is sent to the address it names.",
+                    (Some(_), _) => "People type their password at the address it names.",
+                    (None, UpstreamAuth::None) => "The calls of this service would go out without a credential.",
+                    (None, _) => "Every call of this service would carry the credential it names, whoever calls.",
                 }
             ),
         ));
@@ -1445,35 +1482,36 @@ async fn approve_sign_in(State(app): State<App>, op: Operator, Path(id): Path<St
         if crate::connections::settings(s.identity.as_ref()).is_some() { Some(crate::connections::leaving(&app, &s).await) } else { None };
     // Whoever stored it stays the one who set the credential: they may not approve a revision that runs with it.
     let write = crate::db::CredentialWrite {
-        secret: Some((&c.origin, &c.sealed)),
-        auth: &UpstreamAuth::None,
-        identity: Some(&c.identity),
+        secret: c.secret(),
+        auth: &c.auth,
+        identity: c.identity.as_ref(),
         by: &c.by,
         unless_live: false,
         waiting: Waiting::Is(&c.mark),
+        over: None,
     };
     // Asked again in the transaction that writes: a setting that was replaced in this moment is noticed there.
     match app.db.change_credential(&s.id, &write).await? {
         Written::Done(_) => {}
         Written::Lapsed => return Err(end_unfitting(&app, &op, &s.id, &c, &b.note).await?),
-        Written::Gone | Written::Live => return Err(conflict(NO_SUCH_CHANGE)),
+        Written::Gone | Written::Live | Written::Moved => return Err(conflict(NO_SUCH_CHANGE)),
     }
-    forget_moved(&app, &s.id, s.identity.as_ref(), Some(&c.identity)).await?;
+    forget_moved(&app, &s.id, s.identity.as_ref(), c.identity.as_ref()).await?;
     app.refresh().await?;
     if let Some(leaving) = leaving {
         const WHY: &str = "the way this service connects accounts was changed";
         leaving.end(&app, &op.label, WHY).await;
         crate::connections::end_all(&app, &s.id, &op.label, WHY).await;
     }
-    let detail = json!({ "identity": c.identity, "identity_before": s.identity, "origin": c.origin, "mark": c.mark,
-        "stored_by": c.by, "stored_at": c.at, "note": b.note });
+    let detail = json!({ "auth": c.auth, "identity": c.identity, "origin": c.origin, "auth_before": s.auth, "identity_before": s.identity,
+        "origin_before": bound, "mark": c.mark, "stored_by": c.by, "stored_at": c.at, "note": b.note });
     log(&app, &op, "sign_in.approved", &s.slug, detail).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
-/// A reviewer turns a waiting change of the sign-in setting down. Whoever stored it is an
-/// administrator and so may take it back this way. The service keeps the setting it has, and
-/// people are signed in there again.
+/// A reviewer turns a waiting change down. Whoever stored it is an administrator and so may take
+/// it back this way. The service keeps the setting it has, and where people sign in for it they
+/// are signed in again.
 async fn reject_sign_in(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<DecideSignIn>) -> Api {
     need(&op, Role::Reviewer)?;
     let s = find_service(&app, &id).await?;
@@ -1485,10 +1523,11 @@ async fn reject_sign_in(State(app): State<App>, op: Operator, Path(id): Path<Str
     app.db.modify_watch(&s.id, drop).await?;
     let Some(c) = gone else { return Err(conflict(NO_SUCH_CHANGE)) };
     app.commit().await?;
-    let mut detail =
-        json!({ "identity": c.identity, "kept": s.identity, "mark": c.mark, "stored_by": c.by, "stored_at": c.at, "note": b.note });
+    let bound = bound_of(&app, &s.id).await?;
+    let mut detail = json!({ "auth": c.auth, "identity": c.identity, "origin": c.origin, "kept": s.identity, "auth_kept": s.auth,
+        "origin_kept": bound, "mark": c.mark, "stored_by": c.by, "stored_at": c.at, "note": b.note });
     // It could not have been put in effect any more: the service has another setting than the one it was stored against.
-    if !c.fits(&s) {
+    if !c.fits(&s, bound.as_deref()) {
         detail["lapsed"] = json!(true);
     }
     log(&app, &op, "sign_in.rejected", &s.slug, detail).await?;
@@ -1535,7 +1574,7 @@ async fn keep_live(State(app): State<App>, op: Operator, Path(id): Path<String>,
     app.commit().await?;
     let detail = json!({ "catalog": d.catalog, "tools": d.tools, "since": d.since, "kept": live.number, "note": b.note });
     log(&app, &op, "drift.keep_live", &s.slug, detail).await?;
-    Ok(Json(with_watch(&s, &watch)))
+    Ok(Json(with_watch(&s, &watch, bound_of(&app, &s.id).await?.as_deref())))
 }
 
 #[derive(Deserialize)]
@@ -1576,7 +1615,7 @@ async fn keep_sign_in(State(app): State<App>, op: Operator, Path(id): Path<Strin
     let detail = json!({ "named_by_the_server": { "issuer": moved.issuer, "authorization_url": moved.authorization_url,
         "token_url": moved.token_url, "revocation_url": moved.revocation_url }, "mark": moved.mark, "since": moved.since, "note": b.note });
     log(&app, &op, "sign_in.keep", &s.slug, detail).await?;
-    Ok(Json(with_watch(&s, &watch)))
+    Ok(Json(with_watch(&s, &watch, bound_of(&app, &s.id).await?.as_deref())))
 }
 
 async fn delete_service(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api<StatusCode> {

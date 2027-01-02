@@ -22,11 +22,16 @@ pub struct CredentialWrite<'a> {
     pub by: &'a str,
     /// Change nothing if the service has a live revision at the moment of the write.
     pub unless_live: bool,
-    /// What becomes of a sign-in change that waits for a second person.
+    /// What becomes of a change that waits for a second person.
     pub waiting: Waiting<'a>,
+    /// The setting that whoever decided this write was looking at, as `setting_mark` names it.
+    /// Nothing is written over another one: what one person may put in effect over one setting
+    /// is not theirs to put in effect over another. `None` for a service that was just made, and
+    /// for an approval, which names the setting by the change it puts in effect.
+    pub over: Option<&'a str>,
 }
 
-/// What a write of a credential does with a sign-in change that waits on the service.
+/// What a write of a credential does with a change that waits on the service for a second person.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Waiting<'a> {
     /// It stays: this write does not touch the setting it would replace.
@@ -51,6 +56,8 @@ pub enum Written {
     /// Nothing is written: the waiting change was stored against another setting than the one
     /// the service has now. It still waits, for whoever asked to end it.
     Lapsed,
+    /// Nothing is written: the service has another setting than the one this write was decided over.
+    Moved,
 }
 
 /// What came of an approval.
@@ -667,6 +674,14 @@ impl Db {
             let row = sqlx::query("SELECT doc FROM services WHERE id = $1").bind(service_id).fetch_optional(&mut *tx).await?;
             let service: String = row.context("the service is gone")?.try_get("doc")?;
             let mut svc: Service = serde_json::from_str(&service).context("a stored document cannot be read")?;
+            // The host that the stored secret is bound to is a part of that setting.
+            let row = sqlx::query("SELECT origin FROM secrets WHERE service_id = $1").bind(service_id).fetch_optional(&mut *tx).await?;
+            let bound: Option<String> = row.as_ref().map(|r| r.try_get("origin")).transpose()?;
+            // Somebody else changed the setting between the question whether this may be written and the write.
+            if w.over.is_some_and(|seen| seen != setting_mark(&svc.auth, svc.identity.as_ref(), bound.as_deref())) {
+                tx.rollback().await?;
+                return Ok(Written::Moved);
+            }
             let at = now();
             match w.secret {
                 Some((origin, sealed)) => {
@@ -695,7 +710,7 @@ impl Db {
                         tx.rollback().await?;
                         return Ok(Written::Gone);
                     };
-                    if !change.fits(&svc) {
+                    if !change.fits(&svc, bound.as_deref()) {
                         tx.rollback().await?;
                         return Ok(Written::Lapsed);
                     }

@@ -213,9 +213,18 @@ export interface Service {
     /** The reviewer who decided that the addresses the service holds stay. */
     kept_by?: string;
   };
-  /** Another sign-in setting that one person stored under tools that are in use. Nothing of it is in effect until a second person approved it. */
+  /**
+   * Another way for this service's calls to reach the API that one person stored under tools that are in use: another shared
+   * credential or none, another host, or another setting for each caller's own identity. Nothing of it is in effect until a
+   * second person approved it.
+   */
   sign_in_change?: {
-    identity: Identity;
+    /** How one shared credential would be sent. `none` beside `identity`, and where calls would go out without a credential. */
+    auth: Auth;
+    /** The setting for each caller's own identity as it would be. Absent for one shared credential, and for none. */
+    identity?: Identity;
+    /** The host that its secret is bound to. */
+    origin: string | null;
     by: string;
     at: string;
     mark: string;

@@ -1463,6 +1463,7 @@ async fn an_approval_writes_the_change_it_names_or_nothing() {
         by: "operator:bootstrap",
         unless_live: false,
         waiting: kronborg::db::Waiting::Is(first_mark.as_str().unwrap()),
+        over: None,
     };
     let written = g.app.db.change_credential(&svc, &write).await.unwrap();
     assert_eq!(written, kronborg::db::Written::Gone, "the first change was written though the second waits");
