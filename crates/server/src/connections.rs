@@ -1120,11 +1120,16 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
     }
     // Somebody stored another sign-in setting for this service, and a second person has not looked
     // at it yet. Until that is decided nobody new is sent anywhere. Connections that exist go on.
-    if app.db.watch(&svc.id).await?.sign_in_change.is_some() {
-        return Err(conflict(
-            "Somebody changed where people sign in for this service, and a second person has to approve that first. \
-             Nobody new is signed in until it is decided. Ask a reviewer to look at the service's page.",
-        ));
+    if let Some(waits) = app.db.watch(&svc.id).await?.sign_in_change {
+        let what = if waits.identity.mode() == "token_exchange" {
+            "Somebody stored a setting that takes token exchange in place of people's own sign-in for this service"
+        } else {
+            "Somebody changed where people sign in for this service"
+        };
+        return Err(conflict(format!(
+            "{what}, and a second person has to approve that first. \
+             Nobody new is signed in until it is decided. Ask a reviewer to look at the service's page."
+        )));
     }
     let mine = person_owner(&who.issuer, &who.subject);
     let (owner, back) = if b.reader {

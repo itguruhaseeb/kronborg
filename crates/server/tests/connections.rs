@@ -1544,6 +1544,12 @@ async fn token_exchange_in_place_of_connected_accounts_waits_and_then_ends_them(
     assert_eq!(connection_rows(&g).await.len(), 1);
     assert!(records_of(&g, "connection.end").await.is_empty());
     assert_eq!(exchanges(), 0, "a caller's token was sent to an address that nobody approved");
+    // Nobody new is signed in while it waits, and the refusal says what waits.
+    let mut bob = Browser::at(&g.url);
+    bob.sign_in(&g, &c, "bob").await;
+    let r = bob.change(&g, "POST", "/api/connections/start", json!({ "service": "ledger" })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("token exchange in place of people's own sign-in"), "{}", r.body);
 
     let yes = json!({ "mark": waits.body["sign_in_change"]["mark"] });
     g.api_as(&rita, "POST", &format!("/services/{svc}/approve-sign-in"), yes).await.ok();
