@@ -180,6 +180,34 @@ pub struct Route {
     pub default_max_output: u64,
     #[serde(default)]
     pub created_at: String,
+    /// The providers the route would have, where some of them are not in `providers`: with
+    /// two-person review a second person looks at that first, and until then the route sends
+    /// where it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers_change: Option<RouteWaits>,
+}
+
+/// More providers for a route, stored and not yet in effect. With two-person review nobody alone
+/// makes the prompts of a route go to an address they did not go to before: not by another address
+/// for a provider the route has, and not by one more provider, or one that comes back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteWaits {
+    /// The whole list the route would have, in its order.
+    pub providers: Vec<String>,
+    /// For each provider that would be added: what it had when this was stored, as `Provider::setting`
+    /// names it. A decision is about these addresses, so over another one it fits nothing.
+    pub settings: std::collections::BTreeMap<String, String>,
+    pub by: String,
+    pub at: String,
+    /// Names exactly this change, so that a decision is about it and no other.
+    pub mark: String,
+}
+
+impl RouteWaits {
+    /// Whether this can no longer be put in effect: a provider it adds is gone or has another setting.
+    pub fn lapsed(&self, providers: &[Provider]) -> bool {
+        self.settings.iter().any(|(id, was)| providers.iter().find(|p| p.id == *id).is_none_or(|p| p.setting() != *was))
+    }
 }
 
 /// What one agent may use in a UTC day, across all routes. Zero means no limit of that kind.

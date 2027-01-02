@@ -48,6 +48,14 @@ interface Route {
   provider_list: { id: string; slug: string; name: string; format: Format; models: string[] }[];
   endpoints: { openai: string | null; anthropic: string | null };
   attention: { subject: string; why: string }[];
+  providers_change?: {
+    providers: { id: string; slug: string | null; name: string | null; base_url: string | null; format: Format | null; adds: boolean }[];
+    by: string;
+    at: string;
+    mark: string;
+    lapsed: boolean;
+    stored_by_you?: boolean;
+  } | null;
 }
 interface Used {
   tokens: number;
@@ -497,6 +505,67 @@ function ProviderChange({ p, me, reload }: { p: Provider; me: Me; reload: () => 
   );
 }
 
+/** More providers for a route that wait for a second person, with the address each would send prompts to, and the decision. */
+function RouteChange({ r, me, reload }: { r: Route; me: Me; reload: () => Promise<unknown> }) {
+  const act = useAction();
+  const c = r.providers_change;
+  if (!c) return null;
+  const decide = (what: "approve" | "reject") =>
+    act.run(async () => {
+      await api("POST", `/model-routes/${r.id}/${what}-providers`, { mark: c.mark, note: "" });
+      await reload();
+    });
+  const may = me.roles.includes("admin") || me.roles.includes("reviewer");
+  const own = !!c.stored_by_you && me.two_person_review;
+  const adds = c.providers.filter((p) => p.adds);
+  return (
+    <div className="notice hold" role="status" data-route-waits>
+      <p>
+        <strong>{c.lapsed ? `A change of the route ${r.name} can no longer be put in effect.` : `More providers for the route ${r.name} wait for a second person.`}</strong>{" "}
+        {c.stored_by_you ? "You" : <bdi>{named(c.by)}</bdi>} stored it on {when(c.at)}.{" "}
+        {c.lapsed
+          ? "A provider it adds is gone, or has another address or key now than when it was stored. Take it away, and store it again if it is still wanted."
+          : r.provider_list.length === 0
+            ? "Nothing of it is in effect: the route sends no prompt anywhere until it is decided."
+            : `Nothing of it is in effect: the route sends prompts to ${r.provider_list.map((p) => p.name).join(", ")} and nowhere else until it is decided.`}
+      </p>
+      <dl className="held">
+        {adds.map((p) => (
+          <div key={p.id}>
+            <dt>
+              <bdi>{p.name ?? "A provider that is gone"}</bdi>
+            </dt>
+            <dd>
+              <span>Would get prompts at</span> <span className="mono">{p.base_url ?? "nowhere"}</span>
+            </dd>
+          </div>
+        ))}
+        <div>
+          <dt>Order</dt>
+          <dd>
+            <span>Would be</span> {c.providers.map((p) => p.name ?? "gone").join(", ")}
+          </dd>
+        </div>
+      </dl>
+      {!c.lapsed && <p>Approved, prompts and answers of this route pass through {adds.length === 1 ? "that address" : "those addresses"}, with the key stored for {adds.length === 1 ? "it" : "each"}.</p>}
+      <Problem text={act.error} />
+      {may && (
+        <div className="actions">
+          {!c.lapsed && (
+            <button type="button" className="primary" disabled={act.busy || own} onClick={() => void decide("approve")}>
+              Approve
+            </button>
+          )}
+          <button type="button" disabled={act.busy} onClick={() => void decide("reject")}>
+            {c.lapsed || c.stored_by_you ? "Take it away" : "Turn it down"}
+          </button>
+          {own && !c.lapsed && <small>Two-person review is on: someone other than you approves it.</small>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function CredentialState({ p }: { p: Provider }) {
   const c = p.credential;
   if (!c.stored) return <Badge tone="warn">no key stored</Badge>;
@@ -589,6 +658,9 @@ export function Models({ me, view }: { me: Me; view: "routes" | "providers" }) {
 
       {!none && view === "routes" && routes.data && (
         <Panel title="Routes" note={<>What agents call. A route offers the models of its <a href="#/models/providers">providers</a> to the callers its rules name.</>}>
+          {routes.data.map((r) => (
+            <RouteChange key={r.id} r={r} me={me} reload={reload} />
+          ))}
           {routes.data.length === 0 ? (
             <p className="note pad">No route yet, so no agent can call a model. {admin ? "Add a route and say who may use it." : "An administrator adds one."}</p>
           ) : (

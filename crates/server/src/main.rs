@@ -66,7 +66,8 @@ enum Command {
     /// approval or record is ever in them. Changes nothing at the gateway.
     Export(Files),
     /// Say what the files in a directory would change at a gateway, and change nothing.
-    /// Exits 0 when there is nothing to do, 2 for changes, 3 when a change lets more through, 1 on an error.
+    /// Exits 0 when there is nothing to do, 2 for changes, 3 when a change lets more through, 4 when nothing is
+    /// to send while what the files say waits for a person at the gateway, 1 on an error.
     Plan {
         #[command(flatten)]
         files: Files,
