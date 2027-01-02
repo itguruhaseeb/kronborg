@@ -20,6 +20,13 @@ verify across the whole trip.
 What the released version does with such a service is in docs/deployment.md: it does not know the
 setting and calls the API without a credential. This script does not call a tool on it.
 
+`make` leaves a third service like the second, also with a change of its sign-in setting waiting.
+`check` changes that service's owner through the released version, as an operator might during the
+days of a way back. The released version does not know the sign-in setting and writes the service
+without it. So after the way forward again the change waits for a setting that is no longer there:
+`again` expects it to say so, to be refused with 409 when the second person approves it, to be
+taken away with one record, and to stay away.
+
 `make` needs two-person review on, since a change waits only then, and writes what `again` needs
 (the second person's token and the mark of the waiting change) to the file named by --state.
 """
@@ -47,6 +54,7 @@ args = p.parse_args()
 
 SLUG = "newer-than-the-release"
 OWN = "newer-each-their-own-account"
+LAPSED = "newer-whose-setting-the-release-drops"
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # these are local addresses
 failed = []
 
@@ -177,8 +185,19 @@ def make():
           str(shown)[:600])
     ran, said = call("erin")
     check("while the change waits, her calls go on reaching the API as that account", ran, said)
+    # The third service: the same kind, with a change waiting, for the released version to write during the way back.
+    third = api("POST", "/services", {"slug": LAPSED, "name": "Ledger, written by the release on the way back", "owner": "CI", "spec": json.dumps(spec)})
+    api("PUT", f"/services/{third['id']}/credential", {"identity": sign_in("openid profile"), "secret": "only-for-this-example-connect"})
+    now = api("GET", f"/services/{third['id']}")
+    revision = api("GET", f"/revisions/{now.get('revision') or third['revision']}")
+    api("POST", f"/revisions/{revision['id']}/approve", {"content_hash": revision["content_hash"], "note": "CI: for the way back"}, token=second)
+    status, answer = api("PUT", f"/services/{third['id']}/credential", {"identity": sign_in("openid profile email"), "secret": "only-for-this-example-connect"}, expect=None)
+    waits = (api("GET", f"/services/{third['id']}").get("sign_in_change") or {})
+    check("a change waits on a third service too, and does not say that its setting is gone",
+          status == 202 and waits.get("mark") and not waits.get("lapsed"), f"{status} {str(answer)[:300]} {str(waits)[:300]}")
     with open(os.open(args.state, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        json.dump({"second": second, "service": own["id"], "mark": change.get("mark"), "connection": connection.get("id"), "called": time.time()}, f)
+        json.dump({"second": second, "service": own["id"], "mark": change.get("mark"), "connection": connection.get("id"), "called": time.time(),
+                   "lapsed": {"service": third["id"], "mark": waits.get("mark")}}, f)
 
 
 def after():
@@ -201,6 +220,13 @@ def after():
     check("and it reads the records the newer version wrote about that service, the making of its server among them",
           any(r.get("action") == "server.create" and r.get("outcome") == "ok" for r in about),
           f"{status} {len(about)} about it, {str(records)[:300]}")
+    # An operator changes a service through the released version while it serves. It writes the service as it
+    # knows it, without the sign-in setting of the newer version.
+    third = [s for s in services if s.get("slug") == LAPSED] if isinstance(services, list) else []
+    check("it lists the third service, whose sign-in setting has a change waiting", len(third) == 1, str(services)[:300])
+    if third:
+        status, answer = api("PATCH", f"/services/{third[0]['id']}", {"owner": "CI, through the release"}, expect=None)
+        check("the released version changes that service's owner", status == 200 and answer.get("owner") == "CI, through the release", f"{status} {str(answer)[:300]}")
 
 
 def again():
@@ -236,6 +262,23 @@ def again():
     ended = erin.connect(OWN, "erin.ledger")
     ran, said = call("erin")
     check("she connects again under the new setting, and a call reaches the API as her account", erin.mine(OWN).get("connected") is True and ran, f"{ended} {said}")
+    # The third service was written by the released version in between, which dropped the setting the change was stored beside.
+    lapsed = state["lapsed"]
+    shown = api("GET", f"/services/{lapsed['service']}")
+    change = shown.get("sign_in_change") or {}
+    check("the released version's write is there, and the service has lost the sign-in setting that only this version knows",
+          shown.get("owner") == "CI, through the release" and not shown.get("identity"), str(shown)[:600])
+    check("the change that waited says that the setting it was stored beside is gone", change.get("lapsed") is True and change.get("mark") == lapsed["mark"], str(change)[:400])
+    approve = f"/services/{lapsed['service']}/approve-sign-in"
+    status, answer = api("POST", approve, {"mark": lapsed["mark"], "note": "CI: after the release wrote the service"}, expect=None, token=second)
+    check("the second person is refused with 409 when they approve it, and told why",
+          status == 409 and "a setting that the service no longer has" in str(answer), f"{status} {str(answer)[:400]}")
+    shown = api("GET", f"/services/{lapsed['service']}")
+    check("the change is taken away, and the service has no sign-in setting", not shown.get("sign_in_change") and not shown.get("identity"), str(shown)[:600])
+    status, answer = api("POST", approve, {"mark": lapsed["mark"], "note": "CI: once more"}, expect=None, token=second)
+    ended = [r for r in api("GET", f"/audit?q={LAPSED}&limit=500") if r.get("action") == "sign_in.ended"]
+    check("a second attempt is refused as well, and the end of the change is on record once, with the reason",
+          status == 409 and len(ended) == 1 and "no longer has the setting" in str(ended[0].get("detail")), f"{status} {str(ended)[:500]}")
     one = api("GET", "/services")
     check("the service whose callers reach the API as themselves is still there, with its setting",
           any(s.get("slug") == SLUG and (api("GET", f"/services/{s['id']}").get("identity") or {}).get("mode") == "token_exchange" for s in one), str(one)[:300])
