@@ -60,6 +60,8 @@ A vendor's own controls, such as those of ServiceNow or Databricks, decide who m
 
 Three limits to know before you try it. In 0.2.1 every caller reaches a vendor's server with one shared credential, so the vendor sees one identity and its rules for each user do not tell your people apart. The gateway cannot sign in to a server that takes only a person's OAuth sign-in, and ServiceNow's is one of those. And for a vendor's tool the approver is not told whether the call can be undone, because MCP has no field for it. With one vendor and read-only use you do not need Kronborg.
 
+The first two of these limits, one identity at the vendor and no sign-in of a person there, are what is being built for version 0.3. That is not released, and nothing here describes it.
+
 **[The whole answer](docs/vendor-mcp.md)** says what 0.2.1 does in front of such a server step by step, what was run and what was only read.
 
 ## Quick start

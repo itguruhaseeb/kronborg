@@ -36,6 +36,8 @@ Read these before anything else. They decide whether 0.2.1 is of use to you.
 - **"Whether it can be undone" is not known for a vendor's tool.** The approver is told whether a call can be undone where an API declares it with [`x-effect`](../standards/operation-effects.md). MCP has no field for that, so for a vendor's tool the approver reads "The API does not say whether this can be undone." There is no [undo](governance.md#undo) for such a tool.
 - **Not relayed:** a vendor's resources and prompts, and questions that a vendor's server puts to the person at the client (elicitation).
 
+The first two of these limits, one identity at the vendor and no sign-in of a person there, are what is being built for version 0.3. That is not released, and nothing on this page describes it.
+
 Databricks documents OAuth for machines and personal access tokens. From that we expect that 0.2.1 can connect to its servers as one service principal, with the limits above. We have not run it.
 
 ## When you do not need Kronborg
