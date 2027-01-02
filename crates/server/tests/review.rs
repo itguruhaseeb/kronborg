@@ -1338,6 +1338,27 @@ async fn masking_has_no_gaps() {
             "AKIAIOSFODNN7EXAMPLE",
         ),
         ("a block that is no block", json!({"result":{"content":["AKIAIOSFODNN7EXAMPLE"]}}), "AKIAIOSFODNN7EXAMPLE"),
+        // A card number stands behind other digits as often as alone: an order number, a date, a quantity.
+        (
+            "card number behind an order number in text",
+            json!({"result":{"content":[{"type":"text","text":"order 1234 4111 1111 1111 1111"}]}}),
+            "1111 1111 1111",
+        ),
+        (
+            "card number behind a date in a JSON-RPC error message",
+            json!({"error":{"code":-32000,"message":"the charge of 2027-01-02 4111 1111 1111 1111 failed"}}),
+            "1111 1111 1111",
+        ),
+        (
+            "card number behind a quantity in structured content",
+            json!({"result":{"content":[],"structuredContent":{"note":"qty 2 4111111111111111, 7 3782 822463 10005"}}}),
+            "4111111111111111",
+        ),
+        (
+            "card number of fifteen digits behind a quantity in structured content",
+            json!({"result":{"content":[],"structuredContent":{"note":"qty 7 3782 822463 10005"}}}),
+            "822463",
+        ),
     ] {
         s.lock().unwrap().reply = reply;
         let r = g.call(&key, "dir_look", json!({})).await;
