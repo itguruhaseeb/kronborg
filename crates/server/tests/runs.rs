@@ -185,6 +185,9 @@ async fn a_trace_the_agent_started_is_a_run_across_replicas_and_a_trace_of_the_g
     let parent = format!("00-{TRACE}-00f067aa0ba902b7-01");
     let trace = [("traceparent", parent.as_str())];
     for i in 0..6 {
+        // Records carry their time in milliseconds, and which of two replicas wrote first within
+        // one millisecond is not known. The calls are kept apart so that their order is.
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
         let base = if i % 2 == 0 { &g.url } else { &second_url };
         let r = call_with(&g, base, &key, &trace, "shop_getOrder", json!({ "id": 1001 + i % 2 })).await;
         assert_eq!(r.body["result"]["isError"], false, "{}", r.body);
@@ -465,4 +468,39 @@ async fn a_run_page_and_the_list_of_runs_answer_quickly_with_100_000_records() {
     }
     println!("slowest of five, in ms: {worst:?}");
     assert!(worst.values().all(|ms| *ms < 500), "{worst:?}");
+}
+
+#[tokio::test]
+async fn what_one_replica_wrote_in_one_millisecond_keeps_its_order() {
+    let g = start().await;
+    // One replica, one millisecond: a call of one run, a call of another, and then the agent is
+    // resumed. A fast machine does this; the page must not depend on how fast.
+    let row = |seq: i64, kind: &str, action: &str, target: &str, detail: Value| kronborg::db::AuditRow {
+        chain: "one".into(),
+        seq,
+        at: "2027-01-01T10:00:00.000Z".into(),
+        kind: kind.into(),
+        actor: if kind == "call" { "consumer:bot" } else { "operator:ann" }.into(),
+        action: action.into(),
+        target: target.into(),
+        outcome: "ok".into(),
+        detail,
+        hash: "x".into(),
+    };
+    let rows = [
+        row(1, "admin", "agent.pause", "bot", json!({ "reason": "a look" })),
+        row(2, "call", "shop_getOrder", "ops/shop", json!({ "run": "a-first", "trace": "a".repeat(32), "ms": 1.0 })),
+        row(3, "call", "shop_getOrder", "ops/shop", json!({ "run": "z-second", "trace": "b".repeat(32), "ms": 1.0 })),
+        row(4, "admin", "agent.resume", "bot", json!({ "reason": "looked" })),
+    ];
+    g.app.db.insert_audit(&rows).await.unwrap();
+    // The list is newest first by the record, not by the name.
+    let list = g.api("GET", "/runs", Value::Null).await.ok();
+    let ids: Vec<&str> = list["runs"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["z-second", "a-first"], "{list}");
+    // What was written after a run's last call is not on its page.
+    let first = run(&g, "consumer:bot", "run=a-first").await.ok();
+    let second = run(&g, "consumer:bot", "run=z-second").await.ok();
+    assert_eq!(kinds(&first), ["stop ok", "tool ok"], "{first}");
+    assert_eq!(kinds(&second), ["stop ok", "tool ok"], "{second}");
 }
