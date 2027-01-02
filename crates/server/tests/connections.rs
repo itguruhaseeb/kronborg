@@ -1495,22 +1495,42 @@ async fn another_sign_in_setting_for_a_live_api_waits_for_a_second_person() {
     assert_eq!(g.call(&c.caller(&g, "alice"), "ledger_balance", json!({})).await["structuredContent"]["account"], "a-100");
     assert!(records_of(&g, "connection.end").await.is_empty());
 
-    // The administrator then gives the service one shared credential instead. That replaces the setting the
-    // change was about, so the change goes with it: nobody approves it into effect afterwards.
-    g.api("PUT", &put, json!({ "auth": { "type": "bearer" }, "secret": "one-for-all" })).await.ok();
+    // The administrator then stores one shared credential instead. Under it every caller would act with
+    // that credential's rights, so it waits for a second person too, in place of the change before.
+    let shared = g.api("PUT", &put, json!({ "auth": { "type": "bearer" }, "secret": "one-for-all" })).await;
+    assert_eq!((shared.status, &shared.body["waits"]), (202, &json!(true)), "{}", shared.body);
+    let second = shared.body["sign_in_change"]["mark"].clone();
     let now = page().await;
-    assert!(now["identity"].is_null() && now.get("sign_in_change").is_none(), "{now}");
-    // Its end is a record of its own, by the one who replaced the setting.
-    let ended = records_of(&g, "sign_in.ended").await;
-    assert_eq!(ended.len(), 1, "{ended:?}");
-    assert_eq!(
-        (&ended[0]["detail"]["mark"], ended[0]["detail"]["reason"].as_str()),
-        (&mark, Some("the setting it was stored against was replaced")),
-        "{ended:?}"
-    );
+    assert_eq!(now["identity"], before, "{now}");
+    assert_eq!((&now["sign_in_change"]["mark"], &now["sign_in_change"]["auth"]["type"]), (&second, &json!("bearer")), "{now}");
+    assert!(now["sign_in_change"].get("identity").is_none(), "{now}");
+    let proposed = records_of(&g, "sign_in.proposed").await;
+    assert!(proposed.iter().any(|p| p["detail"]["replaces"] == mark && p["detail"]["mark"] == second), "{proposed:?}");
+    assert!(records_of(&g, "sign_in.ended").await.is_empty());
+    // Nobody puts the first change in effect afterwards.
     let r = g.api_as(&rita, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await;
     assert_eq!(r.status, 409, "{}", r.body);
-    assert!(page().await["identity"].is_null());
+    // Nobody new is signed in while it waits, and the refusal says what waits. Who is connected goes on.
+    let r = bob.change(&g, "POST", "/api/connections/start", json!({ "service": "ledger" })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("nobody signs in for this service any more"), "{}", r.body);
+    assert_eq!(g.call(&c.caller(&g, "alice"), "ledger_balance", json!({})).await["structuredContent"]["account"], "a-100");
+    assert!(records_of(&g, "connection.end").await.is_empty());
+
+    // A second person says yes. From then on nobody's own account is used: the connections end.
+    g.api_as(&rita, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": second })).await.ok();
+    let now = page().await;
+    assert!(now["identity"].is_null() && now.get("sign_in_change").is_none(), "{now}");
+    assert_eq!(now["auth"]["type"], "bearer", "{now}");
+    assert_eq!(records_of(&g, "connection.end").await.len(), 1);
+    let approved = records_of(&g, "sign_in.approved").await;
+    assert_eq!(approved.len(), 1, "{approved:?}");
+    assert_eq!(
+        (&approved[0]["detail"]["identity_before"], &approved[0]["detail"]["identity"], approved[0]["detail"]["stored_by"].as_str()),
+        (&before, &Value::Null, Some("operator:bootstrap")),
+        "{approved:?}"
+    );
+    assert!(!approved[0].to_string().contains("one-for-all"), "{approved:?}");
 }
 
 /// A change that can no longer be put in effect holds nobody back. Here another version wrote the

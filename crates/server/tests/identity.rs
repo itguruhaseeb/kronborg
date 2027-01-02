@@ -800,14 +800,20 @@ async fn the_mode_is_part_of_what_a_reviewer_approves() {
     let now = g.api_as(&reviewer, "GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
     g.api_as(&reviewer, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": now["content_hash"] })).await.ok();
 
-    // On a live service only an admin changes it, also back to a shared credential.
+    // On a live service only an admin changes it, also back to a shared credential. And that
+    // waits for a second person too: every caller would act with the one credential's rights.
     for body in [json!({ "identity": exchange_at(&at), "secret": SECRET }), json!({ "auth": { "type": "none" } })] {
         let r = g.api_as(&publisher, "PUT", &put, body).await;
         assert_eq!(r.status, 403, "{}", r.body);
     }
     let live = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
     assert_eq!(live["identity"]["scope"], "things.read things.write", "{live}");
-    g.api("PUT", &put, json!({ "auth": { "type": "none" } })).await.ok();
+    let back = g.api("PUT", &put, json!({ "auth": { "type": "none" } })).await;
+    assert_eq!((back.status, &back.body["waits"]), (202, &json!(true)), "{}", back.body);
+    let kept = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
+    assert_eq!(kept["identity"]["scope"], "things.read things.write", "{kept}");
+    let yes = json!({ "mark": back.body["sign_in_change"]["mark"] });
+    g.api_as(&reviewer, "POST", &format!("/services/{svc}/approve-sign-in"), yes).await.ok();
     let shared = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
     assert!(shared.get("identity").is_none(), "{shared}");
 }
@@ -1344,11 +1350,13 @@ async fn ended(g: &Gateway) -> Vec<Value> {
 }
 
 /// A second person says yes to a change beside the setting the service had when it was stored.
-/// Replaced by an administrator, that setting is another one, so the change ends with it and a
-/// record says why. A new secret alone is no other setting, and the change stays.
+/// A new secret alone is no other setting: it is in effect at once and the change stays. Another
+/// setting that an administrator stores meanwhile waits like the first, and takes its place:
+/// there is one change to decide about, and nobody puts the first in effect afterwards.
 #[tokio::test]
-async fn a_waiting_change_ends_with_a_record_when_the_setting_under_it_is_replaced() {
+async fn a_new_secret_leaves_a_waiting_change_and_the_next_change_takes_its_place() {
     const SHARED: &str = "one-for-all-5d2e91";
+    const NEWER: &str = "another-one-for-all-83c1";
     let idp = issuer().await;
     let g = start_with(&["--oidc-issuers", &idp.url, "--two-person-review"]).await;
     let (seen, base, at) = stand_ins().await;
@@ -1357,16 +1365,83 @@ async fn a_waiting_change_ends_with_a_record_when_the_setting_under_it_is_replac
     let stored = g.api("PUT", &put, json!({ "identity": exchange_at(&at), "secret": SECRET })).await;
     assert_eq!((stored.status, &stored.body["waits"]), (202, &json!(true)), "{}", stored.body);
     let mark = stored.body["sign_in_change"]["mark"].clone();
+    let carried = || seen.api.lock().unwrap().last().map(|(auth, _)| auth.clone());
 
-    // A new secret of the same kind: the setting is the one the change was stored against.
-    g.api("PUT", &put, json!({ "auth": { "type": "bearer" }, "secret": "another-one-for-all-83c1" })).await.ok();
+    // A new secret of the same kind for the same host: in effect at once, by one administrator.
+    let r = g.api("PUT", &put, json!({ "auth": { "type": "bearer" }, "secret": NEWER })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    seen_as(&g, &idp, "erin").await;
+    assert_eq!(carried(), Some(format!("Bearer {NEWER}")));
     let page = shown(&g, &svc).await;
     assert_eq!(page["sign_in_change"]["mark"], mark, "{page}");
     assert!(page["sign_in_change"].get("lapsed").is_none(), "{page}");
     assert!(ended(&g).await.is_empty());
+    let record = newest(&g, "service.credential").await;
+    assert!(record["detail"].get("decided_by_one_person").is_none(), "a new secret alone is no decision about the setting: {record}");
 
-    // Another kind of shared credential is another setting. The change was about the one before.
-    g.api("PUT", &put, json!({ "auth": { "type": "header", "name": "X-Key" }, "secret": SHARED })).await.ok();
+    // Another kind of shared credential is another setting. It waits too, in place of the first.
+    let other = g.api("PUT", &put, json!({ "auth": { "type": "header", "name": "X-Key" }, "secret": SHARED })).await;
+    assert_eq!((other.status, &other.body["waits"]), (202, &json!(true)), "{}", other.body);
+    let second = other.body["sign_in_change"]["mark"].clone();
+    assert_ne!(second, mark);
+    let page = shown(&g, &svc).await;
+    assert_eq!((&page["sign_in_change"]["mark"], &page["sign_in_change"]["auth"]["name"]), (&second, &json!("X-Key")), "{page}");
+    assert!(page["sign_in_change"].get("identity").is_none(), "{page}");
+    assert_eq!(page["auth"]["type"], "bearer", "{page}");
+    let proposed = newest(&g, "sign_in.proposed").await;
+    assert_eq!((&proposed["detail"]["replaces"], &proposed["detail"]["auth_before"]["type"]), (&mark, &json!("bearer")), "{proposed}");
+    assert!(ended(&g).await.is_empty(), "the first was replaced, which the record of the second says");
+    // Nobody puts the first in effect afterwards, no caller's token went anywhere, and the calls carry what they carried.
+    let r = g.api_as(&rae, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    seen_as(&g, &idp, "erin").await;
+    assert_eq!(carried(), Some(format!("Bearer {NEWER}")));
+    assert!(seen.exchanges.lock().unwrap().is_empty());
+    for r in g.audit("limit=1000").await {
+        assert!(!r.to_string().contains(SECRET) && !r.to_string().contains(SHARED) && !r.to_string().contains(NEWER), "{r}");
+    }
+}
+
+/// Without two-person review one person replaces the setting, and the record says that one
+/// person decided. A change that still waited from a time when review was on was about the
+/// setting before: it ends with that replacement, and a record says why.
+#[tokio::test]
+async fn without_two_person_review_a_replaced_setting_ends_a_change_that_waited() {
+    use kronborg::domain::{SignInChange, UpstreamAuth, Watch, setting_mark};
+    const SHARED: &str = "one-for-all-5d2e91";
+    let idp = issuer().await;
+    let g = start_with(&["--oidc-issuers", &idp.url]).await;
+    let (seen, base, at) = stand_ins().await;
+    let (svc, rae) = reviewed(&g, &base, json!({ "auth": { "type": "bearer" }, "secret": SHARED })).await;
+    let put = format!("/services/{svc}/credential");
+    // What a gateway with two-person review left behind: a change that waits, stored beside the setting as it is.
+    let bound = shown(&g, &svc).await["credential_origin"].as_str().expect("the host the secret is bound to").to_string();
+    let identity: kronborg::domain::UpstreamIdentity = serde_json::from_value(exchange_at(&at)).unwrap();
+    let left = SignInChange {
+        auth: UpstreamAuth::None,
+        identity: Some(identity),
+        origin: None,
+        sealed: None,
+        by: "operator:bootstrap".into(),
+        at: "2027-01-01T00:00:00.000Z".into(),
+        mark: "left-from-before".into(),
+        against: setting_mark(&UpstreamAuth::Bearer, None, Some(bound.as_str())),
+    };
+    let plant = |w: &mut Watch| {
+        w.sign_in_change = Some(left.clone());
+        true
+    };
+    g.app.db.modify_watch(&svc, plant).await.unwrap();
+    g.app.commit().await.unwrap();
+    let page = shown(&g, &svc).await;
+    assert_eq!(page["sign_in_change"]["mark"], "left-from-before", "{page}");
+    assert!(page["sign_in_change"].get("lapsed").is_none(), "it was stored beside the setting the service has: {page}");
+
+    // Another kind of shared credential, stored by one person: in effect at once, and marked so.
+    let r = g.api("PUT", &put, json!({ "auth": { "type": "header", "name": "X-Key" }, "secret": SHARED })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let record = newest(&g, "service.credential").await;
+    assert_eq!(record["detail"]["decided_by_one_person"], true, "{record}");
     let page = shown(&g, &svc).await;
     assert!(page.get("sign_in_change").is_none_or(Value::is_null), "{page}");
     let records = ended(&g).await;
@@ -1374,13 +1449,18 @@ async fn a_waiting_change_ends_with_a_record_when_the_setting_under_it_is_replac
     let (record, detail) = (&records[0], &records[0]["detail"]);
     assert_eq!(record["actor"], "operator:bootstrap", "{record}");
     assert_eq!(
-        (&detail["mark"], detail["reason"].as_str(), detail["stored_by"].as_str(), detail["identity"]["mode"].as_str()),
-        (&mark, Some("the setting it was stored against was replaced"), Some("operator:bootstrap"), Some("token_exchange")),
+        (detail["mark"].as_str(), detail["reason"].as_str(), detail["stored_by"].as_str(), detail["identity"]["mode"].as_str()),
+        (
+            Some("left-from-before"),
+            Some("the setting it was stored against was replaced"),
+            Some("operator:bootstrap"),
+            Some("token_exchange")
+        ),
         "{record}"
     );
-    assert!(!record.to_string().contains(SECRET) && !record.to_string().contains(SHARED), "{record}");
+    assert!(!record.to_string().contains(SHARED), "{record}");
     // Nobody puts it in effect afterwards, and no caller's token went anywhere.
-    let r = g.api_as(&rae, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await;
+    let r = g.api_as(&rae, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": "left-from-before" })).await;
     assert_eq!(r.status, 409, "{}", r.body);
     seen_as(&g, &idp, "erin").await;
     assert_eq!(
@@ -1433,6 +1513,7 @@ async fn a_change_stored_against_a_setting_that_an_older_version_dropped_cannot_
         by: "operator:bootstrap",
         unless_live: false,
         waiting: kronborg::db::Waiting::Is(mark.as_str().unwrap()),
+        over: None,
     };
     assert_eq!(g.app.db.change_credential(&svc, &write).await.unwrap(), kronborg::db::Written::Lapsed);
 

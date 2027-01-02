@@ -559,6 +559,87 @@ try {
     JSON.stringify(exchangeRecords).slice(0, 600),
   );
 
+  // ---- One shared credential in place of each caller's own identity: every caller would then act with that
+  // credential's rights at the API. On the live service it waits for a second person like every other way for
+  // the calls to reach the API, and so does taking the credential away. A new secret alone does not wait.
+  await panel(admin, "Credential").getByRole("button", { name: "Replace" }).click();
+  const sharedDialog = admin.getByRole("dialog", { name: "Replace the credential" });
+  await sharedDialog.waitFor();
+  await sharedDialog.getByRole("combobox", { name: /^Who the API sees/ }).selectOption("gateway");
+  const sharedDialogSays = await sharedDialog.innerText();
+  check(
+    "the dialog says that another credential waits for a second person, and that a new secret does not",
+    sharedDialogSays.includes("another kind of credential, another host or none at all waits for a second person") && sharedDialogSays.includes("A new secret of the same kind is in effect at once."),
+    sharedDialogSays.slice(0, 600),
+  );
+  await sharedDialog.getByRole("combobox", { name: /^Credential the gateway sends/ }).selectOption("bearer");
+  await sharedDialog.getByRole("textbox", { name: /^Secret/ }).fill("only-for-this-check-shared");
+  await sharedDialog.getByRole("button", { name: "Save credential" }).click();
+  const sharedWaits = admin.getByText("One shared credential for every caller of this service waits for a second person.");
+  await sharedWaits.waitFor();
+  const sharedNotice = await admin.locator("main .notice.hold").first().innerText();
+  check(
+    "the page shows who the API sees now and who it would see, and how the credential would be sent",
+    sharedNotice.includes("each caller, by exchanging their sign-in token") && sharedNotice.includes("the gateway, with one credential for every caller") &&
+      sharedNotice.includes("as a bearer token") && sharedNotice.includes(tokensElsewhere) && sharedNotice.includes("You stored it"),
+    sharedNotice.slice(0, 900),
+  );
+  check(
+    "it says that every call would carry it, whoever calls, and that nothing of it is in effect",
+    sharedNotice.includes("every call carries this credential, whoever calls") && sharedNotice.includes("No caller's sign-in token is exchanged any more.") &&
+      sharedNotice.includes("Nothing of it is in effect: calls go out as they did until it is decided."),
+    sharedNotice.slice(0, 900),
+  );
+  check("it shows no secret, and tells her that somebody else has to approve it", !sharedNotice.includes("only-for-this-check") && sharedNotice.includes("Somebody else has to approve it"), sharedNotice.slice(0, 900));
+  await shot(admin, "6b-one-shared-credential-waits-for-a-second-person");
+  check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "6b-one-shared-credential-waits-for-a-second-person"));
+  check("with larger text it is not wider either", await fitsAPhone(admin, "6b-one-shared-credential-waits-for-a-second-person", true));
+  const sharedNow = await must("GET", `/services/${orders.id}`);
+  check(
+    "nothing of it is in effect: the service still exchanges each caller's token",
+    sharedNow.identity?.token_url === tokensElsewhere && sharedNow.auth?.type === "none" && sharedNow.sign_in_change?.auth?.type === "bearer" && !sharedNow.sign_in_change.identity,
+    JSON.stringify([sharedNow.auth, sharedNow.sign_in_change]),
+  );
+  const sharedOwnYes = await asThePage(admin, "POST", `/services/${orders.id}/approve-sign-in`, { mark: sharedNow.sign_in_change.mark });
+  check("she cannot approve it herself, and is told what it would do", sharedOwnYes.status === 403 && JSON.stringify(sharedOwnYes.json).includes("would carry the credential it names, whoever calls"), JSON.stringify(sharedOwnYes));
+  const sharedSecret = await asThePage(admin, "PUT", `/services/${orders.id}/credential`, { identity: sharedNow.identity, secret: "only-for-this-check-exchange" });
+  const sharedStill = await must("GET", `/services/${orders.id}`);
+  check(
+    "a new client secret for the setting in effect does not wait, and leaves what waits",
+    sharedSecret.status === 200 && sharedStill.sign_in_change?.mark === sharedNow.sign_in_change.mark && !sharedStill.sign_in_change.lapsed,
+    JSON.stringify([sharedSecret, sharedStill.sign_in_change]),
+  );
+  await must("POST", `/services/${orders.id}/reject-sign-in`, { mark: sharedNow.sign_in_change.mark, note: "Each caller stays themselves at this API." });
+  const sharedRecords = [(await records("sign_in.proposed"))[0], (await records("sign_in.rejected"))[0]];
+  check(
+    "a second person turns it down, and the records say what was stored and what the service kept, without a secret",
+    sharedRecords[0]?.detail?.auth?.type === "bearer" && sharedRecords[0].detail.identity === null && sharedRecords[0].detail.identity_before?.mode === "token_exchange" &&
+      sharedRecords[1]?.detail?.kept?.mode === "token_exchange" && sharedRecords[1].actor !== sharedRecords[0].actor && !JSON.stringify(sharedRecords).includes("only-for-this-check"),
+    JSON.stringify(sharedRecords).slice(0, 900),
+  );
+  const noneStored = await asThePage(admin, "PUT", `/services/${orders.id}/credential`, { auth: { type: "none" } });
+  await admin.reload();
+  const noneWaits = admin.getByText("Taking this service's credential away waits for a second person.");
+  await noneWaits.waitFor();
+  const noneNotice = await admin.locator("main .notice.hold").first().innerText();
+  check(
+    "taking the credential away waits too, and the page says what the calls would go out with",
+    noneStored.status === 202 && noneStored.json?.waits === true && noneNotice.includes("the gateway, without a credential") && noneNotice.includes("the calls of this service go out without a credential"),
+    noneNotice.slice(0, 900),
+  );
+  await shot(admin, "6c-taking-the-credential-away-waits-for-a-second-person");
+  check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "6c-taking-the-credential-away-waits-for-a-second-person"));
+  check("with larger text it is not wider either", await fitsAPhone(admin, "6c-taking-the-credential-away-waits-for-a-second-person", true));
+  await must("POST", `/services/${orders.id}/reject-sign-in`, { mark: noneStored.json.sign_in_change.mark });
+  await admin.reload();
+  await panel(admin, "Credential").waitFor();
+  const sharedThen = await must("GET", `/services/${orders.id}`);
+  check(
+    "turned down, the service holds what it held and the page shows no change",
+    sharedThen.identity?.token_url === tokensElsewhere && !sharedThen.sign_in_change && (await admin.locator("main .notice.hold").count()) === 0,
+    JSON.stringify([sharedThen.identity, sharedThen.sign_in_change ?? null]),
+  );
+
   // ---- A change that waits was stored beside the setting the service had then. An older version that writes the
   // service during a way back drops that setting. The change is still there, and nobody can put it in effect.
   if (process.env.GATEWAY_DB) {
