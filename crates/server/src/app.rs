@@ -129,7 +129,7 @@ pub fn router(app: App) -> Router {
     Router::new()
         .merge(for_browsers)
         .merge(models)
-        .nest("/api", admin::router().layer(DefaultBodyLimit::max(32 << 20)))
+        .nest("/api", admin::router().layer(DefaultBodyLimit::max(32 << 20)).layer(axum::middleware::from_fn(run_of_apply)))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))
         .route("/metrics", get(metrics))
@@ -174,4 +174,14 @@ async fn metrics(State(app): State<App>, req: axum::extract::Request) -> Respons
         }
     }
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], app.metrics.render()).into_response()
+}
+
+/// Answers a request of `kronborg apply` with its run known to every record the request writes.
+/// Only a digest is taken: 64 hexadecimal characters, and anything else is not a run.
+async fn run_of_apply(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let run = req.headers().get(crate::audit::APPLY_HEADER).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase);
+    match run.filter(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit())) {
+        Some(run) => crate::audit::APPLY.scope(run, next.run(req)).await,
+        None => next.run(req).await,
+    }
 }

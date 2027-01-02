@@ -142,15 +142,37 @@ pub struct Slot {
     permit: mpsc::OwnedPermit<Item>,
 }
 
+tokio::task_local! {
+    /// The run of `kronborg apply` that the request being answered belongs to: a digest of its files.
+    pub static APPLY: String;
+}
+
+/// The header by which `kronborg apply` names its run on every request: the SHA-256 of its files, in hex.
+pub const APPLY_HEADER: &str = "x-kronborg-apply";
+
+/// A record of a change made by a run of `kronborg apply` names the run, by the digest of its
+/// files and nothing of their content. It is otherwise the record of the same change made by hand.
+fn of_run(mut e: Event) -> Event {
+    if let Ok(run) = APPLY.try_with(String::clone) {
+        if e.detail.is_null() {
+            e.detail = json!({});
+        }
+        if let Some(detail) = e.detail.as_object_mut() {
+            detail.insert("apply".into(), run.into());
+        }
+    }
+    e
+}
+
 impl Slot {
     pub fn fill(self, e: Event) {
-        self.permit.send((e, now(), Done::Nothing));
+        self.permit.send((of_run(e), now(), Done::Nothing));
     }
 
     /// Resolves once the record is committed.
     pub fn fill_sync(self, e: Event) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
-        self.permit.send((e, now(), Done::Written(tx)));
+        self.permit.send((of_run(e), now(), Done::Written(tx)));
         rx
     }
 
@@ -158,7 +180,7 @@ impl Slot {
     /// Where the change was not made there is no record either.
     pub fn fill_with(self, e: Event, change: Together) -> oneshot::Receiver<Stored> {
         let (tx, rx) = oneshot::channel();
-        self.permit.send((e, now(), Done::Changed(change, tx)));
+        self.permit.send((of_run(e), now(), Done::Changed(change, tx)));
         rx
     }
 }

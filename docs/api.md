@@ -81,9 +81,11 @@ Requests and responses are JSON. An error has a status code and `{"error": "..."
 | `GET /api/runs/outside?caller=` | auditor or approver | The caller's newest calls that belong to no run, newest first |
 | `GET /api/model-providers`, `POST /api/model-providers` | any, admin | [Model providers](models.md#providers). `POST` takes `slug`, `name`, `format`, `base_url`, `models`, `prices`, `usage_in_stream` and, once, `secret`. The key is never returned: `credential` says whether one is stored, for which host, by whom, and whether it is `usable` |
 | `GET`, `PUT`, `DELETE /api/model-providers/{id}` | any, admin, admin | One provider. A provider that a route uses cannot be deleted (409) |
-| `PUT /api/model-providers/{id}/credential` | admin | Stores the provider's key from `{"secret": "..."}`. An empty `secret` removes it |
+| `PUT /api/model-providers/{id}/credential` | admin | Stores the provider's key from `{"secret": "..."}`. An empty `secret` removes it. With two-person review, for a provider that a route uses, a first key, no key, and a key for an address that waits answer `202` and [wait for a second person](models.md#providers); so does another `base_url` or `format` in `PUT /api/model-providers/{id}` |
+| `POST /api/model-providers/{id}/approve-credential-change`, `.../reject-credential-change` | reviewer or admin | `{"mark", "note"}` decides the change that waits at a provider. Approving is 403 for whoever stored it under two-person review, and 409 where the change is gone or no longer fits the provider |
 | `GET /api/model-routes`, `POST /api/model-routes` | any, admin | [Model routes](models.md#routes). `POST` takes `slug`, `name`, `enabled`, `providers`, `access` and `default_max_output`. The answer adds `provider_list`, `endpoints` (the base URL for each SDK) and `attention` (rules that match nobody or no model, each with the reason) |
 | `GET`, `PUT`, `DELETE /api/model-routes/{id}` | any, admin, admin | One route |
+| `POST /api/model-routes/{id}/approve-providers`, `reject-providers` | reviewer or admin | Decides on more providers for a route that wait under two-person review. Takes the change's `mark`. `PUT` answers 202 while they wait |
 | `GET /api/model-budgets` | any | Every agent with its daily budget and what it used today, and everyone else who called a model today |
 | `GET /api/agents/{id}/budget`, `PUT /api/agents/{id}/budget` | any, admin | An agent's [daily budget](models.md#usage-budgets-and-money): `daily_tokens` and `daily_cost` in US dollars. `0` or no value is no limit. `GET` adds `used` |
 

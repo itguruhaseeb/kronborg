@@ -18,6 +18,7 @@ pub mod discovery;
 pub mod doctor;
 pub mod domain;
 pub mod egress;
+pub mod files;
 pub mod limits;
 pub mod mcp;
 pub mod metrics;
