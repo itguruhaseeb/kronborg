@@ -192,8 +192,8 @@ async fn limits_and_quotas() {
         let r = g.call(&key, "shop_getOrder", json!({ "id": 1001 })).await;
         limited += i32::from(r["isError"] == true && text(&r).contains("Rate limit"));
     }
-    // A minute boundary may pass during the loop, which allows three more.
-    assert!(limited == 5 || limited == 2, "{limited}");
+    // The limit looks at the last 60 seconds, so the turn of a minute during the loop allows nothing more.
+    assert_eq!(limited, 5);
 
     let c = g.api("GET", "/consumers", Value::Null).await.ok()[0].clone();
     let id = c["id"].as_str().unwrap();
@@ -270,6 +270,65 @@ async fn search_mode_shows_two_tools_and_applies_the_same_rules() {
     assert_eq!(r.body["error"]["code"], -32021, "confirmation still applies");
     let r = g.rpc(&key, "tools/call", json!({ "name": "call_tool", "arguments": { "name": "nope" } })).await;
     assert_eq!(r.body["error"]["code"], -32602);
+}
+
+/// Two replicas count a caller's calls together, and the last free place goes to one call only,
+/// however many arrive at both at the same moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicas_share_one_rate_limit() {
+    // With SQLite there is one process, which counts in memory.
+    if std::env::var("TEST_POSTGRES_URL").is_err() {
+        return;
+    }
+    let g = start().await;
+    let (_, key) = g.ready(json!({ "rate_per_minute": 7 })).await;
+    let (_two, other) = g.second(&[]).await;
+    let ask = |n: usize| {
+        let (g, key, base) = (&g, &key, if n.is_multiple_of(2) { g.url.clone() } else { other.clone() });
+        async move {
+            let args = json!({ "name": "shop_getOrder", "arguments": { "id": 1001 } });
+            g.rpc_to(&base, key, "tools/call", args).await.ok()["result"].clone()
+        }
+    };
+    let answers = futures_util::future::join_all((0..60).map(ask)).await;
+    let passed = answers.iter().filter(|r| r["isError"] == false).count();
+    let refused = answers.iter().filter(|r| text(r).contains("Rate limit")).count();
+    assert_eq!((passed, refused), (7, 53));
+    // Each replica says how long the wait is, from what both counted.
+    for n in 0..2 {
+        let r = ask(n).await;
+        let seconds: i64 = text(&r).trim_start_matches("Rate limit reached. Try again in ").split(' ').next().unwrap().parse().unwrap();
+        assert!((50..=60).contains(&seconds), "{}", text(&r));
+    }
+}
+
+/// Replicas whose clocks differ still count together: the second a call is counted in is the
+/// database's. Each replica here is told another time, two of them seconds apart, and all are
+/// asked at the same moment, again and again, for a caller of its own in each round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicas_with_different_clocks_share_one_rate_limit() {
+    if std::env::var("TEST_POSTGRES_URL").is_err() {
+        return;
+    }
+    let g = start().await;
+    let (two, _) = g.second(&[]).await;
+    let (three, _) = g.second(&[]).await;
+    let now = chrono::Utc::now().timestamp();
+    for round in 0..25 {
+        let key = format!("ops|clocks-{round}");
+        let asks = (0..60).map(|n| {
+            let (app, at) = [(&g.app, now), (&two, now + 1), (&three, now - 2)][n % 3];
+            let (app, key) = (app.clone(), key.clone());
+            tokio::spawn(async move { app.limiter.per_minute(&key, 7, at).await })
+        });
+        let verdicts: Vec<_> = futures_util::future::join_all(asks).await.into_iter().map(Result::unwrap).collect();
+        let passed = verdicts.iter().filter(|v| **v == kronborg::limits::Verdict::Allowed).count();
+        assert_eq!(passed, 7, "round {round}: {verdicts:?}");
+        // The wait is told from the database's time as well, whatever the replica's own says.
+        for v in verdicts {
+            assert!(matches!(v, kronborg::limits::Verdict::Allowed | kronborg::limits::Verdict::Limited(58..=60)), "{v:?}");
+        }
+    }
 }
 
 /// A chart that is installed starts its replicas at the same moment, on a database with nothing in
