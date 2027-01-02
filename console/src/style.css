@@ -82,6 +82,8 @@ dialog > header > h2 { min-width: 0; overflow-wrap: anywhere; }
 /* A list shows its longest entry, and a long name would make it wider than the page. It may shrink instead. */
 .actions { min-width: 0; max-width: 100%; }
 .actions > select { min-width: 0; flex: 0 1 auto; }
+/* A notice asks in whole sentences, and so do its buttons. One that is longer than the row, on a phone with larger text, breaks its words there. */
+.notice .actions > button { white-space: normal; max-width: 100%; }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
 .panel > header { padding: 0.9rem 1.1rem; }
 .pad { padding: 0.9rem 1.1rem; }

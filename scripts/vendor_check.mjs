@@ -127,13 +127,22 @@ async function signInAt(page, realm, user) {
 }
 const shot = async (page, name) => process.env.SHOTS && page.screenshot({ path: `${process.env.SHOTS}/${name}.png`, fullPage: true });
 const fits = (page) => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll("dialog[open]")].every((d) => d.scrollWidth <= d.clientWidth));
-/** The page as it is now, at a phone's width: does it fit, and a dialog that is open too? The width it had is put back. */
-const fitsAPhone = async (page, name) => {
+/**
+ * The page as it is now, at a phone's width: does it fit, and a dialog that is open too? With
+ * `larger`, in the text size of a reader who asked for larger text, a third more than the
+ * console's own; CHECK_FONT names another typeface for that, as in the console check. The width
+ * and the text it had are put back.
+ */
+const fitsAPhone = async (page, name, larger = false) => {
   const before = page.viewportSize();
   await page.setViewportSize({ width: 390, height: 844 });
+  const font = process.env.CHECK_FONT ?? "";
+  const css = `:root { font-size: 20px !important; }` + (font ? ` :root, button, input, select, textarea { font-family: "${font}", sans-serif !important; }` : "");
+  const style = larger ? await page.addStyleTag({ content: css }) : null;
   await page.waitForTimeout(300);
   const ok = await fits(page);
-  if (name) await shot(page, `${name}-phone`);
+  if (name) await shot(page, `${name}-phone${larger ? "-larger-text" : ""}`);
+  if (style) await style.evaluate((e) => e.remove());
   await page.setViewportSize(before);
   await page.waitForTimeout(300);
   return ok;
@@ -297,6 +306,7 @@ try {
   check("and tells her that somebody else has to approve it", notice.includes("Somebody else has to approve it"));
   await shot(admin, "6-waits-for-a-second-person");
   check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "6-waits-for-a-second-person"));
+  check("with larger text it is not wider either", await fitsAPhone(admin, "6-waits-for-a-second-person", true));
   const page2 = await must("GET", `/services/${service.id}`);
   check("nothing of it is in effect", page2.identity.client_id === CLIENT[0] && page2.sign_in_change?.identity?.client_id === "another-client", JSON.stringify(page2.sign_in_change));
   const her_yes = await asThePage(admin, "POST", `/services/${service.id}/approve-sign-in`, { mark: page2.sign_in_change.mark });
@@ -335,6 +345,7 @@ try {
   check("when the server names another sign-in server, the page says so and shows both", says.includes("Held here") && says.includes("Named now") && says.includes(`${oidc}/auth`) && says.includes(there), says.slice(0, 700));
   await shot(admin, "7-sign-in-moved");
   check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "7-sign-in-moved"));
+  check("with larger text it is not wider either", await fitsAPhone(admin, "7-sign-in-moved", true));
   const noted = await records("sign_in.moved");
   check("it is on record, once", noted.length === 1, JSON.stringify(noted).slice(0, 300));
   const held = await asThePage(page, "POST", "/connections/start", { service: "desk" });
@@ -347,6 +358,7 @@ try {
   check("the dialog shows the addresses the server names now, and says that they wait for a second person", offered.includes(there) && offered.includes("wait for a second person"), offered.slice(0, 500));
   await shot(admin, "8-take-the-new-addresses");
   check("on a phone the dialog is not wider than the screen", await fitsAPhone(admin, "8-take-the-new-addresses"));
+  check("with larger text it is not wider either", await fitsAPhone(admin, "8-take-the-new-addresses", true));
   await take.getByRole("textbox", { name: /^Client ID/ }).fill("kronborg-at-the-new-place");
   await take.getByRole("textbox", { name: /^Client secret/ }).fill("another-secret-for-the-new-place");
   await take.getByRole("button", { name: "Take these addresses" }).click();
