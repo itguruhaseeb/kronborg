@@ -315,6 +315,15 @@ pub async fn token_for(app: &App, svc: &LiveService, owner: &str) -> Result<Conn
                         end(app, &row, "gateway", "the API's authorization server refused to renew it").await;
                         UpstreamError::ConnectionNeeded
                     }
+                    // Nothing at that address takes the request: it moved, or it was never the token endpoint.
+                    // A redirect is not followed, because the refresh token would go wherever it points.
+                    Some((status, _)) if (300..400).contains(&status) || matches!(status, 404 | 405 | 410) => {
+                        app.db.connection_unclaim(&row.id, claim).await.map_err(down)?;
+                        UpstreamError::Config(format!(
+                            "the token URL of this service did not take the request to renew a connection (status {status}). \
+                             Check the token URL. The gateway does not follow a redirect from it."
+                        ))
+                    }
                     // It refused the gateway, not the person. That is for an operator, and nobody's connection ends over it.
                     Some((status, code)) if (400..500).contains(&status) && status != 429 && status != 408 => {
                         app.db.connection_unclaim(&row.id, claim).await.map_err(down)?;

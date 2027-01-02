@@ -529,12 +529,9 @@ async fn check_identity(
             if parsed.fragment().is_some() {
                 return Err(bad("Authorization URL: it must not contain a fragment."));
             }
-            if parsed.scheme() != "https" && !app.egress.inside(&parsed).await {
-                return Err(bad(
-                    "Authorization URL: it is not encrypted. The person signs in there and the answer comes back through it, so it has to start with https://. \
-                     Plain http is taken only for an address inside the networks of KRONBORG_EGRESS_ALLOW.",
-                ));
-            }
+            crate::upstream::encrypted_way(app, parsed.as_str(), "The person signs in there and the answer comes back through it")
+                .await
+                .map_err(|e| bad(format!("Authorization URL: {e}.")))?;
             const SENT: &str = "The client secret and each person's tokens for the API are sent there";
             let token_url = token_url.trim().to_string();
             if token_url.is_empty() {
@@ -1582,7 +1579,10 @@ async fn list_consumers(State(app): State<App>, _op: Operator) -> Api {
 
 async fn get_consumer(State(app): State<App>, _op: Operator, Path(id): Path<String>) -> Api {
     let c = find_consumer(&app, &id).await?;
-    Ok(Json(Agents::read(&app).await?.view(&c)))
+    let mut v = Agents::read(&app).await?.view(&c);
+    // The accounts that an administrator connected for the agent itself, at services where each caller has their own.
+    v["connections"] = json!(crate::connections::of_agent(&app, &c.id).await);
+    Ok(Json(v))
 }
 
 fn check_consumer(c: &Consumer) -> Result<(), ApiError> {

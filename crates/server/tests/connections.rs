@@ -1,0 +1,1456 @@
+//! Accounts that people connect at an API: the flow, whose account a call goes out with, renewal,
+//! ending, undo, and the session of a person who has no console role.
+
+mod common;
+
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+use axum::extract::{Form, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use common::*;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::Jwk};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+const SESSION: &str = "__Host-kronborg_session";
+const PENDING: &str = "__Host-kronborg_connect";
+const CONSOLE: &str = "kronborg-console";
+const CONSOLE_SECRET: &str = "s3cret-of-the-console";
+/// The gateway's client at the API's authorization server.
+const CLIENT: &str = "kronborg-at-ledger";
+const SECRET: &str = "s3cret-of-the-ledger-client";
+
+fn fresh(prefix: &str) -> String {
+    format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
+}
+
+// ---------- The company's identity provider ----------
+
+/// What the company's provider knows. It signs people in to the console, and it issues the tokens
+/// their clients call the gateway with.
+#[derive(Default)]
+struct CompanyKnows {
+    /// Who is at the browser that comes to the provider next.
+    subject: String,
+    /// Groups by person. A person without an entry has none, and so no console role.
+    groups: HashMap<String, Vec<String>>,
+    /// Code to nonce, PKCE challenge, redirect address and person.
+    codes: HashMap<String, (String, String, String, String)>,
+    /// Refresh token to person. Each is good once.
+    refresh: HashMap<String, String>,
+}
+
+#[derive(Clone)]
+struct Company {
+    url: String,
+    key: Arc<EncodingKey>,
+    knows: Arc<Mutex<CompanyKnows>>,
+}
+
+impl Company {
+    fn signed(&self, claims: Value) -> String {
+        let mut h = Header::new(Algorithm::ES256);
+        h.kid = Some("k1".into());
+        encode(&h, &claims, &self.key).unwrap()
+    }
+
+    fn id_token(&self, subject: &str, nonce: Option<&str>) -> String {
+        let groups = self.knows.lock().unwrap().groups.get(subject).cloned().unwrap_or_default();
+        let now = chrono::Utc::now().timestamp();
+        let mut c = json!({ "iss": self.url, "sub": subject, "aud": CONSOLE, "exp": now + 300, "iat": now, "groups": groups });
+        if let Some(n) = nonce {
+            c["nonce"] = n.into();
+        }
+        self.signed(c)
+    }
+
+    /// The access token that a person's client calls the MCP server `ops` with.
+    fn caller(&self, g: &Gateway, subject: &str) -> String {
+        let now = chrono::Utc::now().timestamp();
+        self.signed(json!({ "iss": self.url, "sub": subject, "aud": format!("{}/mcp/ops", g.url), "exp": now + 300, "nbf": now - 5,
+                            "scope": "openid mcp:tools", "jti": fresh("t") }))
+    }
+
+    fn groups(&self, subject: &str, groups: &[&str]) {
+        self.knows.lock().unwrap().groups.insert(subject.into(), groups.iter().map(|g| g.to_string()).collect());
+    }
+}
+
+async fn company_authorize(State(c): State<Company>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let code = fresh("code");
+    {
+        let mut k = c.knows.lock().unwrap();
+        let subject = k.subject.clone();
+        k.codes.insert(code.clone(), (q["nonce"].clone(), q["code_challenge"].clone(), q["redirect_uri"].clone(), subject));
+    }
+    let mut to = url::Url::parse(&q["redirect_uri"]).unwrap();
+    to.query_pairs_mut().append_pair("code", &code).append_pair("state", &q["state"]).append_pair("iss", &c.url);
+    (StatusCode::FOUND, [(header::LOCATION, to.to_string())]).into_response()
+}
+
+async fn company_token(State(c): State<Company>, Form(f): Form<HashMap<String, String>>) -> Response {
+    let no = || (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant" }))).into_response();
+    let (subject, nonce) = match f["grant_type"].as_str() {
+        "authorization_code" => {
+            let Some((nonce, challenge, redirect, subject)) = c.knows.lock().unwrap().codes.remove(&f["code"]) else { return no() };
+            if URL_SAFE_NO_PAD.encode(Sha256::digest(f["code_verifier"].as_bytes())) != challenge || f["redirect_uri"] != redirect {
+                return no();
+            }
+            (subject, Some(nonce))
+        }
+        "refresh_token" => {
+            let Some(subject) = c.knows.lock().unwrap().refresh.remove(&f["refresh_token"]) else { return no() };
+            (subject, None)
+        }
+        _ => return no(),
+    };
+    let next = fresh("refresh");
+    c.knows.lock().unwrap().refresh.insert(next.clone(), subject.clone());
+    Json(json!({ "access_token": fresh("console-access"), "token_type": "Bearer", "expires_in": 300,
+                 "id_token": c.id_token(&subject, nonce.as_deref()), "refresh_token": next }))
+    .into_response()
+}
+
+async fn company() -> Company {
+    let der = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &aws_lc_rs::rand::SystemRandom::new()).unwrap();
+    let key = EncodingKey::from_ec_der(der.as_ref());
+    let mut jwk = Jwk::from_encoding_key(&key, Algorithm::ES256).unwrap();
+    jwk.common.key_id = Some("k1".into());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let meta = json!({
+        "issuer": url, "jwks_uri": format!("{url}/keys"), "authorization_endpoint": format!("{url}/authorize"), "token_endpoint": format!("{url}/token"),
+        "token_endpoint_auth_methods_supported": ["client_secret_basic"], "code_challenge_methods_supported": ["S256"],
+    });
+    let c = Company { url, key: Arc::new(key), knows: Arc::default() };
+    let r = Router::new()
+        .route("/.well-known/openid-configuration", get(move || async move { Json(meta) }))
+        .route("/keys", get(move || async move { Json(json!({ "keys": [jwk] })) }))
+        .route("/authorize", get(company_authorize))
+        .route("/token", post(company_token))
+        .with_state(c.clone());
+    tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+    c
+}
+
+// ---------- The API "Ledger" and its own authorization server ----------
+
+#[derive(Default)]
+struct LedgerKnows {
+    /// The account that the person at the browser is signed in to at the API.
+    account: String,
+    /// Whether that person says no on the API's consent page.
+    declines: bool,
+    /// Code to PKCE challenge, redirect address and account.
+    codes: HashMap<String, (String, String, String)>,
+    /// The access tokens and refresh tokens that are good, each to its account.
+    access: HashMap<String, String>,
+    refresh: HashMap<String, String>,
+    /// Tokens that were handed back.
+    revoked: Vec<String>,
+    /// What came to the authorization address, to the token address (with its Authorization header) and to the API.
+    asked: Vec<HashMap<String, String>>,
+    forms: Vec<HashMap<String, String>>,
+    calls: Vec<(String, String)>,
+    /// Every request to the API as it came, to look for what must never be in one.
+    carried: Vec<String>,
+    /// What the token address answers instead of doing its work.
+    answer: Option<(u16, Value)>,
+    /// The name the authorization server gives itself in its answer to the browser, if it gives one.
+    says_iss: Option<String>,
+    /// Seconds an access token lasts (0: it does not say), and whether a refresh token comes with it.
+    lasts: i64,
+    no_refresh: bool,
+    issued: u64,
+    /// Requests to a place that nothing may ask.
+    elsewhere: u32,
+}
+
+#[derive(Clone)]
+struct Ledger {
+    api: String,
+    auth: String,
+    knows: Arc<Mutex<LedgerKnows>>,
+}
+
+impl Ledger {
+    fn set(&self, change: impl FnOnce(&mut LedgerKnows)) {
+        change(&mut self.knows.lock().unwrap());
+    }
+    fn calls(&self) -> Vec<(String, String)> {
+        self.knows.lock().unwrap().calls.clone()
+    }
+    fn forms(&self, grant: &str) -> Vec<HashMap<String, String>> {
+        self.knows.lock().unwrap().forms.iter().filter(|f| f.get("grant_type").map(String::as_str) == Some(grant)).cloned().collect()
+    }
+    fn revoked(&self) -> Vec<String> {
+        self.knows.lock().unwrap().revoked.clone()
+    }
+    /// Every token that the authorization server ever gave out or took back.
+    fn tokens(&self) -> Vec<String> {
+        let k = self.knows.lock().unwrap();
+        k.access.keys().chain(k.refresh.keys()).chain(k.revoked.iter()).cloned().collect()
+    }
+}
+
+/// An access token as Ledger issues it. It is shaped like a JWT and names the account, so that the record can say who the API saw.
+fn ledger_access(account: &str, n: u64) -> String {
+    let part = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
+    format!("{}.{}.made-by-ledger", part(json!({ "alg": "none" })), part(json!({ "sub": format!("acct-{account}"), "n": n })))
+}
+
+async fn ledger_authorize(State(l): State<Ledger>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let mut k = l.knows.lock().unwrap();
+    k.asked.push(q.clone());
+    let mut to = url::Url::parse(&q["redirect_uri"]).unwrap();
+    if k.declines {
+        to.query_pairs_mut().append_pair("error", "access_denied").append_pair("state", &q["state"]);
+    } else {
+        let code = fresh("lc");
+        let account = k.account.clone();
+        k.codes.insert(code.clone(), (q.get("code_challenge").cloned().unwrap_or_default(), q["redirect_uri"].clone(), account));
+        to.query_pairs_mut().append_pair("code", &code).append_pair("state", &q["state"]);
+    }
+    if let Some(iss) = &k.says_iss {
+        to.query_pairs_mut().append_pair("iss", iss);
+    }
+    (StatusCode::FOUND, [(header::LOCATION, to.to_string())]).into_response()
+}
+
+fn as_client(headers: &HeaderMap) -> (String, bool) {
+    let basic = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    let right = basic == format!("Basic {}", STANDARD.encode(format!("{CLIENT}:{SECRET}")));
+    (basic, right)
+}
+
+async fn ledger_token(State(l): State<Ledger>, headers: HeaderMap, Form(mut f): Form<HashMap<String, String>>) -> Response {
+    let (basic, right) = as_client(&headers);
+    f.insert("authorization".into(), basic);
+    let mut k = l.knows.lock().unwrap();
+    k.forms.push(f.clone());
+    if let Some((status, body)) = k.answer.clone() {
+        let mut res = (StatusCode::from_u16(status).unwrap(), Json(body)).into_response();
+        if (300..400).contains(&status) {
+            res.headers_mut().insert("location", "/elsewhere".parse().unwrap());
+        }
+        return res;
+    }
+    if !right {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid_client" }))).into_response();
+    }
+    let no = |why: &str| (StatusCode::BAD_REQUEST, Json(json!({ "error": why }))).into_response();
+    let text = |name: &str| f.get(name).cloned().unwrap_or_default();
+    let account = match text("grant_type").as_str() {
+        "authorization_code" => {
+            let Some((challenge, redirect, account)) = k.codes.remove(&text("code")) else { return no("invalid_grant") };
+            if URL_SAFE_NO_PAD.encode(Sha256::digest(text("code_verifier").as_bytes())) != challenge || text("redirect_uri") != redirect {
+                return no("invalid_grant");
+            }
+            account
+        }
+        // Each refresh token is good once. The answer carries the next one.
+        "refresh_token" => match k.refresh.remove(&text("refresh_token")) {
+            Some(account) => account,
+            None => return no("invalid_grant"),
+        },
+        _ => return no("unsupported_grant_type"),
+    };
+    k.issued += 1;
+    let access = ledger_access(&account, k.issued);
+    k.access.insert(access.clone(), account.clone());
+    let mut v = json!({ "access_token": access, "token_type": "Bearer", "scope": "ledger.read ledger.write" });
+    if k.lasts > 0 {
+        v["expires_in"] = k.lasts.into();
+    }
+    if !k.no_refresh {
+        let next = fresh(&format!("lr-{account}"));
+        k.refresh.insert(next.clone(), account);
+        v["refresh_token"] = next.into();
+    }
+    Json(v).into_response()
+}
+
+async fn ledger_revoke(State(l): State<Ledger>, headers: HeaderMap, Form(f): Form<HashMap<String, String>>) -> Response {
+    if !as_client(&headers).1 {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid_client" }))).into_response();
+    }
+    let token = f.get("token").cloned().unwrap_or_default();
+    let mut k = l.knows.lock().unwrap();
+    k.access.remove(&token);
+    k.refresh.remove(&token);
+    k.revoked.push(token);
+    Json(json!({})).into_response()
+}
+
+async fn ledger_api(State(l): State<Ledger>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    let all: Vec<String> = headers.iter().map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v.as_bytes()))).collect();
+    let mut k = l.knows.lock().unwrap();
+    k.carried.push(format!("{uri}\n{}", all.join("\n")));
+    let who = k.access.get(auth.trim_start_matches("Bearer ")).cloned();
+    k.calls.push((format!("{method} {}", uri.path()), who.clone().unwrap_or_else(|| "refused".into())));
+    match who {
+        Some(account) => Json(json!({ "account": account })).into_response(),
+        None => (StatusCode::UNAUTHORIZED, Json(json!({ "error": "this token is not good here" }))).into_response(),
+    }
+}
+
+async fn ledger() -> Ledger {
+    let knows: Arc<Mutex<LedgerKnows>> = Arc::default();
+    knows.lock().unwrap().lasts = 300;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth = format!("http://{}", l.local_addr().unwrap());
+    let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", a.local_addr().unwrap());
+    let ledger = Ledger { api, auth, knows };
+    let elsewhere = ledger.clone();
+    let server = Router::new()
+        .route("/authorize", get(ledger_authorize))
+        .route("/token", post(ledger_token))
+        .route("/revoke", post(ledger_revoke))
+        .route(
+            "/elsewhere",
+            post(move || {
+                elsewhere.set(|k| k.elsewhere += 1);
+                async { "no" }
+            }),
+        )
+        .with_state(ledger.clone());
+    let the_api = Router::new()
+        .route("/balance", get(ledger_api))
+        .route("/entries/{id}/archive", post(ledger_api))
+        .route("/entries/{id}/restore", post(ledger_api))
+        .with_state(ledger.clone());
+    tokio::spawn(async move { axum::serve(l, server).await.unwrap() });
+    tokio::spawn(async move { axum::serve(a, the_api).await.unwrap() });
+    ledger
+}
+
+fn spec() -> Value {
+    let ok = json!({ "200": { "description": "ok" } });
+    let id = json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }]);
+    json!({ "openapi": "3.0.3", "info": { "title": "Ledger", "version": "1" }, "paths": {
+        "/balance": { "get": { "operationId": "balance", "summary": "Says whose balance the API shows", "responses": ok } },
+        "/entries/{id}/archive": { "post": { "operationId": "archiveEntry", "summary": "Archives an entry", "responses": ok,
+            "description": "Puts an entry away. It can be restored.",
+            "x-effect": { "state": "change", "idempotent": true, "undo": { "by": "restore", "operationId": "restoreEntry", "within": "P1D" } },
+            "parameters": id } },
+        "/entries/{id}/restore": { "post": { "operationId": "restoreEntry", "summary": "Restores an entry", "responses": ok,
+            "description": "Brings an archived entry back.",
+            "x-effect": { "state": "change", "idempotent": true, "undo": { "by": "restore", "operationId": "archiveEntry" } },
+            "parameters": id } } } })
+}
+
+/// The setting of a service where each person connects their own account at Ledger.
+fn connects(l: &Ledger) -> Value {
+    json!({ "mode": "user_connection", "authorization_url": format!("{}/authorize", l.auth), "token_url": format!("{}/token", l.auth),
+            "revocation_url": format!("{}/revoke", l.auth), "client_id": CLIENT, "scope": "ledger.read ledger.write" })
+}
+
+async fn gateway(c: &Company, extra: &[&str]) -> Gateway {
+    let mut args = vec!["--oidc-issuers", c.url.as_str(), "--oidc-client-id", CONSOLE, "--oidc-client-secret", CONSOLE_SECRET];
+    args.extend(extra);
+    start_with(&args).await
+}
+
+/// The service "ledger" where each person connects an account, live, on the server "ops", which
+/// every signed-in person and the agent "bot" may use. Returns the service's id, the agent's key
+/// and the agent's id.
+async fn ready(g: &Gateway, l: &Ledger, server: Value) -> (String, String, String) {
+    let new = json!({ "slug": "ledger", "name": "Ledger", "spec": spec().to_string(), "base_url": l.api });
+    let v = g.api("POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": connects(l), "secret": SECRET })).await.ok();
+    let accept = json!({ "overrides": { "archiveEntry": { "accept_effect": true }, "restoreEntry": { "accept_effect": true } } });
+    g.api("PATCH", &format!("/revisions/{rev}"), accept).await.ok();
+    g.approve(&rev).await.ok();
+    let (con, key) = g.consumer("bot").await;
+    let mut s = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "confirm_by": "client",
+        "access": [{ "subject": "authenticated", "max_risk": "destructive", "skip_confirmation": true },
+                   { "subject": format!("agent:{con}"), "max_risk": "destructive", "skip_confirmation": true }] });
+    for (k, v) in server.as_object().unwrap() {
+        s[k] = v.clone();
+    }
+    g.api("POST", "/servers", s).await.ok();
+    (svc, key, con)
+}
+
+// ---------- A browser ----------
+
+/// What a browser keeps and sends: its cookies, and what the console read from `/api/me`.
+#[derive(Default, Clone)]
+struct Browser {
+    base: String,
+    cookies: HashMap<String, String>,
+    console: String,
+}
+
+struct Answer {
+    status: u16,
+    location: String,
+    body: Value,
+}
+
+impl Browser {
+    fn at(base: &str) -> Self {
+        Self { base: base.into(), ..Self::default() }
+    }
+
+    async fn ask(&mut self, g: &Gateway, method: &str, path: &str, body: Value, headers: &[(&str, &str)]) -> Answer {
+        let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let cookies = self.cookies.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ");
+        let mut r = g.http.request(m, format!("{}{path}", self.base));
+        if !cookies.is_empty() {
+            r = r.header("cookie", cookies);
+        }
+        for (n, v) in headers {
+            r = r.header(*n, *v);
+        }
+        if !body.is_null() {
+            r = r.json(&body);
+        }
+        let r = r.send().await.unwrap();
+        for c in r.headers().get_all("set-cookie").iter().map(|v| v.to_str().unwrap().to_string()) {
+            let (pair, _) = c.split_once(';').unwrap();
+            let (name, value) = pair.split_once('=').unwrap();
+            if value.is_empty() {
+                self.cookies.remove(name)
+            } else {
+                self.cookies.insert(name.into(), value.into())
+            };
+        }
+        let location = r.headers().get("location").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+        Answer { status: r.status().as_u16(), location, body: r.json().await.unwrap_or_default() }
+    }
+
+    async fn get(&mut self, g: &Gateway, path: &str) -> Answer {
+        self.ask(g, "GET", path, Value::Null, &[]).await
+    }
+
+    /// A changing request as the console sends it.
+    async fn change(&mut self, g: &Gateway, method: &str, path: &str, body: Value) -> Answer {
+        let (console, origin) = (self.console.clone(), g.url.clone());
+        self.ask(g, method, path, body, &[("x-kronborg-console", &console), ("origin", &origin)]).await
+    }
+
+    /// Signs in to the console as `subject`: to the company's provider and back.
+    async fn sign_in(&mut self, g: &Gateway, c: &Company, subject: &str) -> Answer {
+        c.knows.lock().unwrap().subject = subject.into();
+        let a = self.get(g, "/api/session/start?return_to=/%23/connections").await;
+        assert_eq!(a.status, 303, "{}", a.body);
+        let at_provider = g.http.get(&a.location).send().await.unwrap();
+        assert_eq!(at_provider.status().as_u16(), 302, "the provider took the request");
+        let back = at_provider.headers()["location"].to_str().unwrap().to_string();
+        let path = back.strip_prefix(&g.url).expect("the provider sends the browser to the gateway's public address").to_string();
+        let a = self.get(g, &path).await;
+        if self.cookies.contains_key(SESSION) {
+            let me = self.get(g, "/api/me").await;
+            self.console = me.body["console"].as_str().unwrap_or_default().into();
+        }
+        a
+    }
+
+    /// Asks the gateway to begin a connection and goes to Ledger, where the person is signed in to
+    /// `account`. Returns the address that Ledger sends the browser back to, or the gateway's refusal.
+    async fn go_to_ledger(&mut self, g: &Gateway, l: &Ledger, body: Value, account: &str) -> Result<String, Answer> {
+        let a = self.change(g, "POST", "/api/connections/start", body).await;
+        if a.status != 200 {
+            return Err(a);
+        }
+        l.set(|k| k.account = account.into());
+        let at_ledger = g.http.get(a.body["url"].as_str().expect("an address to go to")).send().await.unwrap();
+        assert_eq!(at_ledger.status().as_u16(), 302, "Ledger took the request");
+        let back = at_ledger.headers()["location"].to_str().unwrap().to_string();
+        Ok(back.strip_prefix(&g.url).expect("Ledger sends the browser to the gateway's public address").to_string())
+    }
+
+    /// Connects `account` at the service "ledger", from the start to where the browser ends up.
+    async fn connect(&mut self, g: &Gateway, l: &Ledger, account: &str) -> Answer {
+        match self.go_to_ledger(g, l, json!({ "service": "ledger" }), account).await {
+            Ok(path) => self.get(g, &path).await,
+            Err(refused) => refused,
+        }
+    }
+}
+
+/// A browser in which `subject` is signed in to the console, with `account` connected at Ledger.
+async fn connected(g: &Gateway, c: &Company, l: &Ledger, subject: &str, account: &str) -> Browser {
+    let mut b = Browser::at(&g.url);
+    b.sign_in(g, c, subject).await;
+    let done = b.connect(g, l, account).await;
+    assert_eq!((done.status, done.location.as_str()), (303, "/#/connections?service=ledger&result=connected"), "{}", done.body);
+    b
+}
+
+fn needs_connection(r: &Value) -> bool {
+    r["isError"] == false && r["structuredContent"]["status"] == "connection_needed"
+}
+
+/// A call from a client that says it can open an address for the person.
+async fn call_with_url(g: &Gateway, token: &str, tool: &str, more: Value) -> Value {
+    let mut p = json!({ "name": tool, "arguments": {}, "_meta": { "io.modelcontextprotocol/clientCapabilities": { "elicitation": { "url": {} } } } });
+    for (k, v) in more.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    g.rpc(token, "tools/call", p).await.ok()["result"].clone()
+}
+
+async fn connection_rows(g: &Gateway) -> Vec<Value> {
+    g.api("GET", "/connections", Value::Null).await.ok()["connections"].as_array().unwrap().clone()
+}
+
+/// The records of one action, newest first.
+async fn records_of(g: &Gateway, action: &str) -> Vec<Value> {
+    g.audit("limit=1000").await.into_iter().filter(|r| r["action"] == action).collect()
+}
+
+// ---------- Tests ----------
+
+#[tokio::test]
+async fn two_people_use_two_accounts() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({})).await;
+    let (alice, bob) = (c.caller(&g, "alice"), c.caller(&g, "bob"));
+
+    // Nobody is connected. The call says so as a normal result with the address to go to, and nothing reaches the API.
+    let r = g.call(&alice, "ledger_balance", json!({})).await;
+    assert!(needs_connection(&r), "{r}");
+    assert_eq!(r["structuredContent"]["service"], "ledger");
+    let url = r["structuredContent"]["url"].as_str().unwrap().to_string();
+    assert!(url.starts_with(&format!("{}/#/connections?service=ledger&for=", g.url)), "{url}");
+    assert!(text(&r).contains(&url) && text(&r).contains("Nothing has run"), "{r}");
+    // The address says for whom it was made without naming them, and bob's is another.
+    let for_alice = url.rsplit_once("for=").unwrap().1.to_string();
+    assert!(for_alice.len() == 16 && for_alice.bytes().all(|b| b.is_ascii_hexdigit()), "{for_alice}");
+    let rb = g.call(&bob, "ledger_balance", json!({})).await;
+    assert_ne!(rb["structuredContent"]["url"], url);
+    assert!(l.calls().is_empty(), "a call reached the API before anybody connected: {:?}", l.calls());
+
+    // A client that can open an address for the person is asked to, once.
+    let r = call_with_url(&g, &alice, "ledger_balance", json!({})).await;
+    assert_eq!(r["resultType"], "input_required", "{r}");
+    let asked = &r["inputRequests"]["connect_account"];
+    assert_eq!(asked["method"], "elicitation/create");
+    assert_eq!((asked["params"]["mode"].as_str(), asked["params"]["url"].as_str()), (Some("url"), Some(url.as_str())), "{r}");
+    // The person said yes and has not connected yet: the plain words, not the question again.
+    let r = call_with_url(&g, &alice, "ledger_balance", json!({ "inputResponses": { "connect_account": { "action": "accept" } } })).await;
+    assert!(needs_connection(&r), "{r}");
+    // The person said no.
+    let r = call_with_url(&g, &alice, "ledger_balance", json!({ "inputResponses": { "connect_account": { "action": "decline" } } })).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text(&r).contains("chose not to connect"), "{r}");
+    assert!(l.calls().is_empty());
+
+    // Each signs in to the console, with no role there, and connects an account.
+    let mut a = connected(&g, &c, &l, "alice", "a-100").await;
+    let mut b = connected(&g, &c, &l, "bob", "b-200").await;
+    let r = g.call(&alice, "ledger_balance", json!({})).await;
+    assert_eq!(r["structuredContent"]["account"], "a-100", "{r}");
+    let r = g.call(&bob, "ledger_balance", json!({})).await;
+    assert_eq!(r["structuredContent"]["account"], "b-200", "{r}");
+    // A call of alice's that carries the answer to the question goes on now.
+    let r = call_with_url(&g, &alice, "ledger_balance", json!({ "inputResponses": { "connect_account": { "action": "accept" } } })).await;
+    assert_eq!(r["structuredContent"]["account"], "a-100", "{r}");
+    assert_eq!(
+        l.calls(),
+        vec![
+            ("GET /balance".to_string(), "a-100".to_string()),
+            ("GET /balance".into(), "b-200".into()),
+            ("GET /balance".into(), "a-100".into())
+        ]
+    );
+
+    // How the gateway asked: the code flow with PKCE, as its client, and the answer only at the address it named.
+    let asked = l.knows.lock().unwrap().asked.clone();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        (asked[0]["response_type"].as_str(), asked[0]["client_id"].as_str(), asked[0]["code_challenge_method"].as_str()),
+        ("code", CLIENT, "S256")
+    );
+    assert_eq!(asked[0]["redirect_uri"], format!("{}/api/connections/callback/ledger", g.url));
+    assert_eq!(asked[0]["scope"], "ledger.read ledger.write");
+    assert!(asked[0]["state"].len() >= 43 && asked[0]["state"] != asked[1]["state"]);
+    let codes = l.forms("authorization_code");
+    assert_eq!(codes.len(), 2);
+    assert_eq!(URL_SAFE_NO_PAD.encode(Sha256::digest(codes[0]["code_verifier"].as_bytes())), asked[0]["code_challenge"]);
+    assert_eq!(codes[0]["redirect_uri"], asked[0]["redirect_uri"]);
+
+    // The API was sent its own tokens and nothing of the company's sign-in, nor the client secret.
+    for request in l.knows.lock().unwrap().carried.iter() {
+        for secret in [alice.as_str(), bob.as_str(), SECRET, CONSOLE_SECRET] {
+            assert!(!request.contains(secret), "the API was sent {secret}:\n{request}");
+        }
+        assert_eq!(request.matches("made-by-ledger").count(), 1, "one token of the API's own:\n{request}");
+    }
+
+    // The record names the mode, the person and who the API saw.
+    let records = g.audit("kind=call&limit=50").await;
+    let of_bob =
+        records.iter().find(|r| r["outcome"] == "ok" && r["detail"]["identity"]["subject"] == "bob").expect("bob's call is on record");
+    assert_eq!(
+        of_bob["detail"]["identity"],
+        json!({ "mode": "user_connection", "issuer": c.url, "subject": "bob", "upstream_subject": "acct-b-200" })
+    );
+    let unconnected: Vec<&Value> = records.iter().filter(|r| r["outcome"] == "connection_needed").collect();
+    assert_eq!(unconnected.len(), 5, "{records:?}");
+    assert!(
+        unconnected.iter().any(|r| r["detail"]["identity"]["asked"] == "url")
+            && unconnected.iter().any(|r| r["detail"]["identity"]["asked"] == "declined")
+    );
+
+    // Each sees their own connection and not the other's.
+    let mine = a.get(&g, "/api/connections/mine").await.body;
+    let list = mine["services"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{mine}");
+    assert_eq!(
+        (list[0]["service"].as_str(), list[0]["connected"].as_bool(), list[0]["account"].as_str()),
+        (Some("ledger"), Some(true), Some("acct-a-100"))
+    );
+    assert_eq!(mine["for"], for_alice);
+    let his = b.get(&g, "/api/connections/mine").await.body;
+    assert_eq!(his["services"][0]["account"], "acct-b-200", "{his}");
+
+    // An operator sees who is connected where. No answer and no record holds a token or the client secret.
+    let rows = connection_rows(&g).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|r| r["owner"] == "user:alice" && r["made_by"] == "user:alice" && r["account"] == "acct-a-100" && r["renews"] == true),
+        "{rows:?}"
+    );
+    let created = records_of(&g, "connection.create").await;
+    assert_eq!(created.len(), 2, "{created:?}");
+    assert_eq!(created[0]["detail"]["owner"], "user:bob");
+    let everything = format!("{mine}{his}{rows:?}{}", serde_json::to_string(&g.audit("limit=200").await).unwrap());
+    for secret in l.tokens().iter().map(String::as_str).chain([SECRET, alice.as_str()]) {
+        assert!(!everything.contains(secret), "an answer or a record holds {secret}");
+    }
+}
+
+#[tokio::test]
+async fn the_tokens_are_stored_sealed() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({})).await;
+    connected(&g, &c, &l, "alice", "a-100").await;
+    g.call(&c.caller(&g, "alice"), "ledger_balance", json!({})).await;
+    flush(&g.app).await;
+    sqlx::any::install_default_drivers();
+    let pool = sqlx::AnyPool::connect(&g.db).await.unwrap();
+    let mut all = String::new();
+    for table in ["connections", "audit", "secrets", "sessions", "services"] {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM {table}"))).fetch_all(&pool).await.unwrap();
+        for row in rows {
+            use sqlx::{Column, Row};
+            for col in row.columns() {
+                if let Ok(Some(t)) = row.try_get::<Option<String>, _>(col.ordinal()) {
+                    all.push_str(&t);
+                    all.push('\n');
+                }
+            }
+        }
+    }
+    assert!(all.contains("user:") && all.contains("ledger"), "the tables were read");
+    let tokens = l.tokens();
+    assert!(tokens.len() >= 2, "an access token and a refresh token were issued");
+    for secret in tokens.iter().map(String::as_str).chain([SECRET, "made-by-ledger"]) {
+        assert!(!all.contains(secret), "the database holds {secret} in clear");
+    }
+}
+
+#[tokio::test]
+async fn an_address_made_for_one_person_connects_nothing_for_another() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({})).await;
+    let alice = c.caller(&g, "alice");
+    let r = g.call(&alice, "ledger_balance", json!({})).await;
+    let for_alice = r["structuredContent"]["url"].as_str().unwrap().rsplit_once("for=").unwrap().1.to_string();
+
+    // Bob is sent alice's address and opens it, signed in as himself. Nothing is connected, for either of them.
+    let mut b = Browser::at(&g.url);
+    b.sign_in(&g, &c, "bob").await;
+    let refused = b.go_to_ledger(&g, &l, json!({ "service": "ledger", "for": for_alice }), "b-200").await.expect_err("refused");
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert!(refused.body["error"].as_str().unwrap().contains("another person's call"), "{}", refused.body);
+    assert!(l.knows.lock().unwrap().asked.is_empty(), "the browser was sent to the API's authorization server");
+    assert!(connection_rows(&g).await.is_empty());
+    assert!(needs_connection(&g.call(&alice, "ledger_balance", json!({})).await));
+    let refusals = records_of(&g, "connection.refuse").await;
+    assert_eq!(
+        (refusals.len(), refusals[0]["actor"].as_str(), refusals[0]["outcome"].as_str()),
+        (1, Some("user:bob"), Some("denied")),
+        "{refusals:?}"
+    );
+
+    // Bob begins a connection of his own, and the answer comes back in a browser where alice is signed in:
+    // the note of what was asked is bob's, the session is hers. Nothing is connected for her.
+    let back = b.go_to_ledger(&g, &l, json!({ "service": "ledger" }), "b-200").await.ok().expect("bob's own connection begins");
+    let mut a = Browser::at(&g.url);
+    a.sign_in(&g, &c, "alice").await;
+    a.cookies.insert(PENDING.into(), b.cookies[PENDING].clone());
+    let end = a.get(&g, &back).await;
+    assert_eq!((end.status, end.location.as_str()), (303, "/#/connections?service=ledger&result=other-person"));
+    assert!(connection_rows(&g).await.is_empty());
+    assert!(l.forms("authorization_code").is_empty(), "the code was exchanged for the wrong person");
+    // And in a browser that started nothing, the answer is nobody's.
+    let mut other = Browser::at(&g.url);
+    other.sign_in(&g, &c, "alice").await;
+    let end = other.get(&g, &back).await;
+    assert_eq!(end.location, "/#/connections?service=ledger&result=expired");
+    // Signed out, with the note: nothing either.
+    let mut nobody = Browser::at(&g.url);
+    nobody.cookies.insert(PENDING.into(), b.cookies[PENDING].clone());
+    let end = nobody.get(&g, &back).await;
+    assert_eq!(end.location, "/#/connections?service=ledger&result=signed-out");
+    assert!(connection_rows(&g).await.is_empty());
+
+    // With her own address alice connects, and bob in his own browser finishes what he began.
+    let done = a.go_to_ledger(&g, &l, json!({ "service": "ledger", "for": for_alice }), "a-100").await.ok().expect("her own address");
+    assert_eq!(a.get(&g, &done).await.location, "/#/connections?service=ledger&result=connected");
+    assert_eq!(b.get(&g, &back).await.location, "/#/connections?service=ledger&result=connected");
+    assert_eq!(g.call(&alice, "ledger_balance", json!({})).await["structuredContent"]["account"], "a-100");
+    assert_eq!(g.call(&c.caller(&g, "bob"), "ledger_balance", json!({})).await["structuredContent"]["account"], "b-200");
+}
+
+#[tokio::test]
+async fn state_pkce_issuer_and_redirect_are_each_checked() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _) = ready(&g, &l, json!({})).await;
+    // A second service that connects accounts at the same API, to send an answer to the wrong address.
+    let other = json!({ "slug": "books", "name": "Books", "spec": spec().to_string(), "base_url": l.api });
+    let v = g.api("POST", "/services", other).await.ok();
+    g.api("PUT", &format!("/services/{}/credential", v["id"].as_str().unwrap()), json!({ "identity": connects(&l), "secret": SECRET }))
+        .await
+        .ok();
+    let mut a = Browser::at(&g.url);
+    a.sign_in(&g, &c, "alice").await;
+    let nothing = |what: &'static str| {
+        let (g, l) = (&g, &l);
+        async move {
+            assert!(connection_rows(g).await.is_empty(), "{what}: an account was connected");
+            assert!(l.knows.lock().unwrap().access.is_empty(), "{what}: the API's authorization server gave out a token");
+        }
+    };
+
+    // State: an answer that carries another state than this browser was given.
+    let back = a.go_to_ledger(&g, &l, json!({ "service": "ledger" }), "a-100").await.ok().unwrap();
+    let query: HashMap<String, String> = url::Url::parse(&format!("{}{back}", g.url)).unwrap().query_pairs().into_owned().collect();
+    let forged = back.replace(&query["state"], "a-state-that-somebody-else-made-up-0123456789abc");
+    let end = a.get(&g, &forged).await;
+    assert_eq!(end.location, "/#/connections?service=ledger&result=refused");
+    assert!(l.forms("authorization_code").is_empty(), "a code was sent to the token address without the right state");
+    nothing("state").await;
+
+    // PKCE: a code that was given to another browser's question is of no use here, because the
+    // gateway proves with its verifier that it asked the question the code answers.
+    let mut thief = Browser::at(&g.url);
+    thief.sign_in(&g, &c, "mallory").await;
+    let theirs = thief.go_to_ledger(&g, &l, json!({ "service": "ledger" }), "m-666").await.ok().unwrap();
+    let their_code =
+        url::Url::parse(&format!("{}{theirs}", g.url)).unwrap().query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+    let back = a.go_to_ledger(&g, &l, json!({ "service": "ledger" }), "a-100").await.ok().unwrap();
+    let query: HashMap<String, String> = url::Url::parse(&format!("{}{back}", g.url)).unwrap().query_pairs().into_owned().collect();
+    let injected = back.replace(&query["code"], &their_code);
+    let end = a.get(&g, &injected).await;
+    assert_eq!(end.location, "/#/connections?service=ledger&result=refused");
+    let sent = l.forms("authorization_code");
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0]["code_verifier"].len() >= 43, "the gateway sent its verifier");
+    nothing("PKCE").await;
+
+    // Issuer: the answer names another authorization server than the service's settings do.
+    l.set(|k| k.says_iss = Some("https://somebody-else.example".into()));
+    let back = a.go_to_ledger(&g, &l, json!({ "service": "ledger" }), "a-100").await.ok().unwrap();
+    let end = a.get(&g, &back).await;
+    assert_eq!(end.location, "/#/connections?service=ledger&result=issuer");
+    assert_eq!(l.forms("authorization_code").len(), 1, "a code from another issuer was sent to the token address");
+    nothing("issuer").await;
+    l.set(|k| k.says_iss = None);
+
+    // Redirect: an answer to a question about one service that arrives at the address of another.
+    let back = a.go_to_ledger(&g, &l, json!({ "service": "ledger" }), "a-100").await.ok().unwrap();
+    let end = a.get(&g, &back.replace("/callback/ledger", "/callback/books")).await;
+    assert_eq!(end.location, "/#/connections?service=books&result=refused");
+    assert_eq!(l.forms("authorization_code").len(), 1);
+    nothing("redirect").await;
+
+    // The person says no at the API.
+    l.set(|k| k.declines = true);
+    let back = a.go_to_ledger(&g, &l, json!({ "service": "ledger" }), "a-100").await.ok().unwrap();
+    assert_eq!(a.get(&g, &back).await.location, "/#/connections?service=ledger&result=declined");
+    l.set(|k| k.declines = false);
+    nothing("declined").await;
+
+    // The settings change while the person is at the API: the answer to the old question is not taken.
+    let back = a.go_to_ledger(&g, &l, json!({ "service": "ledger" }), "a-100").await.ok().unwrap();
+    let mut changed = connects(&l);
+    changed["scope"] = "ledger.read".into();
+    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": changed, "secret": SECRET })).await.ok();
+    assert_eq!(a.get(&g, &back).await.location, "/#/connections?service=ledger&result=changed");
+    nothing("changed settings").await;
+
+    // An answer is good once.
+    let back = a.go_to_ledger(&g, &l, json!({ "service": "ledger" }), "a-100").await.ok().unwrap();
+    assert_eq!(a.get(&g, &back).await.location, "/#/connections?service=ledger&result=connected");
+    assert_eq!(a.get(&g, &back).await.location, "/#/connections?service=ledger&result=expired");
+    assert_eq!(connection_rows(&g).await.len(), 1);
+
+    // Each refusal after the person was known is on record under their name, with no code and no state in it.
+    let refusals = records_of(&g, "connection.refuse").await;
+    assert!(refusals.len() >= 5, "{refusals:?}");
+    assert!(refusals.iter().all(|r| r["actor"] == "user:alice" && r["outcome"] == "denied"), "{refusals:?}");
+    let words = serde_json::to_string(&refusals).unwrap();
+    assert!(!words.contains(&their_code) && !words.contains(&query["state"]), "{words}");
+}
+
+#[tokio::test]
+async fn ending_one_connection_leaves_the_others_and_holds_on_every_replica() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({})).await;
+    let (_two, second) = g.second(&["--oidc-issuers", &c.url, "--oidc-client-id", CONSOLE, "--oidc-client-secret", CONSOLE_SECRET]).await;
+    let mut a = connected(&g, &c, &l, "alice", "a-100").await;
+    let mut b = connected(&g, &c, &l, "bob", "b-200").await;
+    let (alice, bob) = (c.caller(&g, "alice"), c.caller(&g, "bob"));
+    let at = |base: &'static str, token: String| {
+        let (g, second) = (&g, &second);
+        async move {
+            let base = if base == "two" { second.as_str() } else { g.url.as_str() };
+            g.rpc_to(base, &token, "tools/call", json!({ "name": "ledger_balance", "arguments": {} })).await.ok()["result"].clone()
+        }
+    };
+    assert_eq!(at("two", alice.clone()).await["structuredContent"]["account"], "a-100");
+    assert_eq!(at("two", bob.clone()).await["structuredContent"]["account"], "b-200");
+    let tokens_of_alice: Vec<String> = {
+        let k = l.knows.lock().unwrap();
+        k.access.iter().chain(k.refresh.iter()).filter(|(_, acct)| *acct == "a-100").map(|(t, _)| t.clone()).collect()
+    };
+    assert_eq!(tokens_of_alice.len(), 2);
+
+    // Nobody ends another person's connection from "My connections": bob's request ends his own or nothing.
+    let mut nobody = Browser::at(&g.url);
+    nobody.sign_in(&g, &c, "carol").await;
+    let r = nobody.change(&g, "POST", "/api/connections/end", json!({ "service": "ledger" })).await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    // And a request that did not come from the console ends nothing.
+    let r = a.ask(&g, "POST", "/api/connections/end", json!({ "service": "ledger" }), &[]).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(connection_rows(&g).await.len(), 2);
+
+    // Alice ends hers on one replica. The other has it within two seconds, and bob's goes on working on both.
+    let began = std::time::Instant::now();
+    let r = a.change(&g, "POST", "/api/connections/end", json!({ "service": "ledger" })).await;
+    assert_eq!((r.status, r.body["ended"].as_bool()), (200, Some(true)), "{}", r.body);
+    let gone = at("two", alice.clone()).await;
+    assert!(needs_connection(&gone), "{gone}");
+    assert!(began.elapsed() < std::time::Duration::from_secs(2));
+    assert!(needs_connection(&at("one", alice.clone()).await));
+    assert_eq!(at("one", bob.clone()).await["structuredContent"]["account"], "b-200");
+    assert_eq!(at("two", bob.clone()).await["structuredContent"]["account"], "b-200");
+
+    // Her tokens were handed back to the API's authorization server, and his were not.
+    let revoked = l.revoked();
+    assert_eq!(revoked.len(), 2, "{revoked:?}");
+    assert!(tokens_of_alice.iter().all(|t| revoked.contains(t)), "{revoked:?}");
+    assert!(revoked[0].starts_with("lr-"), "the refresh token goes first: {revoked:?}");
+    let ended = records_of(&g, "connection.end").await;
+    assert_eq!(
+        (ended.len(), ended[0]["actor"].as_str(), ended[0]["detail"]["owner"].as_str()),
+        (1, Some("user:alice"), Some("user:alice")),
+        "{ended:?}"
+    );
+    assert_eq!(ended[0]["detail"]["reason"], "the person ended it");
+    let handed = records_of(&g, "connection.revoke").await;
+    assert_eq!((handed.len(), handed[0]["outcome"].as_str()), (1, Some("ok")), "{handed:?}");
+    // A person without a role is shown the services where an account of theirs is connected, and
+    // the one that an address names: not a list of what the company runs.
+    assert_eq!(a.get(&g, "/api/connections/mine").await.body["services"], json!([]));
+    let named = a.get(&g, "/api/connections/mine?service=ledger").await.body;
+    assert_eq!(
+        (named["services"][0]["service"].as_str(), named["services"][0]["connected"].as_bool()),
+        (Some("ledger"), Some(false)),
+        "{named}"
+    );
+    assert_eq!(a.get(&g, "/api/connections/mine?service=nothing-here").await.body["services"], json!([]));
+
+    // An administrator ends bob's. A person without a role cannot, and an approver cannot.
+    let id = connection_rows(&g).await[0]["id"].as_str().unwrap().to_string();
+    let r = b.change(&g, "POST", &format!("/api/connections/{id}/end"), Value::Null).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    let approver = g.operator("dana", &["approver"]).await;
+    assert_eq!(g.api_as(&approver, "POST", &format!("/connections/{id}/end"), Value::Null).await.status, 403);
+    assert_eq!(g.api("POST", &format!("/connections/{id}/end"), Value::Null).await.ok()["ended"], true);
+    assert!(needs_connection(&at("two", bob).await));
+    assert_eq!(l.revoked().len(), 4);
+    assert!(connection_rows(&g).await.is_empty());
+    let ended = records_of(&g, "connection.end").await;
+    assert_eq!(
+        (ended[0]["actor"].as_str(), ended[0]["detail"]["reason"].as_str()),
+        (Some("operator:bootstrap"), Some("an administrator ended it")),
+        "{ended:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_token_is_renewed_and_a_refused_renewal_ends_the_connection() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({})).await;
+    // Tokens that are due for renewal as soon as they are issued.
+    l.set(|k| k.lasts = 20);
+    connected(&g, &c, &l, "alice", "a-100").await;
+    connected(&g, &c, &l, "bob", "b-200").await;
+    let (alice, bob) = (c.caller(&g, "alice"), c.caller(&g, "bob"));
+    let balance = |token: String| {
+        let g = &g;
+        async move { g.call(&token, "ledger_balance", json!({})).await }
+    };
+
+    // Each call renews first, with the refresh token that the last answer brought.
+    assert_eq!(balance(alice.clone()).await["structuredContent"]["account"], "a-100");
+    assert_eq!(balance(alice.clone()).await["structuredContent"]["account"], "a-100");
+    let renewals = l.forms("refresh_token");
+    assert_eq!(renewals.len(), 2);
+    assert_ne!(renewals[0]["refresh_token"], renewals[1]["refresh_token"], "the second renewal used the new refresh token");
+    assert!(renewals.iter().all(|f| f["refresh_token"].starts_with("lr-a-100")), "{renewals:?}");
+
+    // The authorization server is down: the call says so, and the connection stays.
+    l.set(|k| k.answer = Some((503, json!({ "error": "temporarily_unavailable" }))));
+    let r = balance(alice.clone()).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text(&r).contains("could not be asked"), "{r}");
+    // It refuses the gateway itself: that is for an operator, and the connection stays.
+    l.set(|k| k.answer = Some((401, json!({ "error": "invalid_client" }))));
+    let r = balance(alice.clone()).await;
+    assert!(text(&r).contains("not set up correctly") && text(&r).contains("invalid_client"), "{r}");
+    // It answers with a redirect: not followed.
+    l.set(|k| k.answer = Some((307, json!({}))));
+    let r = balance(alice.clone()).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(l.knows.lock().unwrap().elsewhere, 0, "a redirect from the token address was followed");
+    assert_eq!(connection_rows(&g).await.len(), 2);
+    let outcomes: Vec<String> = g.audit("kind=call&limit=3").await.iter().map(|r| r["outcome"].as_str().unwrap().to_string()).collect();
+    assert_eq!(outcomes, ["misconfigured", "misconfigured", "identity_unavailable"]);
+    l.set(|k| k.answer = None);
+    assert_eq!(balance(alice.clone()).await["structuredContent"]["account"], "a-100");
+
+    // The person took the access back at the API: the renewal is refused, the connection ends, and
+    // the call says where to connect again. It is no error of the API's.
+    let before = l.calls().len();
+    l.set(|k| k.refresh.retain(|_, account| account != "a-100"));
+    let r = balance(alice.clone()).await;
+    assert!(needs_connection(&r), "{r}");
+    assert_eq!(l.calls().len(), before, "a call reached the API with a token that could not be renewed");
+    let rows = connection_rows(&g).await;
+    assert_eq!((rows.len(), rows[0]["owner"].as_str()), (1, Some("user:bob")), "{rows:?}");
+    let ended = records_of(&g, "connection.end").await;
+    assert_eq!(
+        (ended[0]["actor"].as_str(), ended[0]["detail"]["reason"].as_str()),
+        (Some("gateway"), Some("the API's authorization server refused to renew it")),
+        "{ended:?}"
+    );
+    assert!(needs_connection(&balance(alice.clone()).await));
+    assert_eq!(balance(bob.clone()).await["structuredContent"]["account"], "b-200");
+
+    // A token that the API stops taking before its time is renewed at the next call.
+    l.set(|k| k.lasts = 3600);
+    connected(&g, &c, &l, "alice", "a-100").await;
+    assert_eq!(balance(alice.clone()).await["structuredContent"]["account"], "a-100");
+    let renewals = l.forms("refresh_token").len();
+    l.set(|k| k.access.retain(|_, account| account != "a-100"));
+    let r = balance(alice.clone()).await;
+    assert_eq!(r["isError"], true, "the API's refusal is passed on: {r}");
+    assert_eq!(balance(alice.clone()).await["structuredContent"]["account"], "a-100");
+    assert_eq!(l.forms("refresh_token").len(), renewals + 1);
+
+    // Without a refresh token there is nothing to renew with: when the token is over, so is the connection.
+    l.set(|k| (k.no_refresh, k.lasts) = (true, 20));
+    connected(&g, &c, &l, "carol", "c-300").await;
+    let r = balance(c.caller(&g, "carol")).await;
+    assert!(needs_connection(&r), "{r}");
+    let ended = records_of(&g, "connection.end").await;
+    assert!(ended[0]["detail"]["reason"].as_str().unwrap().contains("gave nothing to renew it with"), "{ended:?}");
+}
+
+#[tokio::test]
+async fn an_agents_key_uses_only_an_account_connected_for_the_agent() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    let (_, key, agent) = ready(&g, &l, json!({})).await;
+    c.groups("erin", &["kronborg-admin"]);
+    c.groups("paul", &["kronborg-publisher"]);
+
+    // The agent's key has no person behind it, and nothing is connected for the agent: refused, with why.
+    let r = g.call(&key, "ledger_balance", json!({})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text(&r).contains("no account is connected for this agent") && text(&r).contains("administrator"), "{r}");
+    // Also from a client that could open an address: an agent is never asked to connect.
+    let r = call_with_url(&g, &key, "ledger_balance", json!({})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    // The administrator's own account is connected. The agent does not use it.
+    let mut erin = connected(&g, &c, &l, "erin", "e-500").await;
+    let r = g.call(&key, "ledger_balance", json!({})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(g.audit("kind=call&limit=1").await[0]["outcome"], "no_person");
+    assert!(l.calls().is_empty());
+
+    // Only an administrator connects an account for an agent.
+    let mut alice = Browser::at(&g.url);
+    alice.sign_in(&g, &c, "alice").await;
+    let r = alice.go_to_ledger(&g, &l, json!({ "service": "ledger", "agent": agent }), "x-1").await.expect_err("refused");
+    assert_eq!(r.status, 403, "{}", r.body);
+    let mut paul = Browser::at(&g.url);
+    paul.sign_in(&g, &c, "paul").await;
+    let r = paul.go_to_ledger(&g, &l, json!({ "service": "ledger", "agent": agent }), "x-1").await.expect_err("refused");
+    assert_eq!(r.status, 403, "{}", r.body);
+
+    let back = erin
+        .go_to_ledger(&g, &l, json!({ "service": "ledger", "agent": "bot" }), "svc-bot")
+        .await
+        .ok()
+        .expect("an administrator begins it");
+    let end = erin.get(&g, &back).await;
+    assert_eq!(end.location, "/#/agents/bot?service=ledger&result=connected");
+    let r = g.call(&key, "ledger_balance", json!({})).await;
+    assert_eq!(r["structuredContent"]["account"], "svc-bot", "{r}");
+    assert_eq!(g.call(&c.caller(&g, "erin"), "ledger_balance", json!({})).await["structuredContent"]["account"], "e-500");
+    let call = &g.audit("kind=call&limit=2").await[1];
+    assert_eq!(
+        call["detail"]["identity"],
+        json!({ "mode": "user_connection", "agent": true, "upstream_subject": "acct-svc-bot" }),
+        "{call}"
+    );
+
+    // The connection is kept under the agent and says who made it.
+    let rows = connection_rows(&g).await;
+    let of_agent = rows.iter().find(|r| r["owner"] == "consumer:bot").expect("the agent's connection");
+    assert_eq!(
+        (of_agent["made_by"].as_str(), of_agent["agent"].as_str(), of_agent["account"].as_str()),
+        (Some("user:erin"), Some(agent.as_str()), Some("acct-svc-bot"))
+    );
+    let created = records_of(&g, "connection.create").await;
+    assert_eq!((created[0]["actor"].as_str(), created[0]["detail"]["owner"].as_str()), (Some("user:erin"), Some("consumer:bot")));
+    let page = g.api("GET", &format!("/agents/{agent}"), Value::Null).await.ok();
+    assert_eq!(page["connections"][0]["service"], "ledger", "{page}");
+    assert_eq!(page["connections"][0]["made_by"], "user:erin", "{page}");
+    // It is not among erin's own.
+    let mine = erin.get(&g, "/api/connections/mine").await.body;
+    assert_eq!(mine["services"].as_array().unwrap().len(), 1);
+    assert_eq!(mine["services"][0]["account"], "acct-e-500");
+
+    // When it ends, the agent is refused again.
+    let id = of_agent["id"].as_str().unwrap();
+    g.api("POST", &format!("/connections/{id}/end"), Value::Null).await.ok();
+    let r = g.call(&key, "ledger_balance", json!({})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(g.call(&c.caller(&g, "erin"), "ledger_balance", json!({})).await["structuredContent"]["account"], "e-500");
+}
+
+#[tokio::test]
+async fn an_undo_goes_out_with_the_callers_account() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({ "keep_for_undo": true, "confirm_at": null })).await;
+    c.groups("dana", &["kronborg-approver"]);
+    let alice = c.caller(&g, "alice");
+    connected(&g, &c, &l, "alice", "a-100").await;
+    // The approver has an account of her own connected. It is never the one an undo goes out with.
+    let mut dana = connected(&g, &c, &l, "dana", "d-400").await;
+
+    let r = g.call(&alice, "ledger_archiveEntry", json!({ "id": "7" })).await;
+    assert_eq!(r["structuredContent"]["account"], "a-100", "{r}");
+    let calls = g.audit("kind=call&limit=5").await;
+    let id = calls[0]["detail"]["undo"]["id"].as_str().expect("the call is kept for undo").to_string();
+    let page = dana.get(&g, &format!("/api/undo/{id}")).await.body;
+    assert_eq!((page["offered"].as_bool(), page["undo"]["as_caller"].as_bool()), (Some(true), Some(true)), "{page}");
+
+    let r = dana.change(&g, "POST", &format!("/api/undo/{id}/run"), json!({ "digest": page["digest"] })).await;
+    assert_eq!((r.status, r.body["outcome"].as_str()), (200, Some("ok")), "{}", r.body);
+    assert_eq!(
+        l.calls().last().unwrap(),
+        &("POST /entries/7/restore".to_string(), "a-100".to_string()),
+        "the undo went out with the caller's account"
+    );
+    // The record names the operator who did it and the caller it was done as.
+    let start = &records_of(&g, "undo.start").await[0];
+    assert_eq!((start["actor"].as_str(), start["detail"]["acting_as"].as_str()), (Some("user:dana"), Some("user:alice")), "{start}");
+    let end = &records_of(&g, "undo.end").await[0];
+    assert_eq!(end["detail"]["identity"], json!({ "mode": "user_connection", "upstream_subject": "acct-a-100" }), "{end}");
+
+    // A second call, and then the caller's account is no longer connected: the page says so, and nothing is sent.
+    g.call(&alice, "ledger_archiveEntry", json!({ "id": "8" })).await;
+    let id = g.audit("kind=call&limit=1").await[0]["detail"]["undo"]["id"].as_str().unwrap().to_string();
+    let offered = dana.get(&g, &format!("/api/undo/{id}")).await.body;
+    assert_eq!(offered["offered"], true, "{offered}");
+    let rows = connection_rows(&g).await;
+    let hers = rows.iter().find(|r| r["owner"] == "user:alice").unwrap()["id"].as_str().unwrap().to_string();
+    g.api("POST", &format!("/connections/{hers}/end"), Value::Null).await.ok();
+    let before = l.calls().len();
+    let page = dana.get(&g, &format!("/api/undo/{id}")).await.body;
+    assert_eq!(page["offered"], false, "{page}");
+    assert!(page["why_not"].as_str().unwrap().contains("not connected any more"), "{page}");
+    let r = dana.change(&g, "POST", &format!("/api/undo/{id}/run"), json!({ "digest": offered["digest"] })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(l.calls().len(), before, "an undo reached the API without the caller's account");
+    assert!(l.calls().iter().all(|(_, account)| account != "d-400"), "the approver's own account was used: {:?}", l.calls());
+}
+
+#[tokio::test]
+async fn a_held_call_runs_with_the_account_as_it_is_when_it_runs() {
+    async fn waiting(g: &Gateway, ann: &str) -> Vec<Value> {
+        g.api_as(ann, "GET", "/approvals", Value::Null).await.ok()["waiting"].as_array().unwrap().clone()
+    }
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    // Changes wait for an approver.
+    let held = json!({ "confirm_by": "inbox", "confirm_at": "write", "approval_wait_seconds": 0, "access": [{ "subject": "authenticated", "max_risk": "destructive" }] });
+    ready(&g, &l, held).await;
+    let ann = g.operator("ann", &["approver"]).await;
+    let alice = c.caller(&g, "alice");
+
+    // Nobody is asked to approve a call that has no account to go out with.
+    let r = g.call(&alice, "ledger_archiveEntry", json!({ "id": "7" })).await;
+    assert!(needs_connection(&r), "{r}");
+    assert!(waiting(&g, &ann).await.is_empty(), "an approver was asked about a call that cannot go out");
+
+    connected(&g, &c, &l, "alice", "a-100").await;
+    let r = g.call(&alice, "ledger_archiveEntry", json!({ "id": "7" })).await;
+    assert_eq!((r["structuredContent"]["status"].as_str(), r["isError"].as_bool()), (Some("waiting_for_approval"), Some(false)), "{r}");
+    let request = r["structuredContent"]["approval_id"].as_str().expect("a request").to_string();
+    assert_eq!(waiting(&g, &ann).await.len(), 1);
+    // The account is ended while the call waits. The approval comes, and the call still has nothing to go out with.
+    let row = connection_rows(&g).await[0]["id"].as_str().unwrap().to_string();
+    g.api("POST", &format!("/connections/{row}/end"), Value::Null).await.ok();
+    g.api_as(&ann, "POST", &format!("/approvals/{request}/approve"), json!({ "note": "" })).await.ok();
+    let r = g.call(&alice, "ledger_archiveEntry", json!({ "id": "7" })).await;
+    assert!(needs_connection(&r), "{r}");
+    assert!(l.calls().is_empty(), "{:?}", l.calls());
+    // Connected again, the approved call runs, once, with the account as it is now.
+    connected(&g, &c, &l, "alice", "a-101").await;
+    let r = g.call(&alice, "ledger_archiveEntry", json!({ "id": "7" })).await;
+    assert_eq!(r["structuredContent"]["account"], "a-101", "{r}");
+    assert_eq!(l.calls(), vec![("POST /entries/7/archive".to_string(), "a-101".to_string())]);
+    let r = g.call(&alice, "ledger_archiveEntry", json!({ "id": "7" })).await;
+    assert_eq!(r["structuredContent"]["status"], "waiting_for_approval", "the approval was for one call: {r}");
+    let ran = &g.audit("kind=call&outcome=ok").await[0];
+    assert_eq!(ran["detail"]["approval"]["id"], request, "{ran}");
+    assert_eq!(ran["detail"]["identity"]["upstream_subject"], "acct-a-101", "{ran}");
+}
+
+#[tokio::test]
+async fn under_load_on_two_replicas_nobody_uses_anothers_account() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    ready(&g, &l, json!({ "rate_per_minute": 100000 })).await;
+    let (_two, second) = g.second(&["--oidc-issuers", &c.url, "--oidc-client-id", CONSOLE, "--oidc-client-secret", CONSOLE_SECRET]).await;
+    // Tokens that are always due, so that every call renews, on two replicas at once, at a server
+    // that takes each refresh token only once.
+    l.set(|k| k.lasts = 20);
+    connected(&g, &c, &l, "alice", "a-100").await;
+    connected(&g, &c, &l, "bob", "b-200").await;
+    let people = [("alice", "a-100", c.caller(&g, "alice")), ("bob", "b-200", c.caller(&g, "bob"))];
+    let mut work = vec![];
+    for n in 0..80 {
+        let (_, account, token) = people[n % 2].clone();
+        let base = if (n / 2) % 2 == 0 { g.url.clone() } else { second.clone() };
+        let g = &g;
+        work.push(async move {
+            let r =
+                g.rpc_to(&base, &token, "tools/call", json!({ "name": "ledger_balance", "arguments": {} })).await.ok()["result"].clone();
+            (account, r)
+        });
+    }
+    let done = futures_util::future::join_all(work).await;
+    for (account, r) in &done {
+        assert_eq!(r["structuredContent"]["account"], *account, "{r}");
+    }
+    assert_eq!(l.calls().len(), 80);
+    // No renewal was refused: two replicas never sent the same refresh token.
+    assert_eq!(connection_rows(&g).await.len(), 2);
+    assert!(records_of(&g, "connection.end").await.is_empty());
+}
+
+#[tokio::test]
+async fn the_setting_is_checked() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &["--egress-allow", "127.0.0.0/8", "--two-person-review"]).await;
+    let new = json!({ "slug": "ledger", "name": "Ledger", "spec": spec().to_string(), "base_url": l.api });
+    let v = g.api("POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    let put = format!("/services/{svc}/credential");
+    let with = |change: Value| {
+        let mut i = connects(&l);
+        for (k, v) in change.as_object().unwrap() {
+            i[k] = v.clone();
+        }
+        json!({ "identity": i, "secret": SECRET })
+    };
+    for (what, change, words) in [
+        (
+            "an authorization address that is not encrypted, at a public host",
+            json!({ "authorization_url": "http://login.example.com/authorize" }),
+            "Authorization URL",
+        ),
+        ("an authorization address that is no address", json!({ "authorization_url": "login" }), "Authorization URL"),
+        ("an authorization address with a fragment", json!({ "authorization_url": "https://login.example.com/authorize#x" }), "fragment"),
+        (
+            "an authorization address at the metadata service",
+            json!({ "authorization_url": "http://169.254.169.254/authorize" }),
+            "Authorization URL",
+        ),
+        ("a token address that is not encrypted, at a public host", json!({ "token_url": "http://login.example.com/token" }), "Token URL"),
+        ("a token address at the metadata service", json!({ "token_url": "https://169.254.169.254/token" }), "Token URL"),
+        ("no token address", json!({ "token_url": "" }), "token URL"),
+        (
+            "a revocation address that is not encrypted, at a public host",
+            json!({ "revocation_url": "http://login.example.com/revoke" }),
+            "Revocation URL",
+        ),
+        ("no client ID", json!({ "client_id": " " }), "client ID"),
+        ("a client without a secret", json!({ "client_auth": "none" }), "client_auth"),
+        ("a setting that nobody knows", json!({ "resource": "x" }), ""),
+    ] {
+        let r = g.api("PUT", &put, with(change)).await;
+        assert!((400..500).contains(&r.status) && r.body.to_string().contains(words), "{what}: {} {}", r.status, r.body);
+    }
+    let r = g.api("PUT", &put, json!({ "identity": connects(&l), "secret": "" })).await;
+    assert_eq!(r.status, 400, "no client secret: {}", r.body);
+    let r = g.api("PUT", &put, json!({ "identity": connects(&l), "secret": SECRET, "auth": { "type": "bearer" } })).await;
+    assert_eq!(r.status, 400, "a shared credential beside it: {}", r.body);
+    assert!(g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok()["identity"].is_null(), "a refused setting was stored");
+
+    // Stored, it is what a reviewer reads and what an approval is bound to.
+    g.api("PUT", &put, with(json!({ "issuer": "https://ledger.example" }))).await.ok();
+    let seen = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+    let shown = &seen["credential"]["identity"];
+    assert_eq!(
+        (shown["mode"].as_str(), shown["client_id"].as_str(), shown["issuer"].as_str()),
+        (Some("user_connection"), Some(CLIENT), Some("https://ledger.example")),
+        "{seen}"
+    );
+    assert_eq!(shown["authorization_url"], format!("{}/authorize", l.auth));
+    assert!(!seen.to_string().contains(SECRET));
+    // Whoever set it is an author and cannot approve it. A second person can, and an approval that
+    // was read before a change to the setting no longer holds.
+    assert_eq!(g.approve(&rev).await.status, 403);
+    let reviewer = g.operator("rita", &["reviewer"]).await;
+    let old = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok()["content_hash"].clone();
+    g.api("PUT", &put, with(json!({ "scope": "ledger.read" }))).await.ok();
+    let r = g.api_as(&reviewer, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": old })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    let now = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok()["content_hash"].clone();
+    g.api_as(&reviewer, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": now })).await.ok();
+    // Live: a publisher can no longer change it, an administrator can.
+    let publisher = g.operator("pia", &["publisher"]).await;
+    let r = g.api_as(&publisher, "PUT", &put, with(json!({ "scope": "ledger.read ledger.write" }))).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+
+    // People who connected under settings that are replaced connect again: their tokens were given for other access.
+    let server = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "confirm_by": "client",
+                         "access": [{ "subject": "authenticated", "max_risk": "destructive", "skip_confirmation": true }] });
+    g.api("POST", "/servers", server).await.ok();
+    connected(&g, &c, &l, "alice", "a-100").await;
+    let alice = c.caller(&g, "alice");
+    assert_eq!(g.call(&alice, "ledger_balance", json!({})).await["structuredContent"]["account"], "a-100");
+    // The client secret alone is replaced: the connection goes on.
+    g.api("PUT", &put, with(json!({ "scope": "ledger.read" }))).await.ok();
+    assert_eq!(connection_rows(&g).await.len(), 1);
+    g.api("PUT", &put, with(json!({ "scope": "ledger.read ledger.write" }))).await.ok();
+    assert!(connection_rows(&g).await.is_empty());
+    let ended = records_of(&g, "connection.end").await;
+    assert_eq!(
+        (ended[0]["actor"].as_str(), ended[0]["detail"]["reason"].as_str()),
+        (Some("operator:bootstrap"), Some("the way this service connects accounts was changed")),
+        "{ended:?}"
+    );
+    assert!(l.revoked().is_empty(), "tokens were handed back with settings they were not made with");
+    assert!(needs_connection(&g.call(&alice, "ledger_balance", json!({})).await));
+}
+
+#[tokio::test]
+async fn people_connect_only_where_the_console_signs_them_in() {
+    let l = ledger().await;
+    let idp = issuer().await;
+    // Callers' tokens are trusted, and the console has no sign-in through the provider.
+    let g = start_with(&["--oidc-issuers", &idp.url]).await;
+    let new = json!({ "slug": "ledger", "name": "Ledger", "spec": spec().to_string(), "base_url": l.api });
+    let svc = g.api("POST", "/services", new).await.ok()["id"].as_str().unwrap().to_string();
+    let r = g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": connects(&l), "secret": SECRET })).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.to_string().contains("sign in"), "{}", r.body);
+    // An operator who signed in with a token has no person to connect an account for.
+    let r = g.api("GET", "/connections/mine", Value::Null).await;
+    assert_eq!(r.status, 401, "{}", r.body);
+    let r = g.api("POST", "/connections/start", json!({ "service": "ledger" })).await;
+    assert_eq!(r.status, 401, "{}", r.body);
+}
+
+/// Every address of the management API with the methods it takes, read from the source, so that an
+/// address that is added later is tried without anybody adding it here.
+fn management_addresses() -> Vec<(String, String)> {
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let mut sources = vec![];
+    files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut sources);
+    // What is served beside the management API: the MCP and model addresses with their own sign-in,
+    // the sample API and the stand-in model providers.
+    let beside = ["app.rs", "demo.rs", "mock_models.rs"];
+    let mut found = vec![];
+    for path in sources.iter().filter(|p| !beside.contains(&p.file_name().unwrap().to_str().unwrap())) {
+        let source = std::fs::read_to_string(path).unwrap();
+        let source = source.split("#[cfg(test)]").next().unwrap();
+        let mut rest = source;
+        while let Some(at) = rest.find(".route(") {
+            rest = &rest[at + ".route(".len()..];
+            let Some(address) = rest.trim_start().strip_prefix('"').and_then(|r| r.split_once('"')).map(|(a, _)| a.to_string()) else {
+                continue;
+            };
+            // The handlers: up to the parenthesis that closes `.route(`.
+            let (mut depth, mut end) = (1, rest.len());
+            for (i, ch) in rest.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    end = i;
+                    break;
+                }
+            }
+            let handlers = &rest[..end];
+            for method in ["get", "post", "put", "patch", "delete"] {
+                if handlers.contains(&format!("{method}(")) {
+                    found.push((method.to_uppercase(), address.clone()));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[tokio::test]
+async fn a_person_without_a_role_reaches_their_own_connections_and_nothing_else() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &[]).await;
+    c.groups("erin", &["kronborg-admin"]);
+
+    // While no service lets people connect an account, a person without a role is not let in.
+    let mut a = Browser::at(&g.url);
+    let end = a.sign_in(&g, &c, "alice").await;
+    assert_eq!(end.location, "/?signin=no-role");
+    assert!(!a.cookies.contains_key(SESSION));
+    assert_eq!(records_of(&g, "session.refuse").await.len(), 1);
+
+    // With such a service she is, and is told who she is and nothing about the gateway.
+    let (svc, _, _) = ready(&g, &l, json!({})).await;
+    let end = a.sign_in(&g, &c, "alice").await;
+    assert_eq!((end.status, end.location.as_str()), (303, "/#/connections"));
+    let me = a.get(&g, "/api/me").await.body;
+    assert_eq!((me["label"].as_str(), me["member"].as_bool()), (Some("user:alice"), Some(true)), "{me}");
+    assert_eq!(me["roles"], json!([]));
+    let mut told: Vec<&str> = me.as_object().unwrap().keys().map(String::as_str).collect();
+    told.sort();
+    assert_eq!(told, ["console", "label", "member", "name", "roles", "through_provider", "version"], "{me}");
+    let created = records_of(&g, "session.create").await;
+    assert_eq!((created[0]["actor"].as_str(), &created[0]["detail"]["roles"]), (Some("user:alice"), &json!([])));
+
+    // Every other address of the management API refuses her, whatever the method, also with the
+    // console's header. The list is read from the source.
+    let hers: HashMap<(&str, &str), u16> = HashMap::from([
+        (("GET", "/me"), 200),
+        (("GET", "/connections/mine"), 200),
+        // Her own requests, with nothing in them that could be done.
+        (("POST", "/connections/start"), 404),
+        (("POST", "/connections/end"), 404),
+        (("GET", "/connections/callback/{slug}"), 303),
+    ]);
+    // Addresses that ask nobody who they are: signing in, and what the sign-in page shows.
+    let open: HashMap<(&str, &str), u16> = HashMap::from([
+        // The body is not a token: refused before anybody is asked who they are.
+        (("POST", "/session"), 422),
+        (("GET", "/session/options"), 200),
+        (("GET", "/session/start"), 303),
+        (("GET", "/session/callback"), 303),
+    ]);
+    let addresses = management_addresses();
+    assert!(addresses.len() > 90, "the source was read: {}", addresses.len());
+    assert!(
+        addresses.contains(&("PUT".into(), "/services/{id}/credential".into()))
+            && addresses.contains(&("GET".into(), "/connections".into()))
+    );
+    let mut tried = 0;
+    for (method, address) in &addresses {
+        // Signing out is hers too. It is tried last, below.
+        if (method.as_str(), address.as_str()) == ("DELETE", "/session") {
+            continue;
+        }
+        let path = format!("/api{}", address.replace("{id}", "x").replace("{slug}", "ledger"));
+        let body = if method == "GET" || method == "DELETE" { Value::Null } else { json!({ "service": "nothing-by-this-name" }) };
+        let r = a.change(&g, method, &path, body).await;
+        let key = (method.as_str(), address.as_str());
+        let expected = hers.get(&key).or(open.get(&key)).copied().unwrap_or(403);
+        assert_eq!(r.status, expected, "{method} {address} answered a person without a role with {} {}", r.status, r.body);
+        if expected == 403 {
+            assert_eq!(r.body["error"], "Your account has no role in this console.", "{method} {address}");
+        }
+        tried += 1;
+    }
+    assert_eq!(tried, addresses.len() - 1);
+    assert!(a.cookies.contains_key(SESSION), "the session is still hers");
+
+    // She is listed among those signed in, with no role, and an administrator can end her session.
+    let mut erin = Browser::at(&g.url);
+    erin.sign_in(&g, &c, "erin").await;
+    let sessions = erin.get(&g, "/api/sessions").await.body;
+    let row = sessions.as_array().unwrap().iter().find(|s| s["person"] == "user:alice").expect("her session is listed");
+    assert_eq!(row["roles"], json!([]), "{sessions}");
+    let r = erin.change(&g, "POST", "/api/sessions/end", json!({ "person": "user:alice" })).await;
+    assert_eq!((r.status, r.body["ended"].as_i64()), (200, Some(1)), "{}", r.body);
+    assert_eq!(a.get(&g, "/api/me").await.status, 401);
+    assert_eq!(a.get(&g, "/api/connections/mine").await.status, 401);
+
+    // Signed in again. When the last service that connects accounts stops doing so, her session
+    // ends at its next renewal, and she is not let in again.
+    a.sign_in(&g, &c, "alice").await;
+    assert_eq!(a.get(&g, "/api/connections/mine").await.status, 200);
+    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "auth": { "type": "none" } })).await.ok();
+    assert_eq!(a.get(&g, "/api/me").await.status, 200, "until the next renewal");
+    sqlx::any::install_default_drivers();
+    let pool = sqlx::AnyPool::connect(&g.db).await.unwrap();
+    sqlx::query("UPDATE sessions SET renew_at = 1").execute(&pool).await.unwrap();
+    let r = a.get(&g, "/api/me").await;
+    assert_eq!(r.status, 401, "{}", r.body);
+    let ended = records_of(&g, "session.end").await;
+    assert!(ended[0]["detail"]["reason"].as_str().unwrap().contains("no service lets people connect an account any more"), "{ended:?}");
+    // The administrator's session is renewed as before.
+    assert_eq!(erin.get(&g, "/api/me").await.status, 200);
+    let mut again = Browser::at(&g.url);
+    assert_eq!(again.sign_in(&g, &c, "alice").await.location, "/?signin=no-role");
+
+    // Signing out is hers as well.
+    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": connects(&l), "secret": SECRET })).await.ok();
+    let mut b = Browser::at(&g.url);
+    b.sign_in(&g, &c, "bob").await;
+    assert_eq!(b.change(&g, "DELETE", "/api/session", Value::Null).await.status, 200);
+    assert_eq!(b.get(&g, "/api/me").await.status, 401);
+}
