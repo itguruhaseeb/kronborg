@@ -32,7 +32,7 @@ dashmap = "6"
 futures-util = "0.3"
 hmac = "0.13"
 ipnet = "2"
-jsonschema = { version = "0.67", default-features = false }
+jsonschema = { version = "0.68", default-features = false }
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 mime_guess = "2"
 prometheus = { version = "0.14", default-features = false }
