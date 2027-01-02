@@ -624,6 +624,8 @@ export function RevisionPage({ id, me }: { id: string; me: Me }) {
           <div>
             <b>Approve exactly what is on this page</b>
             <small className="mono">{r.content_hash.slice(0, 24)}…</small>
+            {/* Beside the button, so that nobody approves past the warning without having been told of it. */}
+            {r.credential?.tokens_sent_to?.same_machine && <small className="danger">Read the warning under Credential before you approve.</small>}
           </div>
           <input placeholder="Note for the record" aria-label="Note" value={note} onChange={(e) => setNote(e.target.value)} />
           <button type="button" disabled={act.busy || !can("reviewer")} onClick={() => decide("reject")}>
