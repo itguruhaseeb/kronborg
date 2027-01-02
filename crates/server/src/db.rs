@@ -302,7 +302,7 @@ impl Db {
         if db.sqlite {
             let _ = sqlx::query("ALTER TABLE sessions ADD COLUMN name TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
         } else {
-            db.prepare(&["ALTER TABLE sessions ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''"])
+            db.prepare(&["ALTER TABLE sessions ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''", "ALTER TABLE counters ADD COLUMN IF NOT EXISTS on_purpose BIGINT NOT NULL DEFAULT 0", "ALTER TABLE counters ALTER COLUMN on_purpose DROP DEFAULT"])
                 .await
                 .context("cannot prepare the database")?;
         }
@@ -720,10 +720,11 @@ impl Db {
 
     /// Adds one to a counter shared by all replicas and returns the new value.
     pub async fn count(&self, name: &str, bucket: i64) -> anyhow::Result<i64> {
-        let row = sqlx::query(
-            "INSERT INTO counters (name, bucket, n) VALUES ($1, $2, 1) \
-             ON CONFLICT (name, bucket) DO UPDATE SET n = counters.n + 1 RETURNING n",
-        )
+        let row = sqlx::query(if self.sqlite {
+            "INSERT INTO counters (name, bucket, n) VALUES ($1, $2, 1) ON CONFLICT (name, bucket) DO UPDATE SET n = counters.n + 1 RETURNING n"
+        } else {
+            "INSERT INTO counters (name, bucket, n, on_purpose) VALUES ($1, $2, 1, 0) ON CONFLICT (name, bucket) DO UPDATE SET n = counters.n + 1 RETURNING n"
+        })
         .bind(name)
         .bind(bucket)
         .fetch_one(&self.pool)
