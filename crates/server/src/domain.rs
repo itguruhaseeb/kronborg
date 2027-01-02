@@ -84,8 +84,12 @@ pub enum PerCaller {
     /// flow with PKCE, and the gateway calls with that person's token and renews it. The stored
     /// secret is the client secret of the gateway's client at the API's authorization server.
     UserConnection {
-        /// Where the person's browser is sent to give the gateway access.
+        /// Where the person's browser is sent to give the gateway access. For an upstream MCP
+        /// server it and the other addresses may be left out when the setting is stored: the
+        /// gateway then reads them from the server. What is stored always names them.
+        #[serde(default)]
         authorization_url: String,
+        #[serde(default)]
         token_url: String,
         client_id: String,
         #[serde(default)]
@@ -100,6 +104,24 @@ pub enum PerCaller {
         /// How the gateway's client says who it is at the token endpoint.
         #[serde(default = "basic")]
         client_auth: crate::codeflow::ClientAuth,
+        /// For an upstream MCP server: its address. It is the one address that a token of a
+        /// connection is sent to, and tokens are sealed for it. Empty for an HTTP API.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        resource: String,
+        /// What the MCP server's own metadata calls it: its address, or an address above it. Every
+        /// token is asked for with it (`resource`, RFC 8707), so that the authorization server
+        /// issues one for this server and no other. Empty means the address itself.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        resource_as: String,
+        /// Where the addresses above were read: the protected resource metadata that the MCP
+        /// server names (RFC 9728). Empty where an operator wrote them. While it is set, the
+        /// gateway reads it again at every check and says when it names other addresses.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        found_at: String,
+        /// The authorization server says that it names itself in every answer (RFC 9207), so an
+        /// answer without `iss` is refused.
+        #[serde(default, skip_serializing_if = "is_false")]
+        iss_required: bool,
     },
 }
 
@@ -195,6 +217,10 @@ pub struct Watch {
     /// Who last stored or removed the credential that calls to the service carry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<CredentialChange>,
+    /// For an upstream MCP server where people sign in: set while the server's metadata names
+    /// other sign-in addresses than the ones the service is set to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignInMoved>,
     /// What a later version keeps here. A replica of this version beside one of a later version
     /// writes it back as it found it.
     #[serde(flatten)]
@@ -203,6 +229,27 @@ pub struct Watch {
 
 fn is_zero(n: &i64) -> bool {
     *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// The sign-in addresses that an MCP server's metadata names, where they differ from the ones a
+/// service is set to. Nobody new is sent to either set of addresses until a reviewer has decided.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignInMoved {
+    pub issuer: String,
+    pub authorization_url: String,
+    pub token_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revocation_url: String,
+    /// Names exactly these addresses, so that a decision is about them and no others.
+    pub mark: String,
+    pub since: String,
+    /// A reviewer decided that the addresses the service is set to stay. New sign-ins go on there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_by: Option<String>,
 }
 
 /// The last change of a service's credential.

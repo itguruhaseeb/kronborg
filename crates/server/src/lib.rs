@@ -14,6 +14,7 @@ pub mod console;
 pub mod crypto;
 pub mod db;
 pub mod demo;
+pub mod discovery;
 pub mod doctor;
 pub mod domain;
 pub mod egress;

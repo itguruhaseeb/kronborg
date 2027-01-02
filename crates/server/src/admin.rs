@@ -131,6 +131,7 @@ pub fn router() -> Router<App> {
         .route("/services/{id}/edit", post(edit_live))
         .route("/services/{id}/check", post(check_now))
         .route("/services/{id}/keep-live", post(keep_live))
+        .route("/services/{id}/keep-sign-in", post(keep_sign_in))
         .route("/revisions", get(list_revisions))
         .route("/revisions/{id}", get(get_revision).patch(patch_revision))
         .route("/revisions/{id}/approve", post(approve))
@@ -386,7 +387,13 @@ fn summary(app: &App, s: &Service, watch: &Watch, revisions: &[Revision], bound:
 /// A service as the API shows it: with who chose its source, and what a check found there.
 fn with_watch(s: &Service, watch: &Watch) -> Value {
     let mut v = serde_json::to_value(s).unwrap_or_default();
-    for (key, value) in [("source_set_by", json!(watch.chosen(s))), ("drift", json!(watch.drift)), ("kept_over", json!(watch.kept_over))] {
+    let shown = [
+        ("source_set_by", json!(watch.chosen(s))),
+        ("drift", json!(watch.drift)),
+        ("kept_over", json!(watch.kept_over)),
+        ("sign_in_moved", json!(watch.sign_in)),
+    ];
+    for (key, value) in shown {
         if !value.is_null() {
             v[key] = value;
         }
@@ -439,6 +446,10 @@ async fn get_service(State(app): State<App>, _op: Operator, Path(id): Path<Strin
     {
         v["tokens_sent_to"] = to;
     }
+    // An upstream MCP server where people sign in: whether the account that lists its tools is connected.
+    if let Some(reading) = crate::connections::reading_account(&app, &s).await? {
+        v["reading_account"] = reading;
+    }
     v["revisions"] = revisions
         .iter()
         .map(|r| {
@@ -471,6 +482,14 @@ struct NewService {
     secret: String,
     #[serde(default)]
     settings: ServiceSettings,
+    /// For an upstream MCP server where each person signs in with their own account: the
+    /// gateway's client at the server's authorization server. The secret is then the client secret.
+    #[serde(default)]
+    identity: Option<UpstreamIdentity>,
+    /// The mark of the sign-in addresses that the operator was shown when a first attempt was
+    /// refused. Where the server names other addresses by now, nothing is registered.
+    #[serde(default)]
+    sign_in_mark: String,
 }
 
 fn http() -> ServiceKind {
@@ -516,29 +535,132 @@ fn seen(name: &str, value: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Where people sign in for a service, as an operator wrote it or as the gateway read it.
+struct SignInAt {
+    authorization_url: String,
+    token_url: String,
+    revocation_url: String,
+    issuer: String,
+    scope: String,
+    client_auth: crate::codeflow::ClientAuth,
+    resource_as: String,
+    found_at: String,
+    iss_required: bool,
+}
+
+/// The sign-in addresses of the upstream MCP server at `at`.
+///
+/// Where the operator wrote none, the gateway reads them from the server, as an MCP client does,
+/// and notes where it read them. From then on every check reads them again and says when the
+/// server names others. Where the operator wrote them, they hold as written and nothing is
+/// compared. A setting that comes back as the service has it, with the place it was read at,
+/// keeps the addresses that were approved: that is how a client secret is replaced.
+///
+/// `shown_mark` is the mark of the addresses the operator saw before they typed the client. If
+/// the server names others at this moment, nothing is stored.
+async fn mcp_sign_in(app: &App, s: &Service, at: &str, written: SignInAt, shown_mark: &str) -> Result<SignInAt, ApiError> {
+    let trimmed = |v: String| v.trim().to_string();
+    let mut w = SignInAt {
+        authorization_url: trimmed(written.authorization_url),
+        token_url: trimmed(written.token_url),
+        revocation_url: trimmed(written.revocation_url),
+        issuer: trimmed(written.issuer),
+        resource_as: trimmed(written.resource_as),
+        found_at: trimmed(written.found_at),
+        ..written
+    };
+    if w.authorization_url.is_empty() {
+        if [&w.token_url, &w.revocation_url, &w.issuer, &w.resource_as, &w.found_at].iter().any(|v| !v.is_empty()) {
+            return Err(bad(
+                "Leave authorization_url, token_url, revocation_url, issuer, resource_as and found_at all out, and the gateway \
+                 reads them from the MCP server. Or write the addresses by hand, authorization_url among them.",
+            ));
+        }
+        let found = crate::discovery::probe(app, at)
+            .await
+            .map_err(|e| bad(format!("The sign-in addresses could not be read from the MCP server. {}", e.words())))?;
+        if !shown_mark.is_empty() && shown_mark != found.mark() {
+            return Err(conflict(
+                "The MCP server names other sign-in addresses now than the ones you were shown. Nothing was stored. \
+                 Read the addresses again before you go on.",
+            ));
+        }
+        // The operator's choice holds where the server takes it, and otherwise the way that the server takes.
+        let ways: Vec<crate::codeflow::ClientAuth> = found
+            .client_auth
+            .iter()
+            .map(|way| if *way == "post" { crate::codeflow::ClientAuth::Post } else { crate::codeflow::ClientAuth::Basic })
+            .collect();
+        let Some(first) = ways.first() else {
+            return Err(bad("The authorization server takes a client secret in neither of the two ways that this version knows \
+                 (client_secret_basic and client_secret_post), so the gateway cannot be its client yet."));
+        };
+        if !ways.contains(&w.client_auth) {
+            w.client_auth = *first;
+        }
+        if w.scope.trim().is_empty() {
+            w.scope = found.scope.clone();
+        }
+        w.resource_as = if crate::connections::same_address(&found.resource, at) { String::new() } else { found.resource.clone() };
+        w.iss_required = found.iss_required;
+        (w.authorization_url, w.token_url, w.revocation_url, w.issuer, w.found_at) =
+            (found.authorization_url, found.token_url, found.revocation_url, found.issuer, found.found_at);
+        return Ok(w);
+    }
+    if !w.found_at.is_empty() {
+        let as_stored = matches!(&s.identity, Some(UpstreamIdentity::Known(PerCaller::UserConnection {
+            authorization_url, token_url, revocation_url, issuer, resource, resource_as, found_at, iss_required, ..
+        })) if *authorization_url == w.authorization_url && *token_url == w.token_url && *revocation_url == w.revocation_url
+            && *issuer == w.issuer && crate::connections::same_address(resource, at) && *resource_as == w.resource_as
+            && *found_at == w.found_at && *iss_required == w.iss_required);
+        if !as_stored {
+            return Err(bad(
+                "found_at says where the gateway read the sign-in addresses, and only the gateway sets it. Leave the addresses \
+                 and found_at out to have them read again, or leave found_at out to write the addresses by hand.",
+            ));
+        }
+        return Ok(w);
+    }
+    if !w.resource_as.is_empty() {
+        seen("resource_as", &w.resource_as)?;
+        if !crate::discovery::names(&w.resource_as, at) {
+            return Err(bad(
+                "resource_as: it is what the MCP server's own metadata calls the server, which is its address or an address above it.",
+            ));
+        }
+    }
+    Ok(w)
+}
+
 /// What the gateway sets itself on the address a person is sent to for sign-in (`codeflow::start`).
 const SET_AT_SIGN_IN: [&str; 8] =
     ["response_type", "client_id", "redirect_uri", "scope", "state", "code_challenge", "code_challenge_method", "nonce"];
 
+///
+/// For an upstream MCP server, `at` is its address and `shown_mark` the mark of the sign-in
+/// addresses that the operator saw, if they saw any: see `mcp_sign_in`.
 async fn check_identity(
     app: &App,
     s: &Service,
     auth: &UpstreamAuth,
     identity: Option<UpstreamIdentity>,
     apis: &[&str],
+    at: &str,
+    shown_mark: &str,
 ) -> Result<Option<UpstreamIdentity>, ApiError> {
     let Some(identity) = identity else { return Ok(None) };
     let UpstreamIdentity::Known(known) = identity else {
         return Err(bad(
             "This version does not know that way of giving each caller their own identity at the API, or one of its settings. \
              It knows the mode token_exchange with token_url, client_id, issuer, audience and scope, and the mode user_connection \
-             with authorization_url, token_url, client_id, scope, revocation_url and client_auth.",
+             with authorization_url, token_url, client_id, scope, revocation_url, client_auth and iss_required, and for an upstream \
+             MCP server resource_as.",
         ));
     };
-    if s.kind != ServiceKind::Http {
-        return Err(bad(
-            "Each caller's own identity is for services with an HTTP API. An upstream MCP server is called with the service's credential.",
-        ));
+    let mcp = s.kind == ServiceKind::Mcp;
+    if mcp && !matches!(known, PerCaller::UserConnection { .. }) {
+        return Err(bad("At an upstream MCP server each person signs in with their own account: the mode is user_connection. \
+             Token exchange is for services with an HTTP API."));
     }
     if *auth != UpstreamAuth::None {
         return Err(bad(
@@ -547,7 +669,36 @@ async fn check_identity(
     }
     let (token_url, client_id, issuer, audience, scope) = match known {
         PerCaller::TokenExchange { token_url, client_id, issuer, audience, scope } => (token_url, client_id, issuer, audience, scope),
-        PerCaller::UserConnection { authorization_url, token_url, client_id, scope, revocation_url, issuer, client_auth } => {
+        PerCaller::UserConnection {
+            authorization_url,
+            token_url,
+            client_id,
+            scope,
+            revocation_url,
+            issuer,
+            client_auth,
+            resource,
+            resource_as,
+            found_at,
+            iss_required,
+        } => {
+            let written =
+                SignInAt { authorization_url, token_url, revocation_url, issuer, scope, client_auth, resource_as, found_at, iss_required };
+            let SignInAt { authorization_url, token_url, revocation_url, issuer, scope, client_auth, resource_as, found_at, iss_required } =
+                if mcp {
+                    if !resource.trim().is_empty() && !crate::connections::same_address(&resource, at) {
+                        return Err(bad("Resource: it is the address of the MCP server itself, and the gateway sets it. Leave it out."));
+                    }
+                    mcp_sign_in(app, s, at, written, shown_mark).await?
+                } else {
+                    if !resource.trim().is_empty() || !written.resource_as.trim().is_empty() || !written.found_at.trim().is_empty() {
+                        return Err(bad(
+                            "resource, resource_as and found_at are for an upstream MCP server. Leave them out for an HTTP API.",
+                        ));
+                    }
+                    written
+                };
+            let resource = if mcp { at.to_string() } else { String::new() };
             // The person's browser goes to the first address, and the gateway itself asks the others.
             let parsed = url::Url::parse(authorization_url.trim()).ok().filter(|u| matches!(u.scheme(), "https" | "http") && u.has_host());
             let Some(parsed) = parsed else { return Err(bad("Authorization URL: it has to be an address that starts with https://.")) };
@@ -602,6 +753,10 @@ async fn check_identity(
                 revocation_url,
                 issuer,
                 client_auth,
+                resource,
+                resource_as,
+                found_at,
+                iss_required,
             })));
         }
     };
@@ -682,15 +837,27 @@ async fn create_service(State(app): State<App>, op: Operator, Json(b): Json<NewS
         last_check: None,
         created_at: now(),
     };
+    if let Some(identity) = b.identity {
+        return create_signed_in(&app, &op, svc, identity, &b.base_url, &b.secret, &b.sign_in_mark).await;
+    }
     // Compile first, so a bad definition leaves nothing behind.
     let (catalog, base) = match (svc.kind, b.spec.trim().is_empty()) {
         (ServiceKind::Mcp, _) => {
             let base = check_base(&app, &b.base_url)?;
             let secret = (svc.auth != UpstreamAuth::None).then_some(b.secret.as_str());
-            let (info, tools) = crate::upstream::fetch_tools(&app, &base, &svc.auth, secret).await.map_err(|e| {
-                tracing::warn!(error = ?e, "cannot read an upstream MCP server");
-                bad(format!("The MCP server could not be read. {e}"))
-            })?;
+            let (info, tools) = match crate::upstream::fetch_tools(&app, &base, &svc.auth, secret, None).await {
+                Ok(read) => read,
+                Err(e) => {
+                    tracing::warn!(error = ?e, "cannot read an upstream MCP server");
+                    // A server that turns away a request without a credential may be one where each person signs in.
+                    if svc.auth == UpstreamAuth::None
+                        && let Some(answer) = asks_for_sign_in(&app, &svc.slug, &base).await
+                    {
+                        return Ok(answer);
+                    }
+                    return Err(bad(format!("The MCP server could not be read. {e}")));
+                }
+            };
             let get = |k: &str| info[k].as_str().unwrap_or_default().to_string();
             let c = kronborg_compiler::mcp::catalog(&get("name"), &get("version"), &tools);
             if c.tools.is_empty() {
@@ -726,6 +893,71 @@ async fn create_service(State(app): State<App>, op: Operator, Json(b): Json<NewS
         }
     };
     finish_create(&app, &op, svc, catalog, base, b.secret).await
+}
+
+/// What a publisher is told when the MCP server they register turns the gateway away and says
+/// where people sign in: what the gateway read there, and what to register the service with.
+/// `None` where the server did not ask for a sign-in.
+async fn asks_for_sign_in(app: &App, slug: &str, base: &str) -> Option<Response> {
+    let found = match crate::discovery::probe(app, base).await {
+        Ok(found) => found,
+        Err(crate::discovery::Unread::NotAsked(_)) => return None,
+        Err(crate::discovery::Unread::Unusable(words)) => {
+            let error = format!("The MCP server could not be read without a credential. {words}");
+            return Some((StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response());
+        }
+    };
+    let mut sign_in = json!(found);
+    sign_in["mark"] = found.mark().into();
+    sign_in["redirect_uri"] = crate::connections::redirect_uri(app, slug).into();
+    let error = "This MCP server asks each person to sign in with their own account. Register the gateway as a client at its \
+                 authorization server, with the redirect address given here. Then send this request again with that client: \
+                 identity with the mode user_connection and the client_id, the client secret as secret, and sign_in_mark as given here. \
+                 The gateway reads the sign-in addresses from the server itself. If the server takes one fixed credential instead, send that with auth.";
+    Some((StatusCode::BAD_REQUEST, Json(json!({ "error": error, "sign_in": sign_in }))).into_response())
+}
+
+/// Registers an upstream MCP server where each person signs in with their own account.
+///
+/// Nothing can be read from such a server without an account, so the service is stored with its
+/// sign-in setting and without tools. An administrator then connects the reading account, and
+/// what that account lists becomes the first revision, which is reviewed like any other.
+async fn create_signed_in(
+    app: &App,
+    op: &Operator,
+    svc: Service,
+    identity: UpstreamIdentity,
+    base_url: &str,
+    secret: &str,
+    shown_mark: &str,
+) -> Api<Response> {
+    if svc.kind != ServiceKind::Mcp {
+        return Err(bad("For an HTTP API, register the service first and store this setting with its credential. \
+             At registration it is for an upstream MCP server where each person signs in."));
+    }
+    let base = check_base(app, base_url)?;
+    let Some(identity) = check_identity(app, &svc, &svc.auth, Some(identity), &[&base], &base, shown_mark).await? else {
+        return Err(bad("The identity setting is missing."));
+    };
+    if secret.is_empty() {
+        return Err(bad("The client secret is missing."));
+    }
+    app.db.put(Table::Services, &svc.id, &svc.slug, &svc).await?;
+    let chosen = Chosen { url: svc.source_url.clone(), by: vec![op.label.clone()], guessed_at: None };
+    app.db
+        .modify_watch(&svc.id, |w| {
+            w.source = Some(chosen.clone());
+            true
+        })
+        .await?;
+    write_credential(app, op, &svc.id, &svc.auth, Some(&identity), Some((&base, secret)), false).await?;
+    app.refresh().await?;
+    // The secret itself is never logged.
+    log(app, op, "service.create", &svc.slug, json!({ "tools": 0, "base_url": base, "identity": identity })).await?;
+    let answer = json!({ "id": svc.id, "slug": svc.slug, "revision": null, "identity": identity,
+        "redirect_uri": crate::connections::redirect_uri(app, &svc.slug),
+        "next": "An administrator connects the reading account on the service's page. The tools that it lists are then put up for review." });
+    Ok((StatusCode::CREATED, Json(answer)).into_response())
 }
 
 async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog, base: String, secret: String) -> Api<Response> {
@@ -954,11 +1186,17 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     check_auth(&app, &b.auth)?;
     let revisions = app.db.revisions(&s.id).await?;
     let apis: Vec<&str> = revisions.iter().map(|r| r.base_url.as_str()).collect();
-    let identity = check_identity(&app, &s, &b.auth, b.identity, &apis).await?;
     let target = match &b.revision {
-        Some(r) => revisions.iter().find(|x| x.id == *r).ok_or_else(|| missing("revision"))?,
-        None => revisions.iter().find(|r| r.status == Status::Live).or(revisions.first()).ok_or_else(|| missing("revision"))?,
+        Some(r) => Some(revisions.iter().find(|x| x.id == *r).ok_or_else(|| missing("revision"))?),
+        None => revisions.iter().find(|r| r.status == Status::Live).or(revisions.first()),
     };
+    // An MCP server where people sign in is registered before it has a revision. Its address is in its setting until then.
+    let address = match (target, crate::connections::settings(s.identity.as_ref())) {
+        (Some(t), _) => t.base_url.clone(),
+        (None, Some(set)) if set.for_mcp() => set.resource.to_string(),
+        (None, _) => return Err(missing("revision")),
+    };
+    let identity = check_identity(&app, &s, &b.auth, b.identity, &apis, &address, "").await?;
     // With token exchange the stored secret is the client secret, and `auth` says nothing is sent to the API with it.
     let keeps_secret = b.auth != UpstreamAuth::None || identity.is_some();
     if keeps_secret && b.secret.is_empty() {
@@ -980,11 +1218,11 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     } else {
         // The secret, how it is sent and who changed it are one change. A reviewer never reads a
         // credential of which only a part is written yet.
-        let secret = keeps_secret.then_some((target.base_url.as_str(), b.secret.as_str()));
+        let secret = keeps_secret.then_some((address.as_str(), b.secret.as_str()));
         write_credential(&app, &op, &s.id, &b.auth, identity.as_ref(), secret, unless_live).await?
     };
     if !changed {
-        let detail = json!({ "auth": b.auth, "identity": identity, "origin": origin(&target.base_url), "reason": "live_credential" });
+        let detail = json!({ "auth": b.auth, "identity": identity, "origin": origin(&address), "reason": "live_credential" });
         let e = Event {
             kind: "admin",
             actor: op.label.clone(),
@@ -1002,6 +1240,16 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         ));
     }
     s.auth = b.auth;
+    // What a check found about the sign-in addresses was about the addresses the setting held. It
+    // goes when they change, and stays when they do not: a new client secret alone lifts no hold,
+    // and undoes no reviewer's decision to keep the addresses.
+    let read_ones = |i: Option<&UpstreamIdentity>| {
+        crate::connections::settings(i).filter(|set| set.for_mcp() && !set.found_at.is_empty()).map(|set| set.addresses_mark())
+    };
+    let before_and_after = (read_ones(s.identity.as_ref()), read_ones(identity.as_ref()));
+    if before_and_after.0.is_none() || before_and_after.0 != before_and_after.1 {
+        app.db.modify_watch(&s.id, |w| w.sign_in.take().is_some()).await?;
+    }
     // The change told the other replicas already. This one loads it before it answers.
     app.refresh().await?;
     // The connections that were read before the change end here, and everybody connects again.
@@ -1013,13 +1261,13 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     }
     // The secret itself is never logged.
     let was = before.map(|(o, _)| o);
-    let mut detail = json!({ "auth": s.auth, "origin": origin(&target.base_url), "replaced": replaces, "origin_before": was });
+    let mut detail = json!({ "auth": s.auth, "origin": origin(&address), "replaced": replaces, "origin_before": was });
     if s.identity.is_some() || identity.is_some() {
         detail["identity"] = json!(identity);
         detail["identity_before"] = json!(s.identity);
     }
     // On a live service nobody reviews this change, so the record of the change is where it is said.
-    if let Some(same) = same_machine(&app, identity.as_ref(), &target.base_url).await {
+    if let Some(same) = same_machine(&app, identity.as_ref(), &address).await {
         detail["token_address_same_machine"] = same;
     }
     log(&app, &op, "service.credential", &s.slug, detail).await?;
@@ -1066,6 +1314,47 @@ async fn keep_live(State(app): State<App>, op: Operator, Path(id): Path<String>,
     app.commit().await?;
     let detail = json!({ "catalog": d.catalog, "tools": d.tools, "since": d.since, "kept": live.number, "note": b.note });
     log(&app, &op, "drift.keep_live", &s.slug, detail).await?;
+    Ok(Json(with_watch(&s, &watch)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepSignIn {
+    /// The `sign_in_moved.mark` that the decision is about.
+    mark: String,
+    #[serde(default)]
+    note: String,
+}
+
+/// A reviewer decides that the sign-in addresses a service was approved with stay, although the
+/// MCP server's metadata names others now. New sign-ins go on at the approved addresses.
+///
+/// The decision is about exactly the addresses that the reviewer was shown. When the server names
+/// yet others, nobody new is signed in again until a reviewer has looked at those. The other way
+/// out is to store the sign-in setting again, which reads the addresses the server names now and
+/// ends every connection that was made at the old ones.
+async fn keep_sign_in(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<KeepSignIn>) -> Api {
+    need(&op, Role::Reviewer)?;
+    let s = find_service(&app, &id).await?;
+    let mut kept = None;
+    let keep = |w: &mut Watch| match &mut w.sign_in {
+        Some(moved) if moved.mark == b.mark && moved.kept_by.is_none() => {
+            moved.kept_by = Some(op.label.clone());
+            kept = Some(moved.clone());
+            true
+        }
+        _ => false,
+    };
+    let watch = app.db.modify_watch(&s.id, keep).await?;
+    let Some(moved) = kept else {
+        return Err(conflict(
+            "There are no such addresses to decide about. The server may name others again, or somebody decided already; load the service again.",
+        ));
+    };
+    app.commit().await?;
+    let detail = json!({ "named_by_the_server": { "issuer": moved.issuer, "authorization_url": moved.authorization_url,
+        "token_url": moved.token_url, "revocation_url": moved.revocation_url }, "mark": moved.mark, "since": moved.since, "note": b.note });
+    log(&app, &op, "sign_in.keep", &s.slug, detail).await?;
     Ok(Json(with_watch(&s, &watch)))
 }
 

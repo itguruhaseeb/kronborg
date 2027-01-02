@@ -59,6 +59,11 @@ pub fn agent_owner(agent_id: &str) -> String {
     format!("agent:{agent_id}")
 }
 
+/// The name the reading account of a service is kept under: the one account, connected by an
+/// administrator, with which the gateway lists the tools of an upstream MCP server where people
+/// sign in. No caller is ever this owner, so no call goes out with its token.
+pub const READER: &str = "reader";
+
 /// Whose connection a caller's calls use: the person's who signed in, or the agent's own. An
 /// agent never stands for its owner here, and a caller that is nobody has none.
 pub fn owner_of(caller: &Caller) -> Option<String> {
@@ -73,6 +78,9 @@ pub fn owner_of(caller: &Caller) -> Option<String> {
 fn shown(app: &App, owner: &str) -> String {
     if let Some((issuer, subject)) = owner.strip_prefix("user:").and_then(|r| r.split_once('#')) {
         return crate::auth::user_label(&app.config, issuer, subject);
+    }
+    if owner == READER {
+        return "the reading account".into();
     }
     match owner.strip_prefix("agent:").and_then(|id| app.snap().consumers.get(id).map(|c| c.slug.clone())) {
         Some(slug) => format!("consumer:{slug}"),
@@ -97,6 +105,11 @@ pub struct Settings<'a> {
     pub revocation_url: &'a str,
     pub issuer: &'a str,
     pub client_auth: codeflow::ClientAuth,
+    /// The address of the upstream MCP server that people sign in for. Empty for an HTTP API.
+    pub resource: &'a str,
+    resource_as: &'a str,
+    pub found_at: &'a str,
+    pub iss_required: bool,
 }
 
 pub fn settings(identity: Option<&UpstreamIdentity>) -> Option<Settings<'_>> {
@@ -109,7 +122,23 @@ pub fn settings(identity: Option<&UpstreamIdentity>) -> Option<Settings<'_>> {
             revocation_url,
             issuer,
             client_auth,
-        }) => Some(Settings { authorization_url, token_url, client_id, scope, revocation_url, issuer, client_auth: *client_auth }),
+            resource,
+            resource_as,
+            found_at,
+            iss_required,
+        }) => Some(Settings {
+            authorization_url,
+            token_url,
+            client_id,
+            scope,
+            revocation_url,
+            issuer,
+            client_auth: *client_auth,
+            resource,
+            resource_as,
+            found_at,
+            iss_required: *iss_required,
+        }),
         _ => None,
     }
 }
@@ -135,10 +164,42 @@ impl Settings<'_> {
     /// What a remembered flow is tied to: a changed setting takes no answer that was asked for before it.
     fn mark(&self, api_origin: &str) -> String {
         crate::crypto::token_hash(&format!(
-            "{}\n{}\n{}\n{}\n{}\n{api_origin}",
-            self.authorization_url, self.token_url, self.client_id, self.scope, self.issuer
+            "{}\n{}\n{}\n{}\n{}\n{api_origin}\n{}\n{}",
+            self.authorization_url, self.token_url, self.client_id, self.scope, self.issuer, self.resource, self.resource_as
         ))
     }
+
+    /// Whether people sign in here for an upstream MCP server, and not for an HTTP API.
+    pub fn for_mcp(&self) -> bool {
+        !self.resource.is_empty()
+    }
+
+    /// What every request for a token names as the server the token is for (RFC 8707): the MCP
+    /// server as its own metadata calls it. Nothing for an HTTP API.
+    fn asked_for(&self) -> Vec<(&str, &str)> {
+        match (self.resource, self.resource_as) {
+            ("", _) => vec![],
+            (address, "") => vec![("resource", address)],
+            (_, named) => vec![("resource", named)],
+        }
+    }
+
+    /// The address a token is sealed for: the whole address of the MCP server where people sign
+    /// in for one, and otherwise the origin of the API.
+    fn sealed_for<'b>(&'b self, api_origin: &'b str) -> &'b str {
+        if self.for_mcp() { self.resource } else { api_origin }
+    }
+
+    /// The sign-in addresses as one name, to compare with what the MCP server's metadata names now.
+    pub fn addresses_mark(&self) -> String {
+        crate::discovery::addresses_mark(self.issuer, self.authorization_url, self.token_url, self.revocation_url)
+    }
+}
+
+/// Whether two spellings are one address: what a parser makes of each, without a slash at the end.
+pub fn same_address(a: &str, b: &str) -> bool {
+    let spelled = |u: &str| url::Url::parse(u.trim()).ok().map(|u| u.as_str().trim_end_matches('/').to_string());
+    spelled(a).is_some() && spelled(a) == spelled(b)
 }
 
 /// What a token is sealed for. It opens only for this service, this address of its API, this token endpoint and this owner.
@@ -154,6 +215,24 @@ fn context(service_id: &str, api_origin: &str, token_url: &str, owner: &str) -> 
 /// opens nothing: nobody is sent to its authorization address and nobody is let in for it.
 fn connects(s: &Service) -> bool {
     s.live_revision.is_some() && settings(s.identity.as_ref()).is_some()
+}
+
+/// Whether a reading account can be connected at the service: it is an upstream MCP server where
+/// people sign in. This comes before any revision, because the tools to review are read with it.
+fn reads(s: &Service) -> bool {
+    settings(s.identity.as_ref()).is_some_and(|set| set.for_mcp())
+}
+
+/// The reading account of a service as its page shows it. `None` where the service has none to connect.
+pub async fn reading_account(app: &App, s: &Service) -> anyhow::Result<Option<Value>> {
+    if !reads(s) {
+        return Ok(None);
+    }
+    Ok(Some(match app.db.connection(&s.id, READER).await? {
+        Some(row) => json!({ "connected": true, "id": row.id, "account": row.upstream_subject, "account_name": row.account_name,
+            "made_by": row.made_by, "since": at(row.created_at), "used": at(row.used_at), "renews": !row.refresh.is_empty() }),
+        None => json!({ "connected": false }),
+    }))
 }
 
 /// Whether any service lets people connect an account. While one does, a person without a
@@ -302,15 +381,57 @@ pub async fn token_for(app: &App, svc: &LiveService, owner: &str) -> Result<Conn
     let Some(secret) = svc.secret.as_deref() else {
         return Err(UpstreamError::Config("its client secret has not been stored yet.".into()));
     };
+    if owner == READER {
+        // No caller is the reading account. Its token lists tools and is never sent with a call.
+        return Err(UpstreamError::Config("a call was about to go out with the reading account. It was not sent.".into()));
+    }
+    // A token that people signed in for at one MCP server goes to that address and to no other,
+    // whatever address a later revision names.
+    if set.for_mcp() && !same_address(set.resource, &svc.base_url) {
+        return Err(UpstreamError::Config(
+            "the address of the approved revision is not the address of the MCP server that people signed in for. \
+             Store the sign-in setting again for the new address."
+                .into(),
+        ));
+    }
     let api = origin(&svc.base_url).unwrap_or_default();
-    let ctx = context(&svc.service.id, &api, set.token_url, owner);
+    token_at(app, &svc.service.id, &set, secret, set.sealed_for(&api), owner).await
+}
+
+/// The reading account's token for an upstream MCP server where people sign in, to list its
+/// tools with. It goes to the address in the service's setting and nowhere else.
+pub async fn reader_token(app: &App, svc: &Service) -> Result<Connected, UpstreamError> {
+    let Some(set) = settings(svc.identity.as_ref()).filter(Settings::for_mcp) else {
+        return Err(UpstreamError::Config("it is not an MCP server where people sign in.".into()));
+    };
+    let secret = match crate::registry::stored_secret(app, &svc.id).await {
+        Ok(Some((secret, _))) => secret,
+        Ok(None) => return Err(UpstreamError::Config("its client secret has not been stored yet.".into())),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot read a service's client secret");
+            return Err(UpstreamError::IdentityUnavailable("the gateway could not read the service's client secret".into()));
+        }
+    };
+    token_at(app, &svc.id, &set, &secret, set.resource, READER).await
+}
+
+/// The token of `owner`'s connection at a service, sealed for `address`, renewed where it was due.
+async fn token_at(
+    app: &App,
+    service_id: &str,
+    set: &Settings<'_>,
+    secret: &str,
+    address: &str,
+    owner: &str,
+) -> Result<Connected, UpstreamError> {
+    let ctx = context(service_id, address, set.token_url, owner);
     let down = |e: anyhow::Error| {
         tracing::error!(error = %e, "cannot read or write a connection");
         UpstreamError::IdentityUnavailable("the gateway could not read its connections".into())
     };
     let mut waits = 0;
     loop {
-        let Some(row) = app.db.connection(&svc.service.id, owner).await.map_err(down)? else {
+        let Some(row) = app.db.connection(service_id, owner).await.map_err(down)? else {
             return Err(UpstreamError::ConnectionNeeded);
         };
         let at = now();
@@ -350,7 +471,7 @@ pub async fn token_for(app: &App, svc: &LiveService, owner: &str) -> Result<Conn
             end(app, &row, "gateway", "its stored tokens cannot be opened for this service, address and person: the service's address or its token endpoint changed since the account was connected, or the stored tokens were changed").await;
             return Err(UpstreamError::ConnectionNeeded);
         };
-        let tokens = match codeflow::refresh(&app.oidc, &app.egress, &set.provider(secret), &refresh, &[]).await {
+        let tokens = match codeflow::refresh(&app.oidc, &app.egress, &set.provider(secret), &refresh, &set.asked_for()).await {
             Ok(t) if !t.access_token.is_empty() => t,
             Ok(_) => {
                 app.db.connection_unclaim(&row.id, claim).await.map_err(down)?;
@@ -433,7 +554,7 @@ async fn held(app: &App, svc: &Service, row: &ConnectionRow) -> Option<Result<He
     let Some((secret, bound)) = crate::registry::stored_secret(app, &svc.id).await.ok().flatten() else {
         return Some(Err("the service's client secret could not be read, so the tokens were not handed back".into()));
     };
-    let ctx = context(&svc.id, &bound, set.token_url, &row.owner);
+    let ctx = context(&svc.id, set.sealed_for(&bound), set.token_url, &row.owner);
     let mut tokens = vec![];
     // The refresh token first: most servers end the whole grant with it.
     for sealed in [&row.refresh, &row.access] {
@@ -644,7 +765,8 @@ fn cookie(headers: &HeaderMap) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
-fn redirect_uri(app: &App, slug: &str) -> String {
+/// The address that the gateway's client has to be registered with at the API's authorization server.
+pub fn redirect_uri(app: &App, slug: &str) -> String {
     format!("{}/api/connections/callback/{slug}", app.config.public_url().trim_end_matches('/'))
 }
 
@@ -696,6 +818,7 @@ fn row_json(app: &App, row: &ConnectionRow, services: &[Service]) -> Value {
         "service_name": svc.map(|s| s.name.as_str()),
         "owner": shown(app, &row.owner),
         "agent": row.owner.strip_prefix("agent:"),
+        "reader": row.owner == READER,
         "made_by": row.made_by,
         "account": row.upstream_subject,
         "account_name": row.account_name,
@@ -754,6 +877,9 @@ struct Start {
     /// An agent, by id or identifier, where an administrator connects an account for the agent itself.
     #[serde(default)]
     agent: String,
+    /// An administrator connects the reading account of an upstream MCP server where people sign in.
+    #[serde(default)]
+    reader: bool,
 }
 
 /// Begins a connection: answers the address of the API's authorization server, and gives the
@@ -761,10 +887,35 @@ struct Start {
 /// for this person and for this service.
 async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>) -> Api<Response> {
     let who = person(&app, &Method::POST, &headers).await?;
-    let svc = service_to_connect(&app, &b.service).await?;
+    let svc = if b.reader {
+        if !who.roles.contains(&Role::Admin) {
+            return Err(forbidden("Connecting the reading account needs the admin role."));
+        }
+        if !b.agent.is_empty() {
+            return Err(bad("A connection is the reading account's or an agent's, not both."));
+        }
+        // Before any revision: the tools that a reviewer looks at are read with this account.
+        let svc = service_by_slug(&app, &b.service).await?;
+        if !reads(&svc) {
+            return Err(bad("A reading account is for an upstream MCP server where people sign in. This service is not one."));
+        }
+        svc
+    } else {
+        service_to_connect(&app, &b.service).await?
+    };
     let set = settings(svc.identity.as_ref()).expect("found by its setting");
+    // The server's metadata names other sign-in addresses than the ones a reviewer approved. Until
+    // a reviewer has decided, nobody new is sent to either. Connections that exist go on renewing.
+    if set.for_mcp() && app.db.watch(&svc.id).await?.sign_in.is_some_and(|moved| moved.kept_by.is_none()) {
+        return Err(conflict(
+            "The MCP server now names other addresses to sign in at than the ones this service was approved with. \
+             Nobody new is signed in until a reviewer has decided which addresses hold. Ask a reviewer to look at the service's page.",
+        ));
+    }
     let mine = person_owner(&who.issuer, &who.subject);
-    let (owner, back) = if b.agent.is_empty() {
+    let (owner, back) = if b.reader {
+        (READER.to_string(), String::new())
+    } else if b.agent.is_empty() {
         // An address that was made for somebody else's call connects nothing here. Whoever opens it
         // would connect their own account, which would not help that call and is not what they were told.
         if !b.made_for.is_empty() && b.made_for != made_for(&app, &mine) {
@@ -794,10 +945,10 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
     let Some((secret, bound)) = crate::registry::stored_secret(&app, &svc.id).await? else {
         return Err(bad("This service's client secret has not been stored yet, so nobody can connect an account."));
     };
-    let (url, pending) = codeflow::start(&set.provider(&secret), &redirect_uri(&app, &svc.slug), &[])
+    let (url, pending) = codeflow::start(&set.provider(&secret), &redirect_uri(&app, &svc.slug), &set.asked_for())
         .map_err(|_| bad("This service's authorization address cannot be used. An administrator has to correct it."))?;
     let remembered = json!({
-        "flow": pending, "service": svc.id, "mark": set.mark(&bound), "owner": owner, "agent": back,
+        "flow": pending, "service": svc.id, "mark": set.mark(&bound), "owner": owner, "agent": back, "reader": b.reader,
         "issuer": who.issuer, "subject": who.subject,
     });
     let mut r = Json(json!({ "url": url })).into_response();
@@ -807,12 +958,22 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
     Ok(r)
 }
 
+/// The page a connection was started from.
+enum From {
+    /// A person's own connections.
+    Mine,
+    /// An agent's page, by the agent's identifier.
+    Agent(String),
+    /// A service's page, by the service's id: the reading account is connected there.
+    Service(String),
+}
+
 /// Back to the console with a word that the page turns into a sentence.
-fn back(slug: &str, agent: &str, word: &str) -> Response {
-    let location = if agent.is_empty() {
-        format!("/#/connections?service={slug}&result={word}")
-    } else {
-        format!("/#/agents/{agent}?service={slug}&result={word}")
+fn back(slug: &str, from: &From, word: &str) -> Response {
+    let location = match from {
+        From::Mine => format!("/#/connections?service={slug}&result={word}"),
+        From::Agent(agent) => format!("/#/agents/{agent}?service={slug}&result={word}"),
+        From::Service(id) => format!("/#/services/{id}?reading={word}"),
     };
     let mut r = StatusCode::SEE_OTHER.into_response();
     r.headers_mut().insert(header::LOCATION, HeaderValue::from_str(&location).unwrap_or(HeaderValue::from_static("/")));
@@ -841,13 +1002,18 @@ async fn callback(
         .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
     let Some(v) = remembered else {
         quiet("this browser has no connection under way");
-        return back(&safe, "", "expired");
+        return back(&safe, &From::Mine, "expired");
     };
     let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    let agent = text("agent");
+    let reading = v["reader"].as_bool() == Some(true);
+    let from = match (reading, text("agent")) {
+        (true, _) => From::Service(text("service").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(60).collect()),
+        (false, agent) if agent.is_empty() => From::Mine,
+        (false, agent) => From::Agent(agent),
+    };
     let Some(pending) = serde_json::from_value::<Pending>(v["flow"].clone()).ok().filter(|p| p.until >= now()) else {
         quiet("the answer came later than ten minutes after the question");
-        return back(&safe, &agent, "expired");
+        return back(&safe, &from, "expired");
     };
     // The one who is signed in now has to be the one who asked. Otherwise an account would be
     // connected for a person who did not choose it.
@@ -855,7 +1021,7 @@ async fn callback(
         Ok(Some(who)) => who,
         _ => {
             quiet("nobody is signed in at the browser that came back");
-            return back(&safe, &agent, "signed-out");
+            return back(&safe, &from, "signed-out");
         }
     };
     let refuse = |reason: String| {
@@ -864,32 +1030,44 @@ async fn callback(
     };
     if who.issuer != text("issuer") || who.subject != text("subject") {
         refuse("another person is signed in than the one who started the connection".into()).await;
-        return back(&safe, &agent, "other-person");
+        return back(&safe, &from, "other-person");
     }
     let owner = text("owner");
-    if !agent.is_empty() && !who.roles.contains(&Role::Admin) {
-        refuse("connecting an account for an agent needs the admin role".into()).await;
-        return back(&safe, &agent, "refused");
+    if !matches!(from, From::Mine) && !who.roles.contains(&Role::Admin) {
+        refuse("connecting an account for an agent or as the reading account needs the admin role".into()).await;
+        return back(&safe, &from, "refused");
+    }
+    if reading != (owner == READER) {
+        refuse("the remembered connection does not say whose it is".into()).await;
+        return back(&safe, &from, "refused");
     }
     let svc = match app.db.get::<Service>(Table::Services, &text("service")).await {
         Ok(Some(s)) if s.slug == slug => s,
         Ok(Some(_)) => {
             refuse("the answer arrived at the address of another service than the one that was asked".into()).await;
-            return back(&safe, &agent, "refused");
+            return back(&safe, &from, "refused");
         }
-        _ => return back(&safe, &agent, "changed"),
+        _ => return back(&safe, &from, "changed"),
     };
     let secret = crate::registry::stored_secret(&app, &svc.id).await.ok().flatten();
-    let (Some(set), Some((secret, bound))) = (settings(svc.identity.as_ref()), secret) else { return back(&safe, &agent, "changed") };
+    let (Some(set), Some((secret, bound))) = (settings(svc.identity.as_ref()), secret) else { return back(&safe, &from, "changed") };
     if set.mark(&bound) != text("mark") {
         refuse("the service's settings changed while the person was away".into()).await;
-        return back(&safe, &agent, "changed");
+        return back(&safe, &from, "changed");
     }
-    let tokens = match codeflow::finish(&app.oidc, &app.egress, &set.provider(&secret), &pending, &q, &[]).await {
+    if reading && !set.for_mcp() {
+        return back(&safe, &from, "changed");
+    }
+    // RFC 9207: a server that says it names itself in every answer is taken at its word.
+    if set.iss_required && q.get("iss").is_none_or(|iss| iss.is_empty()) {
+        refuse("the authorization server did not name itself in its answer, and its own metadata says that it always does".into()).await;
+        return back(&safe, &from, "issuer");
+    }
+    let tokens = match codeflow::finish(&app.oidc, &app.egress, &set.provider(&secret), &pending, &q, &set.asked_for()).await {
         Ok(t) if !t.access_token.is_empty() => t,
         Ok(_) => {
             refuse("the authorization server answered without a token".into()).await;
-            return back(&safe, &agent, "refused");
+            return back(&safe, &from, "refused");
         }
         Err(e) => {
             let word = match &e {
@@ -900,14 +1078,14 @@ async fn callback(
                 _ => "refused",
             };
             refuse(e.to_string()).await;
-            return back(&safe, &agent, word);
+            return back(&safe, &from, word);
         }
     };
     if tokens.token_type.as_deref().is_some_and(|t| !t.eq_ignore_ascii_case("bearer")) {
         refuse("the authorization server issued a token that is not a bearer token".into()).await;
-        return back(&safe, &agent, "refused");
+        return back(&safe, &from, "refused");
     }
-    let ctx = context(&svc.id, &bound, set.token_url, &owner);
+    let ctx = context(&svc.id, set.sealed_for(&bound), set.token_url, &owner);
     let at = now();
     let row = ConnectionRow {
         id: new_id("con"),
@@ -945,19 +1123,26 @@ async fn callback(
     };
     let Ok(slot) = app.audit.reserve().await else {
         tracing::error!("the audit log takes no record, so no account was connected");
-        return back(&safe, &agent, "unreachable");
+        return back(&safe, &from, "unreachable");
     };
     let stored = slot.fill_with(connected, Together::Connection(Box::new(row)));
     if !matches!(tokio::time::timeout(Duration::from_secs(10), stored).await, Ok(Ok(Stored::Yes))) {
         tracing::error!("cannot store a connection with its audit record, so no account was connected");
-        return back(&safe, &agent, "unreachable");
+        return back(&safe, &from, "unreachable");
     }
     if let Some(old) = before.filter(|_| !set.revocation_url.is_empty())
         && let Err(e) = revoke(&app, &svc, &old).await
     {
         tracing::warn!(reason = e, "the tokens of a replaced connection were not handed back");
     }
-    back(&safe, &agent, "connected")
+    if reading {
+        // The first reading of the server's tools, which a reviewer then looks at.
+        if let Err(e) = crate::registry::first_read(&app, &svc, &who.label).await {
+            tracing::warn!(error = %e, service = %svc.slug, "the reading account is connected, and the tools could not be read with it");
+            return back(&safe, &from, "connected-unread");
+        }
+    }
+    back(&safe, &from, "connected")
 }
 
 #[derive(Deserialize)]
