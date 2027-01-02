@@ -2,6 +2,10 @@
 
 This project follows [semantic versioning](https://semver.org). Before 1.0, a minor version can contain breaking changes, which are listed here.
 
+## Unreleased
+
+- Fixed: when an upstream MCP server stopped taking the gateway's credential, for instance because a stored token ran out, the agent was told "The upstream MCP server returned an error: unknown error". It is now told that the server answered 401 and no longer accepts the credential that the gateway holds, that an operator has to store a new one, and that calling again will not help until then. The record of such a call has the outcome `misconfigured`. A 403 without words of the server's own says that the gateway's account there is not allowed to do this, and an error that names no reason says which HTTP status came with it.
+
 ## 0.2.1, 2027-01-02
 
 Fixes a fault of 0.2.0 at start on a shared SQLite file, and lets operators sign in to the console with their company account.
