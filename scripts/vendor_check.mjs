@@ -198,14 +198,52 @@ try {
   await shot(admin, "2-registered");
   check("on a phone the service's page is not wider than the screen", await fitsAPhone(admin, "2-registered"));
 
-  // ---- She connects the one account that the tools are listed with.
+  // ---- She connects the one account that the tools are listed with. Her browser is signed in at the
+  // server as herself already, as an administrator's often is: she has an account of her own there.
+  const elsewhere = await adminContext.newPage();
+  await elsewhere.goto(`${desk}/account/`);
+  await elsewhere.fill("#username", "dana.desk");
+  await elsewhere.fill("#password", "dana.desk-password");
+  await elsewhere.click("#kc-login");
+  await elsewhere.waitForURL((u) => u.href.startsWith(`${desk}/account`));
+  await elsewhere.close();
   await reading.getByRole("button", { name: "Connect the reading account" }).click();
-  check("the server's own sign-in asks which account reads", await signInAt(admin, desk, "reader.desk"));
-  await admin.getByRole("heading", { name: "Reading account", exact: true }).waitFor();
-  await reading.getByRole("status").waitFor();
-  const said = await reading.innerText();
-  check("she comes back to the service's page, which says what was read", said.includes("The reading account is connected") && said.includes("waiting for review") && said.includes("reader.desk"), said.slice(0, 400));
+  // The server has her sign in all the same, because the gateway asked it to.
+  await admin.waitForURL((u) => u.href.startsWith(desk));
+  await admin.locator("#password").waitFor();
+  const signedInAs = await admin.locator("#kc-attempted-username").inputValue().catch(() => "");
+  check("the server has her sign in though this browser is signed in there", signedInAs === "dana.desk", signedInAs);
+  // She types her own password without looking. What comes back is her own account, and the page asks.
+  await admin.fill("#password", "dana.desk-password");
+  await admin.click("#kc-login");
+  await admin.waitForURL((u) => u.href.startsWith(url));
+  const question = admin.getByRole("status").filter({ hasText: "Is this the reading account?" });
+  await question.waitFor();
+  const herOwn = await question.innerText();
+  check("back at the console she is shown the account she signed in to, and asked whether it is the one", herOwn.includes("You signed in as dana.desk") && herOwn.includes("Nothing has been read with it yet"), herOwn.slice(0, 300));
   check("the address no longer carries the result", !admin.url().includes("reading="), admin.url());
+  const unconfirmed = await must("GET", `/services/${service.id}`);
+  check("nothing is read with an account that nobody confirmed", unconfirmed.reading_account?.connected === false && unconfirmed.reading_account.waits?.account_name === "dana.desk" && !unconfirmed.pending && (await records("service.read")).length === 0, JSON.stringify(unconfirmed.reading_account));
+  await shot(admin, "3-is-this-the-reading-account");
+  check("on a phone the question is not wider than the screen", await fitsAPhone(admin, "3-is-this-the-reading-account"));
+  check("with larger text it is not wider either", await fitsAPhone(admin, "3-is-this-the-reading-account", true));
+  // She says no, connects again, and this time signs in as the account that is meant.
+  await question.getByRole("button", { name: "No, not this account" }).click();
+  await admin.getByText("That account was not taken").waitFor();
+  const turned = await records("reading_account.rejected");
+  check("the account she turned down is on record, and nothing waits or was read", turned.length === 1 && turned[0].detail.reason.includes("not the reading account") && !(await must("GET", `/services/${service.id}`)).reading_account.waits && (await records("service.read")).length === 0, JSON.stringify(turned));
+  await reading.getByRole("button", { name: "Connect the reading account" }).click();
+  await admin.waitForURL((u) => u.href.startsWith(desk));
+  await admin.locator("#reset-login").click();
+  check("the server's own sign-in takes another account once she starts over there", await signInAt(admin, desk, "reader.desk"));
+  await question.waitFor();
+  const theReader = await question.innerText();
+  check("now she is shown the reading account's name", theReader.includes("You signed in as reader.desk"), theReader.slice(0, 200));
+  await question.getByRole("button", { name: "Yes, read the tools with this account" }).click();
+  const told = admin.locator("main p.notice").filter({ hasText: "The reading account is connected" });
+  await told.waitFor();
+  const said = `${await told.innerText()} ${await reading.innerText()}`;
+  check("once she said yes, the page says what was read, and with which account", said.includes("waiting for review") && said.includes("reader.desk"), said.slice(0, 400));
   const page1 = await must("GET", `/services/${service.id}`);
   check("the tools that account lists wait for review", page1.reading_account?.connected === true && page1.pending?.number === 1 && !page1.live, JSON.stringify(page1.reading_account));
   check("reading them is on record, with the account and no token", (await records("service.read")).length === 1 && !tokenLike.test(JSON.stringify(await audit())));

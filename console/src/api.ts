@@ -199,6 +199,8 @@ export interface Service {
     since?: string | null;
     used?: string | null;
     renews?: boolean;
+    /** An account that somebody signed in to for it and has not confirmed yet. Nothing is read with it. */
+    waits?: { mark: string; account: string; account_name: string; by: string; at: string; by_you: boolean };
   };
   /** Present while such a server names other sign-in addresses than the ones this service holds. */
   sign_in_moved?: {

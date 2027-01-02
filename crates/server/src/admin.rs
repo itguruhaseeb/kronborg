@@ -425,7 +425,7 @@ async fn list_services(State(app): State<App>, _op: Operator) -> Api {
     Ok(Json(json!(out)))
 }
 
-async fn find_service(app: &App, id: &str) -> Result<Service, ApiError> {
+pub(crate) async fn find_service(app: &App, id: &str) -> Result<Service, ApiError> {
     if let Some(s) = app.db.get::<Service>(Table::Services, id).await? {
         return Ok(s);
     }
@@ -450,7 +450,7 @@ async fn get_service(State(app): State<App>, op: Operator, Path(id): Path<String
         v["tokens_sent_to"] = to;
     }
     // An upstream MCP server where people sign in: whether the account that lists its tools is connected.
-    if let Some(reading) = crate::connections::reading_account(&app, &s).await? {
+    if let Some(reading) = crate::connections::reading_account(&app, &s, &watch, &op.label).await? {
         v["reading_account"] = reading;
     }
     // With two-person review whoever stored a change of the sign-in setting is not the one to approve it.

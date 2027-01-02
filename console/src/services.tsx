@@ -816,6 +816,7 @@ function ReadingAccount({ s, me, word, reload }: { s: Service; me: Me; word: str
               : "No tools have been read yet. When an administrator connects it, what it lists is put up for review."}
           </p>
         )}
+        {r.waits && <p className="note">An account that was signed in to waits to be confirmed, at the top of this page. Nothing is read with it yet.</p>}
         {held ? (
           <p className="note">Nobody new is signed in until what is said at the top of this page is decided.</p>
         ) : !admin ? (
@@ -830,10 +831,11 @@ function ReadingAccount({ s, me, word, reload }: { s: Service; me: Me; word: str
             <p className="note">
               You will be sent to {typed(s.identity?.authorization_url)} to sign in.{" "}
               {!s.live && "No reviewer has looked at this address yet: check that it is the vendor's own before you type a password there. "}
-              Use an account that sees what your people are to be offered, such as a service account, and not your own.
+              Use an account that sees what your people are to be offered, such as a service account, and not your own. The server is asked to
+              have you sign in even if this browser is signed in there, and you are shown the account before anything is read with it.
             </p>
             <button type="button" disabled={busy} onClick={() => run(() => connect({ service: s.slug, reader: true }))}>
-              {r.connected ? "Connect another account" : "Connect the reading account"}
+              {r.waits ? "Sign in as another account" : r.connected ? "Connect another account" : "Connect the reading account"}
             </button>
           </>
         )}
@@ -849,6 +851,79 @@ function ReadingAccount({ s, me, word, reload }: { s: Service; me: Me; word: str
         )}
       </div>
     </Panel>
+  );
+}
+
+/**
+ * Said at the top of the page after somebody signed in for the reading account. A browser that is
+ * signed in at the server can come back as another account than the one that was meant, so the
+ * one who signed in is shown the account and says whether it is the reading account. Nothing is
+ * read with it before that.
+ */
+function ReadingAccountWaits({ s, me, reload, say }: { s: Service; me: Me; reload: () => Promise<void>; say: (text: string) => void }) {
+  const { busy, error, run } = useAction();
+  const w = s.reading_account?.waits;
+  if (!w) return null;
+  const admin = me.roles.includes("admin");
+  const name = w.account_name || w.account;
+  const account = name ? <bdi className={w.account_name ? undefined : "mono"}>{name}</bdi> : "an account that the server's token does not name";
+  const yes = () =>
+    run(async () => {
+      const r = await api<{ read: { ok: boolean; revision?: number | null } }>("POST", `/services/${s.id}/confirm-reading-account`, { mark: w.mark });
+      say(
+        !r.read.ok
+          ? 'The reading account is connected, and the server\'s tools could not be listed with it. Nothing new is up for review. "Check for changes" tries again and says why.'
+          : r.read.revision
+            ? `The reading account is connected. What it lists is revision ${r.read.revision}, which is waiting for review.`
+            : "The reading account is connected. The checks for changes read the server's tools with it from now on.",
+      );
+      await reload();
+    });
+  const no = () =>
+    run(async () => {
+      await api("POST", `/services/${s.id}/reject-reading-account`, { mark: w.mark });
+      say("That account was not taken. Nothing was read with it.");
+      await reload();
+    });
+  return (
+    <div className="notice hold" role="status">
+      {w.by_you ? (
+        <>
+          <p>
+            <strong>You signed in as {account}. Is this the reading account?</strong> Nothing has been read with it yet. The gateway would list
+            this server's tools with it, for review and to notice changes.
+          </p>
+          <p>
+            A browser that was signed in at the server can come back as your own account.{" "}
+            {name
+              ? "If this is not the account you meant, say no. Then sign out at the server, or use a private window, and connect again."
+              : "The gateway cannot show which account it is. Say yes only if you typed the reading account's name and password just now."}{" "}
+            It waits for an hour from {when(w.at)}.
+          </p>
+        </>
+      ) : (
+        <p>
+          <strong>
+            <bdi>{w.by}</bdi> signed in as {account} for the reading account and has not confirmed it yet.
+          </strong>{" "}
+          Nothing is read with it. Only the person who signed in can say that it is the account they meant. It waits for an hour from{" "}
+          {when(w.at)}.
+        </p>
+      )}
+      <Problem text={error} />
+      {admin && (
+        <div className="actions">
+          {w.by_you && (
+            <button type="button" className="primary" disabled={busy} onClick={yes}>
+              Yes, read the tools with this account
+            </button>
+          )}
+          <button type="button" disabled={busy} onClick={no}>
+            {w.by_you ? "No, not this account" : "Turn it down"}
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1081,7 +1156,8 @@ export function ServicePage({ id, me, query }: { id: string; me: Me; query: stri
       {note && <p className="notice">{note}</p>}
       <SignInChange s={s} me={me} reload={reload} />
       <SignInMoved s={s} me={me} reload={reload} onTake={() => setTake(true)} />
-      {s.reading_account && !s.revisions?.length && !s.reading_account.connected && (
+      <ReadingAccountWaits s={s} me={me} reload={reload} say={setNote} />
+      {s.reading_account && !s.revisions?.length && !s.reading_account.connected && !s.reading_account.waits && (
         <p className="notice">
           This server is registered, and none of its tools has been read yet: it answers only to somebody who signed in. The next step is
           below, under Reading account.

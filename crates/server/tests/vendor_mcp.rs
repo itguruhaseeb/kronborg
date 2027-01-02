@@ -125,6 +125,9 @@ async fn company() -> Company {
 struct DeskKnows {
     /// The account that the person at the browser is signed in to at Desk.
     account: String,
+    /// The account that the person types where Desk has them sign in though the browser is signed
+    /// in, because the request asked for that. Empty: they type the one they are signed in to.
+    types: String,
     /// Code to PKCE challenge, redirect address, account and the server the token was asked for.
     codes: HashMap<String, (String, String, String, String)>,
     /// The access tokens and refresh tokens that are good, each to its account.
@@ -211,7 +214,9 @@ async fn desk_authorize(State(d): State<Desk>, Query(q): Query<HashMap<String, S
     let mut k = d.knows.lock().unwrap();
     k.asked.push(q.clone());
     let code = fresh("dc");
-    let account = k.account.clone();
+    // Asked to have the person sign in, Desk does, whoever the browser is signed in as (OpenID Connect, `prompt=login`).
+    let again = q.get("prompt").map(String::as_str) == Some("login") && !k.types.is_empty();
+    let account = if again { k.types.clone() } else { k.account.clone() };
     let resource = q.get("resource").cloned().unwrap_or_default();
     k.codes.insert(code.clone(), (q.get("code_challenge").cloned().unwrap_or_default(), q["redirect_uri"].clone(), account, resource));
     let mut to = url::Url::parse(&q["redirect_uri"]).unwrap();
@@ -512,6 +517,21 @@ impl Browser {
     }
 }
 
+/// The one who signed in for the reading account of `svc` says in their browser that the account is the reading account.
+async fn confirm(b: &mut Browser, g: &Gateway, svc: &str) -> Answer {
+    let mark = service(g, svc).await["reading_account"]["waits"]["mark"].clone();
+    b.change(g, "POST", &format!("/api/services/{svc}/confirm-reading-account"), json!({ "mark": mark })).await
+}
+
+/// Signs in for the reading account of the service `slug` as `account` and confirms it. Returns what the confirmation answered.
+async fn read_as(b: &mut Browser, g: &Gateway, d: &Desk, (slug, svc): (&str, &str), account: &str) -> Answer {
+    let done = b.connect_with(g, d, json!({ "service": slug, "reader": true }), account).await;
+    assert_eq!((done.status, done.location), (303, format!("/#/services/{svc}?reading=confirm")), "{}", done.body);
+    let said = confirm(b, g, svc).await;
+    assert_eq!(said.status, 200, "{}", said.body);
+    said
+}
+
 /// A browser in which `subject` is signed in to the console.
 async fn signed_in(g: &Gateway, c: &Company, subject: &str) -> Browser {
     let mut b = Browser::at(&g.url);
@@ -561,8 +581,8 @@ async fn ready(g: &Gateway, c: &Company, d: &Desk, reader: &str, server: Value) 
     let svc = register(g, d).await;
     c.groups("erin", &["kronborg-admin"]);
     let mut erin = signed_in(g, c, "erin").await;
-    let done = erin.connect_with(g, d, json!({ "service": "desk", "reader": true }), reader).await;
-    assert_eq!((done.status, done.location), (303, format!("/#/services/{svc}?reading=connected")), "{}", done.body);
+    let said = read_as(&mut erin, g, d, ("desk", &svc), reader).await;
+    assert_eq!(said.body["read"]["ok"], true, "{}", said.body);
     let page = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
     // Approved by somebody who neither stored the setting nor connected the reading account, as two-person review wants it.
     let (pending, second) = (page["pending"]["id"].as_str().expect("the tools wait for review"), g.operator("second", &["reviewer"]).await);
@@ -665,8 +685,8 @@ async fn registering_reads_where_people_sign_in() {
     assert!(d.knows.lock().unwrap().asked.is_empty(), "nobody was sent to the sign-in service yet");
 
     let mut erin = signed_in(&g, &c, "erin").await;
-    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "reader": true }), "reader-1").await;
-    assert_eq!((done.status, done.location), (303, format!("/#/services/{svc}?reading=connected")), "{}", done.body);
+    let said = read_as(&mut erin, &g, &d, ("desk", &svc), "reader-1").await;
+    assert_eq!(said.body, json!({ "ok": true, "read": { "ok": true, "revision": 1 } }));
     // How the gateway asked: as its client, with PKCE, for this server and no other, in both requests.
     let asked = d.knows.lock().unwrap().asked.clone();
     assert_eq!(asked.len(), 1);
@@ -675,6 +695,7 @@ async fn registering_reads_where_people_sign_in() {
         ("code", CLIENT, "S256")
     );
     assert_eq!(asked[0]["resource"], d.mcp);
+    assert_eq!(asked[0]["prompt"], "login", "for the reading account the server is asked to have the person sign in");
     assert_eq!(asked[0]["scope"], "desk.read desk.write offline_access");
     assert_eq!(asked[0]["redirect_uri"], format!("{}/api/connections/callback/desk", g.url));
     let codes = d.forms("authorization_code");
@@ -1260,6 +1281,10 @@ async fn another_sign_in_setting_on_a_live_service_waits_for_a_second_person() {
     c.groups("bob", &[]);
     let mut bob = signed_in(&g, &c, "bob").await;
 
+    // Erin signed in for the reading account once more and has not confirmed that account yet.
+    erin.connect_with(&g, &d, json!({ "service": "desk", "reader": true }), "reader-2").await;
+    assert_eq!(service(&g, &svc).await["reading_account"]["waits"]["account"], "acct-reader-2");
+
     // An administrator stores another place to sign in at, with another client. It is taken, and nothing of it is in effect.
     let r = g.api("PUT", &put, json!({ "identity": at_the_other_place(&d, "first-other"), "secret": "first-other-secret" })).await;
     assert_eq!(r.status, 202, "{}", r.body);
@@ -1331,6 +1356,15 @@ async fn another_sign_in_setting_on_a_live_service_waits_for_a_second_person() {
     }
     assert_eq!(records_of(&g, "connection.end").await.len(), 2, "alice's and the reading account's");
     assert!(needs_connection(&g.call(&alice, "desk_whoami", json!({})).await));
+    // The sign-in for the reading account that nobody had confirmed was made at the old place. It went too, and its tokens went back.
+    for _ in 0..100 {
+        if !records_of(&g, "reading_account.rejected").await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(page["reading_account"].get("waits").is_none(), "{page}");
+    assert!(d.tokens_of("reader-2").is_empty(), "the tokens of the account that nobody confirmed were handed back");
     // The record says who stored what and who approved it. The one who stored it stays the one who set the credential.
     let proposed = records_of(&g, "sign_in.proposed").await;
     assert_eq!(proposed.len(), 2);
@@ -1589,8 +1623,7 @@ async fn what_the_server_says_about_signing_in_is_checked() {
     let svc = made["id"].as_str().unwrap().to_string();
     d.set(|k| k.says = json!({}));
     d.set(|k| k.moved = true);
-    let done = erin.connect_with(&g, &d, json!({ "service": "desk-by-hand", "reader": true }), "reader-1").await;
-    assert_eq!(done.location, format!("/#/services/{svc}?reading=connected"), "{}", done.body);
+    read_as(&mut erin, &g, &d, ("desk-by-hand", &svc), "reader-1").await;
     g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok();
     assert!(service(&g, &svc).await.get("sign_in_moved").is_none());
     assert!(d.elsewhere().is_empty(), "{:?}", d.elsewhere());
@@ -1615,8 +1648,7 @@ async fn a_sign_in_service_that_says_it_names_itself_is_held_to_it() {
 
     // With it, the reading account is connected and the tools are read.
     d.set(|k| k.silent = false);
-    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "reader": true }), "reader-1").await;
-    assert_eq!(done.location, format!("/#/services/{svc}?reading=connected"), "{}", done.body);
+    read_as(&mut erin, &g, &d, ("desk", &svc), "reader-1").await;
     assert!(service(&g, &svc).await["pending"].is_object());
 }
 
@@ -1630,9 +1662,10 @@ async fn a_reading_account_whose_token_the_server_does_not_take_is_said_on_the_p
 
     // The sign-in works, and the MCP server takes no token at all: not the first, not a renewed one.
     d.set(|k| k.deaf = true);
-    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "reader": true }), "reader-1").await;
-    assert_eq!(done.location, format!("/#/services/{svc}?reading=connected-unread"), "{}", done.body);
+    let said = read_as(&mut erin, &g, &d, ("desk", &svc), "reader-1").await;
+    assert_eq!(said.body, json!({ "ok": true, "read": { "ok": false } }), "connected, and not read");
     let page = service(&g, &svc).await;
+    assert_eq!(page["reading_account"]["connected"], true, "{page}");
     assert_eq!(page["last_check"]["result"], "error", "{page}");
     assert!(
         page["last_check"]["message"].as_str().unwrap().contains("did not take the reading account's token, nor a renewed one"),
@@ -1649,4 +1682,249 @@ async fn a_reading_account_whose_token_the_server_does_not_take_is_said_on_the_p
     let page = service(&g, &svc).await;
     assert_eq!(page["pending"]["origin"], "upload", "{page}");
     assert!(page["live"].is_null(), "nothing is live before a reviewer approved it: {page}");
+}
+
+/// The account that waits to be confirmed as the reading account of `svc`, as the service's page shows it.
+async fn waiting_account(g: &Gateway, svc: &str) -> Value {
+    service(g, svc).await["reading_account"]["waits"].clone()
+}
+
+// A browser that is signed in at the server comes back as that account, whichever was meant. So
+// the server is asked to have the person sign in, and the account that comes back is shown to the
+// one who signed in before anything is read with it.
+#[tokio::test]
+async fn the_reading_account_is_asked_to_sign_in_and_is_used_only_after_it_is_confirmed() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let svc = register(&g, &d).await;
+    for admin in ["erin", "dana"] {
+        c.groups(admin, &["kronborg-admin"]);
+    }
+    let (mut erin, mut dana) = (signed_in(&g, &c, "erin").await, signed_in(&g, &c, "dana").await);
+    let pat = g.operator("pat", &["publisher", "reviewer"]).await;
+    let (confirm_at, reject_at) = (format!("/services/{svc}/confirm-reading-account"), format!("/services/{svc}/reject-reading-account"));
+
+    // Erin's browser is signed in at Desk as herself. Asked to sign in, she types the reading account's name.
+    d.set(|k| k.types = "reader-1".into());
+    let done = erin.connect_with(&g, &d, json!({ "service": "desk", "reader": true }), "erin-own").await;
+    assert_eq!((done.status, done.location), (303, format!("/#/services/{svc}?reading=confirm")), "{}", done.body);
+    assert_eq!(d.knows.lock().unwrap().asked[0]["prompt"], "login", "the server is asked to have her sign in");
+
+    // What came back is shown to her, and it is no connection yet.
+    let page = erin.get(&g, &format!("/api/services/{svc}")).await.body;
+    let waits = page["reading_account"]["waits"].clone();
+    assert_eq!(page["reading_account"]["connected"], false, "{page}");
+    assert_eq!(
+        (waits["account"].as_str(), waits["by"].as_str(), waits["by_you"].as_bool()),
+        (Some("acct-reader-1"), Some("user:erin"), Some(true)),
+        "{page}"
+    );
+    assert!(page["pending"].is_null(), "{page}");
+    assert!(g.app.db.connections(Some(&svc)).await.unwrap().is_empty(), "it is no connection");
+    // A check reads nothing with it either.
+    let check = g.api("POST", &format!("/services/{svc}/check"), json!({})).await;
+    assert!(check.body.to_string().contains("no reading account is connected"), "{}", check.body);
+    assert!(d.knows.lock().unwrap().listed.is_empty(), "nothing is read with an account that nobody confirmed");
+    let signed = records_of(&g, "reading_account.signed_in").await;
+    assert_eq!(signed.len(), 1, "{signed:?}");
+    assert_eq!(
+        (signed[0]["actor"].as_str(), signed[0]["detail"]["account"].as_str(), &signed[0]["detail"]["mark"]),
+        (Some("user:erin"), Some("acct-reader-1"), &waits["mark"]),
+        "{signed:?}"
+    );
+
+    // Only she can say which account she typed the password of: not another administrator, and not
+    // an operator's token. Nobody decides without the admin role. A decision names the sign-in it is about.
+    let yes = json!({ "mark": waits["mark"] });
+    let r = dana.change(&g, "POST", &format!("/api{confirm_at}"), yes.clone()).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("Only the person who signed in"), "{}", r.body);
+    assert_eq!(dana.get(&g, &format!("/api/services/{svc}")).await.body["reading_account"]["waits"]["by_you"], false);
+    assert_eq!(g.api("POST", &confirm_at, yes.clone()).await.status, 403);
+    assert_eq!(g.api_as(&pat, "POST", &confirm_at, yes.clone()).await.status, 403);
+    assert_eq!(g.api_as(&pat, "POST", &reject_at, yes.clone()).await.status, 403);
+    let r = erin.change(&g, "POST", &format!("/api{confirm_at}"), json!({ "mark": "con_another" })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(d.knows.lock().unwrap().listed.is_empty());
+    assert_eq!(waiting_account(&g, &svc).await["mark"], waits["mark"], "it still waits");
+
+    // She confirms. Now it is the reading account: the tools are read with it and wait for review.
+    let said = confirm(&mut erin, &g, &svc).await;
+    assert_eq!((said.status, &said.body), (200, &json!({ "ok": true, "read": { "ok": true, "revision": 1 } })));
+    assert_eq!(d.knows.lock().unwrap().listed, ["reader-1"]);
+    let page = service(&g, &svc).await;
+    let reading = &page["reading_account"];
+    assert_eq!(
+        (reading["connected"].as_bool(), reading["account"].as_str(), reading["made_by"].as_str(), reading.get("waits")),
+        (Some(true), Some("acct-reader-1"), Some("user:erin"), None),
+        "{page}"
+    );
+    assert_eq!(reading["id"], waits["mark"], "the connection is the sign-in that she confirmed");
+    assert!(page["pending"].is_object(), "{page}");
+    let made = records_of(&g, "connection.create").await;
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert_eq!(
+        (made[0]["actor"].as_str(), made[0]["detail"]["owner"].as_str(), made[0]["detail"]["confirmed"].as_bool()),
+        (Some("user:erin"), Some("the reading account"), Some(true)),
+        "{made:?}"
+    );
+    // Said once.
+    assert_eq!(erin.change(&g, "POST", &format!("/api{confirm_at}"), yes).await.status, 409);
+    assert_eq!(records_of(&g, "connection.create").await.len(), 1);
+
+    // No answer and no record holds a token or the client secret.
+    let everything = format!("{page}{waits}{}", serde_json::to_string(&g.audit("limit=200").await).unwrap());
+    for secret in d.tokens().iter().map(String::as_str).chain([SECRET]) {
+        assert!(!everything.contains(secret), "an answer or a record holds {secret}");
+    }
+}
+
+// The account that came back is not the one that was meant. It is turned down and its tokens go
+// back, and the reading account that was confirmed before goes on reading all the while.
+#[tokio::test]
+async fn an_account_that_is_not_the_reading_account_is_turned_down() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _, mut erin) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let (confirm_at, reject_at) =
+        (format!("/api/services/{svc}/confirm-reading-account"), format!("/services/{svc}/reject-reading-account"));
+    let rejected_for = |records: &[Value], account: &str| -> Option<Value> {
+        records.iter().find(|r| r["detail"]["account"] == format!("acct-{account}")).cloned()
+    };
+
+    // A person's own account is not asked for again: their browser is signed in at the server as them.
+    connected(&g, &c, &d, "alice", "a-1").await;
+    let asked = d.knows.lock().unwrap().asked.clone();
+    assert_eq!((asked[0].get("prompt").map(String::as_str), asked[1].get("prompt")), (Some("login"), None), "{asked:?}");
+
+    // Erin connects the reading account again. Her browser is signed in at Desk as herself, and
+    // this time she signs in as herself where Desk asks.
+    let again = json!({ "service": "desk", "reader": true });
+    let done = erin.connect_with(&g, &d, again.clone(), "erin-own").await;
+    assert_eq!(done.location, format!("/#/services/{svc}?reading=confirm"), "{}", done.body);
+    let page = service(&g, &svc).await;
+    let wrong = page["reading_account"]["waits"].clone();
+    assert_eq!(
+        (page["reading_account"]["account"].as_str(), wrong["account"].as_str()),
+        (Some("acct-reader-1"), Some("acct-erin-own")),
+        "{page}"
+    );
+    // The reading account that she confirmed goes on reading meanwhile.
+    d.set(|k| k.description = "Closes a ticket for good.".into());
+    assert_eq!(g.api("POST", &format!("/services/{svc}/check"), json!({})).await.ok()["result"], "changed");
+    let listed = d.knows.lock().unwrap().listed.clone();
+    assert!(listed.last().is_some_and(|l| l == "reader-1") && !listed.iter().any(|l| l == "erin-own"), "{listed:?}");
+
+    // Any administrator turns it down. Its tokens are handed back, and the record says why.
+    g.api("POST", &reject_at, json!({ "mark": wrong["mark"] })).await.ok();
+    let page = service(&g, &svc).await;
+    assert!(page["reading_account"].get("waits").is_none() && page["reading_account"]["account"] == "acct-reader-1", "{page}");
+    assert!(d.tokens_of("erin-own").is_empty() && !d.tokens_of("reader-1").is_empty(), "handed back, and only these");
+    let rejected = records_of(&g, "reading_account.rejected").await;
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    let r = rejected_for(&rejected, "erin-own").expect("on record");
+    assert_eq!((r["actor"].as_str(), r["detail"]["signed_in_by"].as_str()), (Some("operator:bootstrap"), Some("user:erin")), "{r}");
+    assert!(r["detail"]["reason"].as_str().unwrap().contains("not the reading account"), "{r}");
+    // What was turned down is not confirmed afterwards, and not turned down twice.
+    let r = erin.change(&g, "POST", &confirm_at, json!({ "mark": wrong["mark"] })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(g.api("POST", &reject_at, json!({ "mark": wrong["mark"] })).await.status, 409);
+
+    // One sign-in waits at a time. A second one takes the place of the first, whose tokens go back.
+    erin.connect_with(&g, &d, again.clone(), "wrong-1").await;
+    erin.connect_with(&g, &d, again.clone(), "wrong-2").await;
+    let second = waiting_account(&g, &svc).await;
+    assert_eq!(second["account"], "acct-wrong-2", "{second}");
+    assert!(d.tokens_of("wrong-1").is_empty() && !d.tokens_of("wrong-2").is_empty());
+    let r = rejected_for(&records_of(&g, "reading_account.rejected").await, "wrong-1").expect("on record");
+    assert!(r["detail"]["reason"].as_str().unwrap().contains("signed in to again"), "{r}");
+    // A decision names the sign-in by its mark. Under the mark of one that is gone, nothing is taken away.
+    assert_eq!(g.api("POST", &reject_at, json!({ "mark": wrong["mark"] })).await.status, 409);
+    // The gateway leaves it alone while the hour is not over.
+    kronborg::connections::sweep(&g.app).await;
+    assert_eq!(waiting_account(&g, &svc).await["account"], "acct-wrong-2");
+    assert!(!d.tokens_of("wrong-2").is_empty(), "nothing was handed back");
+    // And confirming takes the admin role when it is done, not only when the sign-in began.
+    c.groups("erin", &["kronborg-publisher"]);
+    let mut no_longer = signed_in(&g, &c, "erin").await;
+    let r = no_longer.change(&g, "POST", &confirm_at, json!({ "mark": second["mark"] })).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(waiting_account(&g, &svc).await["account"], "acct-wrong-2");
+    c.groups("erin", &["kronborg-admin"]);
+    let mut erin = signed_in(&g, &c, "erin").await;
+
+    // Left for more than an hour, it is confirmed no more, and the gateway lets go of it.
+    let an_hour_ago = |w: &mut kronborg::domain::Watch| {
+        w.reader_waits.as_mut().unwrap().at -= 3601;
+        true
+    };
+    g.app.db.modify_watch(&svc, an_hour_ago).await.unwrap();
+    assert!(waiting_account(&g, &svc).await.is_null());
+    let r = erin.change(&g, "POST", &confirm_at, json!({ "mark": second["mark"] })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    kronborg::connections::sweep(&g.app).await;
+    assert!(g.app.db.watch(&svc).await.unwrap().reader_waits.is_none());
+    assert!(d.tokens_of("wrong-2").is_empty());
+    let r = rejected_for(&records_of(&g, "reading_account.rejected").await, "wrong-2").expect("on record");
+    assert_eq!(r["actor"], "gateway", "{r}");
+    assert!(r["detail"]["reason"].as_str().unwrap().contains("within an hour"), "{r}");
+
+    // A sign-in whose tokens were not made for this service as it is set now is no connection
+    // here, however it came to wait.
+    erin.connect_with(&g, &d, again, "wrong-3").await;
+    let third = waiting_account(&g, &svc).await;
+    let for_another = g.app.keys.seal("connection|made for another setting", b"a token");
+    let swapped = |w: &mut kronborg::domain::Watch| {
+        w.reader_waits.as_mut().unwrap().access = for_another.clone();
+        true
+    };
+    g.app.db.modify_watch(&svc, swapped).await.unwrap();
+    let r = erin.change(&g, "POST", &confirm_at, json!({ "mark": third["mark"] })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("changed after the sign-in"), "{}", r.body);
+    assert!(waiting_account(&g, &svc).await.is_null());
+
+    // Through all of it the reading account stayed the one that she confirmed.
+    assert_eq!(service(&g, &svc).await["reading_account"]["account"], "acct-reader-1");
+    let made = records_of(&g, "connection.create").await;
+    assert_eq!(made.iter().filter(|r| r["detail"]["owner"] == "the reading account").count(), 1, "{made:?}");
+    assert!(!d.tokens_of("reader-1").is_empty());
+}
+
+// A sign-in that waits was made with the setting as it was. Another setting takes it along, as it
+// ends the accounts that are connected.
+#[tokio::test]
+async fn another_sign_in_setting_takes_an_unconfirmed_reading_account_with_it() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, _, _, mut erin) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let before = service(&g, &svc).await;
+    let put = format!("/services/{svc}/credential");
+    erin.connect_with(&g, &d, json!({ "service": "desk", "reader": true }), "reader-2").await;
+    let waits = waiting_account(&g, &svc).await;
+    assert_eq!(waits["account"], "acct-reader-2", "{waits}");
+
+    // A new client secret alone is no other setting, and it still waits.
+    g.api("PUT", &put, json!({ "identity": before["identity"], "secret": SECRET })).await.ok();
+    assert_eq!(waiting_account(&g, &svc).await["mark"], waits["mark"]);
+
+    // Another place to sign in: nothing waits any more, and its tokens go back with the others.
+    g.api("PUT", &put, json!({ "identity": at_the_other_place(&d, "other"), "secret": "other-secret" })).await.ok();
+    assert!(waiting_account(&g, &svc).await.is_null());
+    for _ in 0..100 {
+        if !records_of(&g, "reading_account.rejected").await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let rejected = records_of(&g, "reading_account.rejected").await;
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert_eq!(
+        (rejected[0]["actor"].as_str(), rejected[0]["detail"]["account"].as_str()),
+        (Some("operator:bootstrap"), Some("acct-reader-2"))
+    );
+    assert!(rejected[0]["detail"]["reason"].as_str().unwrap().contains("the way this service connects accounts was changed"));
+    assert!(d.tokens_of("reader-2").is_empty(), "handed back");
+    let r = erin.change(&g, "POST", &format!("/api/services/{svc}/confirm-reading-account"), json!({ "mark": waits["mark"] })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
 }

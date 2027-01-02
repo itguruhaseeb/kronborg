@@ -225,6 +225,10 @@ pub struct Watch {
     /// while it waits for another person. Nothing of it is in effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in_change: Option<SignInChange>,
+    /// For an upstream MCP server where people sign in: an account that somebody signed in to as
+    /// the reading account and has not confirmed yet. Nothing is read with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_waits: Option<ReaderWaits>,
     /// What a later version keeps here. A replica of this version beside one of a later version
     /// writes it back as it found it.
     #[serde(flatten)]
@@ -278,6 +282,32 @@ impl SignInChange {
     pub fn shown(&self) -> serde_json::Value {
         serde_json::json!({ "identity": self.identity, "by": self.by, "at": self.at, "mark": self.mark })
     }
+}
+
+/// A sign-in for the reading account of an upstream MCP server, from the moment the browser came
+/// back until the one who signed in has looked at the account's name and said that this is the
+/// reading account. A browser that is signed in at the server already can come back with another
+/// account than the one that was meant, so nothing is read with it before that. It is no
+/// connection yet: what reads the tools does not find it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReaderWaits {
+    /// The id of the connection that it becomes. It names exactly this sign-in, so that a decision is about it and no other.
+    pub id: String,
+    /// The tokens, sealed as a connection's are. Never shown.
+    pub access: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refresh: String,
+    pub expires_at: i64,
+    pub scope: String,
+    /// Who the server's sign-in service says this is, and what it calls the account, both cleaned as every text from outside.
+    pub account: String,
+    pub account_name: String,
+    /// A connection's `account_key`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_key: String,
+    /// Who signed in, and when, in seconds since 1970.
+    pub by: String,
+    pub at: i64,
 }
 
 /// The last change of a service's credential.

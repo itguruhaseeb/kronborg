@@ -661,6 +661,11 @@ impl Db {
                     }
                 }
             }
+            // A sign-in for the reading account that nobody confirmed yet was made with the setting
+            // as it was. With another setting it can become no connection, like the ones that end.
+            if !matches!(w.waiting, Waiting::Stays) {
+                watch.reader_waits = None;
+            }
             watch.credential = Some(CredentialChange { by: w.by.to_string(), at, stored: w.secret.is_some() });
             let noted = match &before {
                 Some(b) => {

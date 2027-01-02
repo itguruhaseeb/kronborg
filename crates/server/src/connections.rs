@@ -15,7 +15,7 @@ use crate::audit::{Event, Stored, Together};
 use crate::auth::Operator;
 use crate::codeflow::{self, FlowError, Pending, Provider};
 use crate::db::{ConnectionRow, Table};
-use crate::domain::{PerCaller, Role, Service, UpstreamIdentity, new_id};
+use crate::domain::{PerCaller, ReaderWaits, Role, Service, UpstreamIdentity, Watch, new_id};
 use crate::egress::origin;
 use crate::signin::Identity;
 use crate::state::{App, Caller, LiveService};
@@ -223,16 +223,52 @@ fn reads(s: &Service) -> bool {
     settings(s.identity.as_ref()).is_some_and(|set| set.for_mcp())
 }
 
-/// The reading account of a service as its page shows it. `None` where the service has none to connect.
-pub async fn reading_account(app: &App, s: &Service) -> anyhow::Result<Option<Value>> {
+/// The reading account of a service as its page shows it to `reader`. `None` where the service
+/// has none to connect. `waits` is an account that somebody signed in to and has not confirmed.
+pub async fn reading_account(app: &App, s: &Service, watch: &Watch, reader: &str) -> anyhow::Result<Option<Value>> {
     if !reads(s) {
         return Ok(None);
     }
-    Ok(Some(match app.db.connection(&s.id, READER).await? {
+    let mut v = match app.db.connection(&s.id, READER).await? {
         Some(row) => json!({ "connected": true, "id": row.id, "account": row.upstream_subject, "account_name": row.account_name,
             "made_by": row.made_by, "since": at(row.created_at), "used": at(row.used_at), "renews": !row.refresh.is_empty() }),
         None => json!({ "connected": false }),
-    }))
+    };
+    if let Some(w) = watch.reader_waits.as_ref().filter(|w| unconfirmed(w)) {
+        // Never a token. The mark is what a decision names.
+        v["waits"] = json!({ "mark": w.id, "account": w.account, "account_name": w.account_name, "by": w.by, "at": at(w.at),
+            "by_you": crate::auth::same_person(&w.by, reader) });
+    }
+    Ok(Some(v))
+}
+
+/// How long a sign-in for the reading account waits for the one who signed in to confirm it.
+/// After that it is let go of and its tokens are handed back.
+const UNCONFIRMED_SECONDS: i64 = 3600;
+
+/// Whether a sign-in for the reading account can still be confirmed.
+fn unconfirmed(w: &ReaderWaits) -> bool {
+    w.at + UNCONFIRMED_SECONDS > now()
+}
+
+/// A sign-in for the reading account as the connection that it becomes once it is confirmed.
+fn as_connection(w: &ReaderWaits, service_id: &str) -> ConnectionRow {
+    ConnectionRow {
+        id: w.id.clone(),
+        service: service_id.into(),
+        owner: READER.into(),
+        made_by: w.by.clone(),
+        access: w.access.clone(),
+        refresh: w.refresh.clone(),
+        expires_at: w.expires_at,
+        scope: w.scope.clone(),
+        upstream_subject: w.account.clone(),
+        account_name: w.account_name.clone(),
+        account_key: w.account_key.clone(),
+        created_at: w.at,
+        used_at: w.at,
+        renewing_until: 0,
+    }
 }
 
 /// Whether any service lets people connect an account. While one does, a person without a
@@ -549,7 +585,7 @@ struct Held {
 
 /// Reads what it takes to hand a connection back, with the settings and the secret that are
 /// stored now. `None` where the service names no address for that.
-async fn held(app: &App, svc: &Service, row: &ConnectionRow) -> Option<Result<Held, String>> {
+async fn held(app: &App, svc: &Service, row: &ConnectionRow) -> Back {
     let set = settings(svc.identity.as_ref()).filter(|set| !set.revocation_url.is_empty())?;
     let Some((secret, bound)) = crate::registry::stored_secret(app, &svc.id).await.ok().flatten() else {
         return Some(Err("the service's client secret could not be read, so the tokens were not handed back".into()));
@@ -662,8 +698,15 @@ async fn returned(app: &App, row: &ConnectionRow, by: &str, slug: &str, back: Re
 /// gateway could no longer open the tokens, and the API would keep honouring them.
 pub struct Leaving {
     slug: String,
-    rows: Vec<(ConnectionRow, Option<Result<Held, String>>)>,
+    rows: Vec<(ConnectionRow, Back)>,
+    /// A sign-in for the reading account that nobody confirmed. The change takes it out of the
+    /// watch, or the service goes with its watch; its tokens are handed back like the others.
+    waits: Option<(Service, ReaderWaits, Back)>,
 }
+
+/// What it takes to hand a connection's tokens back, or why that cannot be done, where the API
+/// has an address for it.
+type Back = Option<Result<Held, String>>;
 
 pub async fn leaving(app: &App, svc: &Service) -> Leaving {
     let mut rows = vec![];
@@ -671,7 +714,14 @@ pub async fn leaving(app: &App, svc: &Service) -> Leaving {
         let back = held(app, svc, &row).await;
         rows.push((row, back));
     }
-    Leaving { slug: svc.slug.clone(), rows }
+    let waits = match app.db.watch(&svc.id).await.ok().and_then(|w| w.reader_waits) {
+        Some(w) => {
+            let back = held(app, svc, &as_connection(&w, &svc.id)).await;
+            Some((svc.clone(), w, back))
+        }
+        None => None,
+    };
+    Leaving { slug: svc.slug.clone(), rows, waits }
 }
 
 impl Leaving {
@@ -687,13 +737,24 @@ impl Leaving {
                 hand.push((row, back));
             }
         }
-        if hand.is_empty() {
+        // Only what the change really took away: one that somebody signed in to since is another.
+        let gone = match self.waits {
+            Some((svc, w, back)) => {
+                let still = app.db.watch(&svc.id).await.ok().and_then(|x| x.reader_waits).is_some_and(|now| now.id == w.id);
+                (!still).then_some((svc, w, back))
+            }
+            None => None,
+        };
+        if hand.is_empty() && gone.is_none() {
             return;
         }
-        let (app, by, slug) = (app.clone(), by.to_string(), self.slug);
+        let (app, by, slug, why) = (app.clone(), by.to_string(), self.slug, why.to_string());
         tokio::spawn(async move {
             for (row, back) in hand {
                 returned(&app, &row, &by, &slug, back).await;
+            }
+            if let Some((svc, w, back)) = gone {
+                let_go(&app, &svc, &w, back, &by, &why).await;
             }
         });
     }
@@ -717,6 +778,18 @@ pub async fn sweep(app: &App) {
     for row in rows {
         if !services.iter().any(|s| s.id == row.service && settings(s.identity.as_ref()).is_some()) {
             end(app, &row, "gateway", "the service is gone, or it no longer lets people connect an account").await;
+        }
+    }
+    // A sign-in for the reading account that the one who signed in never confirmed.
+    let Ok(watches) = app.db.watches().await else { return };
+    for (id, watch) in watches {
+        let (Some(old), Some(svc)) = (watch.reader_waits.filter(|w| !unconfirmed(w)), services.iter().find(|s| s.id == id)) else {
+            continue;
+        };
+        let back = held(app, svc, &as_connection(&old, &svc.id)).await;
+        let taken = app.db.modify_watch(&svc.id, |w| w.reader_waits.take_if(|w| w.id == old.id).is_some()).await;
+        if taken.is_ok_and(|w| w.reader_waits.is_none()) {
+            let_go(app, svc, &old, back, "gateway", "nobody confirmed it within an hour").await;
         }
     }
 }
@@ -953,7 +1026,13 @@ async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>)
     let Some((secret, bound)) = crate::registry::stored_secret(&app, &svc.id).await? else {
         return Err(bad("This service's client secret has not been stored yet, so nobody can connect an account."));
     };
-    let (url, pending) = codeflow::start(&set.provider(&secret), &redirect_uri(&app, &svc.slug), &set.asked_for())
+    let mut asked = set.asked_for();
+    if b.reader {
+        // The administrator's browser may be signed in at the server as themselves. The reading
+        // account is another one, so the server is asked to have them sign in, whoever is signed in there.
+        asked.push(("prompt", "login"));
+    }
+    let (url, pending) = codeflow::start(&set.provider(&secret), &redirect_uri(&app, &svc.slug), &asked)
         .map_err(|_| bad("This service's authorization address cannot be used. An administrator has to correct it."))?;
     let remembered = json!({
         "flow": pending, "service": svc.id, "mark": set.mark(&bound), "owner": owner, "agent": back, "reader": b.reader,
@@ -1116,6 +1195,17 @@ async fn callback(
         used_at: at,
         renewing_until: 0,
     };
+    if reading {
+        // Not a connection yet. The one who signed in is shown the account's name first, and says
+        // whether this is the reading account. Until then nothing is read with it.
+        return match hold(&app, &svc, row, &who.label).await {
+            Ok(()) => back(&safe, &from, "confirm"),
+            Err(e) => {
+                tracing::error!(error = %e, "cannot keep a sign-in for the reading account, so it was let go of");
+                back(&safe, &from, "unreachable")
+            }
+        };
+    }
     // What this owner had at the service before is replaced, and handed back afterwards.
     let before = app.db.connection(&svc.id, &owner).await.ok().flatten();
     let connected = Event {
@@ -1143,14 +1233,189 @@ async fn callback(
     {
         tracing::warn!(reason = e, "the tokens of a replaced connection were not handed back");
     }
-    if reading {
-        // The first reading of the server's tools, which a reviewer then looks at.
-        if let Err(e) = crate::registry::first_read(&app, &svc, &who.label).await {
-            tracing::warn!(error = %e, service = %svc.slug, "the reading account is connected, and the tools could not be read with it");
-            return back(&safe, &from, "connected-unread");
-        }
-    }
     back(&safe, &from, "connected")
+}
+
+// ---------- The reading account is confirmed before it is used ----------
+
+/// Keeps a sign-in for the reading account until the one who signed in has confirmed the account.
+/// One waits at a time: an earlier one that nobody confirmed is let go of.
+async fn hold(app: &App, svc: &Service, row: ConnectionRow, by: &str) -> anyhow::Result<()> {
+    let waits = ReaderWaits {
+        id: row.id,
+        access: row.access,
+        refresh: row.refresh,
+        expires_at: row.expires_at,
+        scope: row.scope,
+        account: row.upstream_subject,
+        account_name: row.account_name,
+        account_key: row.account_key,
+        by: by.into(),
+        at: row.created_at,
+    };
+    let mut replaced = None;
+    app.db
+        .modify_watch(&svc.id, |w| {
+            replaced = w.reader_waits.replace(waits.clone());
+            true
+        })
+        .await?;
+    let signed_in = Event {
+        kind: "admin",
+        actor: by.into(),
+        action: "reading_account.signed_in".into(),
+        target: svc.slug.clone(),
+        outcome: "ok".into(),
+        detail: json!({ "mark": waits.id, "account": waits.account, "scope": waits.scope, "renews": !waits.refresh.is_empty(),
+            "replaces": replaced.as_ref().map(|r| r.id.as_str()) }),
+    };
+    if let Err(e) = app.audit.record(signed_in).await {
+        // Without its record it does not wait either.
+        app.db.modify_watch(&svc.id, |w| w.reader_waits.take_if(|r| r.id == waits.id).is_some()).await?;
+        let back = held(app, svc, &as_connection(&waits, &svc.id)).await;
+        if let Some(Ok(held)) = back {
+            let _ = hand_back(app, &held).await;
+        }
+        return Err(e.into());
+    }
+    if let Some(old) = replaced {
+        let back = held(app, svc, &as_connection(&old, &svc.id)).await;
+        let_go(app, svc, &old, back, by, "the reading account was signed in to again before this one was confirmed").await;
+    }
+    Ok(())
+}
+
+/// Records that a sign-in for the reading account became nothing, and hands its tokens back to
+/// the server's sign-in service where the service names an address for that. It is out of the
+/// watch already when this is called.
+async fn let_go(app: &App, svc: &Service, w: &ReaderWaits, back: Back, by: &str, why: &str) {
+    let detail = json!({ "mark": w.id, "account": w.account, "signed_in_by": w.by, "signed_in_at": at(w.at), "reason": why });
+    record(app, by, "reading_account.rejected", &svc.slug, "ok", detail).await;
+    if let Some(back) = back {
+        returned(app, &as_connection(w, &svc.id), by, &svc.slug, back).await;
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecideReader {
+    /// The `reading_account.waits.mark` that the decision is about.
+    mark: String,
+}
+
+const NO_SUCH_SIGN_IN: &str = "No sign-in for the reading account waits under this mark. It may have been decided, replaced by another sign-in, or left for longer than an hour. Load the service again.";
+
+/// The one who signed in for the reading account says that the account they were shown is the
+/// reading account. From here on the gateway reads the server's tools with it: it becomes the
+/// reading account's connection, in place of the one that was, and where the service has no
+/// revision yet its tools are read and put up for review.
+async fn confirm_reader(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<DecideReader>) -> Api {
+    need(&op, Role::Admin)?;
+    let svc = crate::admin::find_service(&app, &id).await?;
+    let waits = app.db.watch(&svc.id).await?.reader_waits.filter(|w| w.id == b.mark && unconfirmed(w));
+    let Some(seen) = waits else { return Err(conflict(NO_SUCH_SIGN_IN)) };
+    // Whoever typed the password saw which account it was. Nobody else can say that for them.
+    if !crate::auth::same_person(&seen.by, &op.label) {
+        return Err(forbidden(
+            "Only the person who signed in can confirm that the account is the reading account. \
+             Another administrator can turn it down, or sign in for the reading account themselves.",
+        ));
+    }
+    let secret = crate::registry::stored_secret(&app, &svc.id).await?;
+    let (Some(set), Some((_, bound))) = (settings(svc.identity.as_ref()).filter(Settings::for_mcp), secret) else {
+        return Err(conflict("This service no longer has a reading account to connect."));
+    };
+    // Taken out in one step, so that of a confirmation and a refusal at the same moment one holds.
+    let mut taken = None;
+    app.db
+        .modify_watch(&svc.id, |w| {
+            taken = w.reader_waits.take_if(|w| w.id == b.mark && unconfirmed(w));
+            taken.is_some()
+        })
+        .await?;
+    let Some(w) = taken else { return Err(conflict(NO_SUCH_SIGN_IN)) };
+    let row = as_connection(&w, &svc.id);
+    // Made under the setting that is stored now, or it is no connection at this service.
+    let ctx = context(&svc.id, set.sealed_for(&bound), set.token_url, READER);
+    if app.keys.open(&ctx, &row.access).is_err() {
+        let_go(&app, &svc, &w, None, &op.label, "the sign-in setting changed after the sign-in").await;
+        return Err(conflict(
+            "The sign-in setting of this service changed after the sign-in, so the account was not taken. Connect the reading account again.",
+        ));
+    }
+    let before = app.db.connection(&svc.id, READER).await?;
+    let connected = Event {
+        kind: "admin",
+        actor: op.label.clone(),
+        action: "connection.create".into(),
+        target: svc.slug.clone(),
+        outcome: "ok".into(),
+        detail: json!({
+            "connection": row.id, "owner": shown(&app, READER), "account": row.upstream_subject, "scope": row.scope,
+            "renews": !row.refresh.is_empty(), "replaces": before.as_ref().map(|b| b.id.as_str()),
+            "confirmed": true, "signed_in_at": at(w.at),
+        }),
+    };
+    let stored = match app.audit.reserve().await {
+        Ok(slot) => {
+            let stored = slot.fill_with(connected, Together::Connection(Box::new(row)));
+            matches!(tokio::time::timeout(Duration::from_secs(10), stored).await, Ok(Ok(Stored::Yes)))
+        }
+        Err(_) => false,
+    };
+    if !stored {
+        // It waits again, unless somebody signed in meanwhile.
+        tracing::error!("cannot store the reading account's connection with its audit record, so it still waits");
+        app.db
+            .modify_watch(&svc.id, |x| {
+                let free = x.reader_waits.is_none();
+                if free {
+                    x.reader_waits = Some(w.clone());
+                }
+                free
+            })
+            .await?;
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The audit log takes no record, so the reading account was not connected. Try again.".into(),
+        ));
+    }
+    if let Some(old) = before.filter(|old| old.id != w.id && !set.revocation_url.is_empty())
+        && let Err(e) = revoke(&app, &svc, &old).await
+    {
+        tracing::warn!(reason = e, "the tokens of the reading account that was replaced were not handed back");
+    }
+    // The first reading of the server's tools, which a reviewer then looks at.
+    let read = match crate::registry::first_read(&app, &svc, &op.label).await {
+        Ok(r) => json!({ "ok": true, "revision": r.map(|r| r.number) }),
+        Err(e) => {
+            tracing::warn!(error = %e, service = %svc.slug, "the reading account is connected, and the tools could not be read with it");
+            json!({ "ok": false })
+        }
+    };
+    Ok(Json(json!({ "ok": true, "read": read })))
+}
+
+/// An administrator says that the account somebody signed in to is not the reading account.
+/// Nothing was read with it, and its tokens are handed back.
+async fn reject_reader(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<DecideReader>) -> Api {
+    need(&op, Role::Admin)?;
+    let svc = crate::admin::find_service(&app, &id).await?;
+    // Read while it is still there: what it takes to hand the tokens back.
+    let back = match app.db.watch(&svc.id).await?.reader_waits.filter(|w| w.id == b.mark) {
+        Some(w) => held(&app, &svc, &as_connection(&w, &svc.id)).await,
+        None => return Err(conflict(NO_SUCH_SIGN_IN)),
+    };
+    let mut taken = None;
+    app.db
+        .modify_watch(&svc.id, |w| {
+            taken = w.reader_waits.take_if(|w| w.id == b.mark);
+            taken.is_some()
+        })
+        .await?;
+    let Some(w) = taken else { return Err(conflict(NO_SUCH_SIGN_IN)) };
+    let_go(&app, &svc, &w, back, &op.label, "an administrator said that it is not the reading account").await;
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -1204,6 +1469,8 @@ pub fn router() -> Router<App> {
         .route("/connections/end", post(end_mine))
         .route("/connections", get(list))
         .route("/connections/{id}/end", post(end_any))
+        .route("/services/{id}/confirm-reading-account", post(confirm_reader))
+        .route("/services/{id}/reject-reading-account", post(reject_reader))
 }
 
 /// The connections of one agent, for its page: the service, who connected the account and when.
