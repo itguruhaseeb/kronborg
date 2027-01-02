@@ -98,7 +98,7 @@ A change that lets more through then needs a person to add `--allow-widening` to
 
 ## Limits
 
-- One more provider in a model route is marked. Under two-person review it waits for a second person at the gateway, by apply as by hand, and the route keeps sending where it did; a new route is added without its providers, which wait. Plan says so.
+- One more provider in a model route is marked. Under two-person review it waits for a second person at the gateway, by apply as by hand, and until then the route sends only to the providers it already has and that stay in its list, which can be none; a new route is added without its providers, which wait. Plan says so.
 - Also marked, because they let more through without looking like it: a lower price at a model provider (a budget in money then lets more tokens through), more output reserved for a request without a limit (`default_max_output`), keeping for undo turned off (it takes a safeguard away), and the service's name in front of tool names switched on or off (rules and lists that go by name then fit other tools, or none).
 - A new service whose definition file is not beside the files: plan says that apply stops at it.
 - Another address for a model provider is marked and needs `--allow-widening`. Under two-person review, for a provider that a route uses, it then waits for a second person like a service's credential setting, and so do another kind of provider, a first credential and none at all; plan says so. Without two-person review it is in effect at once.

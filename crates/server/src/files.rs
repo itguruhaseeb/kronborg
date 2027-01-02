@@ -1083,8 +1083,15 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
                     line.waiting = true;
                 }
             } else if review.on && !new.is_empty() {
+                // Taking a provider out is in effect at once, so what the route has until the decision is what stays.
+                let stay: Vec<&str> = g.providers.iter().filter(|p| f.providers.contains(p)).map(|p| p.as_str()).collect();
+                let until = match (stay.is_empty(), stay.len() == g.providers.len()) {
+                    (true, _) => "until then the route has no provider and answers no prompt".to_string(),
+                    (false, true) => "until then the route sends where it does now".to_string(),
+                    (false, false) => format!("until then the route sends only to {}", stay.join(", ")),
+                };
                 let text = format!(
-                    "{text}. Two-person review is on, so {} for a second person, and until then the route sends where it does now",
+                    "{text}. Two-person review is on, so {} for a second person, and {until}",
                     if new.len() == 1 { format!("{} waits", new[0]) } else { format!("{} wait", new.join(", ")) }
                 );
                 l.change("providers", When::Waits, true, text);
@@ -1613,7 +1620,13 @@ pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Val
         };
         let (_, answer) = g.send(method, &path, Some(body)).await.with_context(|| format!("{object}, after: {done:?}"))?;
         done.push(match answer["providers_change"]["mark"].is_string() {
-            true => format!("{object}: {word}. More providers for it wait for a second person, and until then it sends where it did"),
+            true => match answer["provider_list"].as_array().map(|l| l.iter().filter_map(|p| p["slug"].as_str()).collect::<Vec<_>>()) {
+                Some(stay) if !stay.is_empty() => format!(
+                    "{object}: {word}. More providers for it wait for a second person, and until then it sends only to {}",
+                    stay.join(", ")
+                ),
+                _ => format!("{object}: {word}. Its providers wait for a second person, and until then it has none and answers no prompt"),
+            },
             false => format!("{object}: {word}"),
         });
     }

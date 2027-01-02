@@ -16,6 +16,7 @@ pub struct Metrics {
     pub model_tokens: IntCounterVec,
     pub model_first_byte_seconds: HistogramVec,
     pub audit_removals: IntCounterVec,
+    pub audit_retention_passes: IntCounterVec,
     pub approvals: IntCounterVec,
     pub approvals_waiting: IntGauge,
     pub approvals_held: IntGauge,
@@ -71,6 +72,11 @@ impl Metrics {
             audit_removals: counter(
                 "kronborg_audit_removals_total",
                 "Audit records removed for their age, and chains left whole because their oldest part did not verify.",
+                &["result"],
+            ),
+            audit_retention_passes: counter(
+                "kronborg_audit_retention_passes_total",
+                "Passes over the audit records for their age on this replica, by whether one came to its end.",
                 &["result"],
             ),
             approvals: counter("kronborg_approvals_total", "Approval requests by what happened to them on this replica.", &["event"]),
