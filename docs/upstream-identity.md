@@ -90,13 +90,13 @@ With [two-person review](governance.md#reviews) on:
 - **Somebody else approves.** A reviewer sends `POST /api/services/{id}/approve-sign-in` with `{"mark": "<the mark shown>", "note": "..."}`. The person who stored the change gets 403, whatever their role. From the approval on, callers' tokens are exchanged as the new setting says. Nothing that was exchanged under the old one is used again. Where people had connected accounts at the service before, those connections end. The record `sign_in.approved` names who stored it and who approved it.
 - **Or it is turned down.** `POST /api/services/{id}/reject-sign-in` with the same body, by a reviewer, or by the person who stored it to take it back. Nothing changes (`sign_in.rejected`).
 
-These are the requests and the records of [a changed sign-in setting](#a-change-on-a-live-service-waits-for-a-second-person), and the same holds here: one setting waits at a time, a later one replaces it (`sign_in.proposed` says which), and a new client secret alone takes effect at once and leaves a waiting change where it is. A change that waits [belongs to the setting it was stored beside](#a-waiting-change-belongs-to-the-setting-it-was-stored-beside) here too. Where it would take the place of one shared credential, a new secret of the same kind leaves it waiting, and another kind of shared credential ends it.
+These are the requests and the records of [a changed sign-in setting](#a-change-on-a-live-service-waits-for-a-second-person), and the same holds here: one setting waits at a time, a later one replaces it (`sign_in.proposed` says which), and a new client secret alone takes effect at once and leaves a waiting change where it is. A change that waits [belongs to the setting it was stored beside](#a-waiting-change-belongs-to-the-setting-it-was-stored-beside) here too. Where it would take the place of one shared credential, a new secret of the same kind leaves it waiting, and another kind of shared credential waits in its place.
 
 With two-person review off, an administrator changes the setting alone and it takes effect at once. The record `service.credential` then carries `"decided_by_one_person": true`.
 
-Going back to one shared credential does not wait. It needs an administrator, takes effect at once, and takes a waiting change away (`sign_in.ended`): from then on no caller's token is sent anywhere.
+Going back to one shared credential waits for a second person too, like [every other change of what the calls carry](governance.md#a-change-of-the-credential-waits-for-a-second-person): under it every caller would act with that one credential's rights at the API. Until it is approved, callers' tokens are exchanged as before. Approved, no caller's token is sent anywhere any more.
 
-Run in the project's CI on every change, in a browser with Keycloak 26.4 (`scripts/vendor_check.sh`): an administrator stores another token address on a live service, the page shows the address held and the one that waits, she cannot approve it herself, and a second person does. That no caller's token reaches an address that waits is run in the project's tests with a stand-in token endpoint.
+Run in the project's CI on every change, in a browser with Keycloak 26.4 (`scripts/vendor_check.sh`): an administrator stores another token address on a live service, the page shows the address held and the one that waits, she cannot approve it herself, and a second person does. Then she stores one shared credential in its place, and after that none at all: the page shows each beside the setting in effect, she cannot approve either, a new client secret meanwhile is in effect at once, and a second person turns both down. That no caller's token reaches an address that waits is run in the project's tests with a stand-in token endpoint.
 
 ### When a call is refused
 
@@ -206,7 +206,7 @@ With [two-person review](governance.md#reviews) on:
 - **Somebody else approves.** A reviewer sends `POST /api/services/{id}/approve-sign-in` with `{"mark": "<the mark shown>", "note": "..."}`. The person who stored the change gets 403, whatever their role. Approved, the setting takes effect exactly as it was stored, every connection ends, and each person connects again. The record `sign_in.approved` names who stored it and who approved it.
 - **Or it is turned down.** `POST /api/services/{id}/reject-sign-in` with the same body, by a reviewer, or by the person who stored it to take it back. Nothing changes, and new sign-ins go on as before (`sign_in.rejected`).
 
-One setting waits at a time. Storing another one replaces it, and the record `sign_in.proposed` says which one it replaced. A new client secret alone takes effect at once and leaves a waiting change where it is.
+One setting waits at a time. Storing another one replaces it, and the record `sign_in.proposed` says which one it replaced. A new client secret alone takes effect at once and leaves a waiting change where it is. Taking this setting away again, for one shared credential or for none, waits for a second person [in the same way](governance.md#a-change-of-the-credential-waits-for-a-second-person): nobody new is signed in meanwhile, who is connected goes on, and the connections end when it is approved.
 
 With two-person review off, an administrator changes the setting alone and it takes effect at once. The record `service.credential` then carries `"decided_by_one_person": true`.
 
@@ -214,10 +214,12 @@ With two-person review off, an administrator changes the setting alone and it ta
 
 Whoever approves is shown what the service holds beside what it would hold. So a change is put in effect only over the setting it was stored beside, and ends when the service has another one:
 
-- **Replaced here.** One shared credential that an administrator stores on the service, with `auth` and without `identity`, takes effect at once and takes the waiting change away. The record `sign_in.ended` names the change, who stored it, and the reason.
+- **Replaced here.** With two-person review on, another setting that an administrator stores waits too and takes the place of the one that waited, which `sign_in.proposed` names. A setting is replaced under a waiting change only where nothing holds it back: two-person review was switched off since, and one person stored another setting. That takes the waiting change away, and the record `sign_in.ended` names the change, who stored it, and the reason.
 - **Changed by another version.** [A replica of an older version](deployment.md#backup-and-upgrades) that rewrites the service drops a setting it does not know, for example when an administrator stores a credential through it during a way back. The change that waited is still there afterwards, but the setting it was stored beside is not. The service's page then says that the change can no longer be put in effect and offers only to take it away, `sign_in_change` carries `"lapsed": true`, and it holds no new sign-in back. `approve-sign-in` answers 409 to everybody, also to the person who stored it, ends the change, and records `sign_in.ended` with the reason and the setting the service has now. Whoever still wants the change stores it again.
 
-The page and both ways such a change ends are run in the project's CI on every change, in a browser with Keycloak 26.4 (`scripts/vendor_check.sh`). The service is rewritten in the database there, the way an older replica does it.
+The setting that a change was stored beside is how the shared credential is sent, the setting for each caller's own identity, and the host the stored secret is bound to. The secret is not a part of it.
+
+The page and how a change ends that another version wrote under are run in the project's CI on every change, in a browser with Keycloak 26.4 (`scripts/vendor_check.sh`). The service is rewritten in the database there, the way an older replica does it. The end by a replacement without two-person review is run in the project's tests.
 
 ### Who may sign in to connect
 
