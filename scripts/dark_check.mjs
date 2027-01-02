@@ -88,6 +88,8 @@ let views = 0;
 let dialogs = 0;
 const unopened = new Set();
 let unfolded = 0;
+// The check's own pages as they were really opened: one entry for each page, scheme and width.
+const opened = new Set();
 let mine = { pages: [], why: "the check stopped before" };
 try {
   let list = null;
@@ -183,6 +185,7 @@ try {
         await page.goto(`${url}/#/${path}`);
         await page.waitForSelector("main h1");
         await look(where);
+        if (mine.pages.some((m) => m[0] === where)) opened.add(`${where} ${scheme} ${width}`);
         await dialogsOf(where);
       }
       // A record of the audit log, opened.
@@ -257,7 +260,14 @@ for (const p of lines) {
 for (const p of problems) console.log(`FAIL ${p}`);
 const left = Object.entries(skipped).filter(([, n]) => n > 0).map(([why, n]) => `${n} ${why}`).join(", ");
 console.log(`\n${views} page views in light and dark at ${WIDTHS.join(" and ")} px, ${measured} texts and outlines measured${left ? `; left out: ${left}` : ""}.`);
-console.log(`Of these, ${dialogs} are dialogs and ${unfolded} are pages with a question unfolded on them. ${mine.pages.length ? "A service with token exchange and its review are among the pages." : `No service with token exchange was measured: ${mine.why}.`}`);
+// Said only of what was opened: a walk that stopped early has not seen these pages in every scheme and width.
+const due = mine.pages.length * SCHEMES.length * WIDTHS.length;
+const said = !mine.pages.length
+  ? `No service with token exchange was measured: ${mine.why}.`
+  : opened.size === due
+    ? "A service with token exchange and its review are among the pages."
+    : `A service with token exchange and its review were opened ${opened.size} of ${due} times: the walk stopped before the rest.`;
+console.log(`Of these, ${dialogs} are dialogs and ${unfolded} are pages with a question unfolded on them. ${said}`);
 if (unopened.size) console.log(`Buttons not pressed, because they may act at once: ${[...unopened].sort().join(", ")}.`);
 console.log(`Pictures and the two sheets are in ${out}/ (sheet-390.png, sheet-1440.png).`);
 if (lines.length || problems.length) {
