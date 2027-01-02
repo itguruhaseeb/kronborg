@@ -186,17 +186,19 @@ try {
   check("nor can the first administrator's token", (await api("PUT", "/settings/operator-tokens", { body: { allowed: false } })).status === 403);
   await page.goto(`${url}/#/sign-in`);
   await page.getByRole("heading", { name: "Signed in now" }).waitFor();
-  check("the sign-in page lists the person's session", (await page.locator("main table tbody tr").count()) === 1);
+  // The page has a second table, of the names kept for display: the sessions are the rows of their own panel.
+  const sessions = page.locator("main section.panel", { has: page.getByRole("heading", { name: "Signed in now" }) }).locator("table tbody tr");
+  check("the sign-in page lists the person's session", (await sessions.count()) === 1);
   await shot(page, "settings");
   await page.setViewportSize({ width: 390, height: 844 });
   check("on a phone the page is not wider than the screen", await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await shot(page, "settings-phone");
   // A person can be an issuer's whole address and a long identifier, with every role. Shown in place of this one, the table
   // must take a form that fits, at every width between a phone and a desktop.
-  const cells = page.locator("main table tbody tr").first().locator("td");
+  const cells = sessions.first().locator("td");
   const shown = [await cells.nth(0).locator("b").innerText(), await cells.nth(1).innerText()];
   const put = ([person, roles]) => {
-    const cells = document.querySelectorAll("main table tbody tr:first-child td");
+    const cells = document.querySelector("main table tbody tr").querySelectorAll("td");
     cells[0].querySelector("b").textContent = person;
     cells[1].textContent = roles;
   };
