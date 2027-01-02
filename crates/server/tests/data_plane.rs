@@ -302,6 +302,35 @@ async fn replicas_share_one_rate_limit() {
     }
 }
 
+/// Replicas whose clocks differ still count together: the second a call is counted in is the
+/// database's. Each replica here is told another time, two of them seconds apart, and all are
+/// asked at the same moment, again and again, for a caller of its own in each round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicas_with_different_clocks_share_one_rate_limit() {
+    if std::env::var("TEST_POSTGRES_URL").is_err() {
+        return;
+    }
+    let g = start().await;
+    let (two, _) = g.second(&[]).await;
+    let (three, _) = g.second(&[]).await;
+    let now = chrono::Utc::now().timestamp();
+    for round in 0..25 {
+        let key = format!("ops|clocks-{round}");
+        let asks = (0..60).map(|n| {
+            let (app, at) = [(&g.app, now), (&two, now + 1), (&three, now - 2)][n % 3];
+            let (app, key) = (app.clone(), key.clone());
+            tokio::spawn(async move { app.limiter.per_minute(&key, 7, at).await })
+        });
+        let verdicts: Vec<_> = futures_util::future::join_all(asks).await.into_iter().map(Result::unwrap).collect();
+        let passed = verdicts.iter().filter(|v| **v == kronborg::limits::Verdict::Allowed).count();
+        assert_eq!(passed, 7, "round {round}: {verdicts:?}");
+        // The wait is told from the database's time as well, whatever the replica's own says.
+        for v in verdicts {
+            assert!(matches!(v, kronborg::limits::Verdict::Allowed | kronborg::limits::Verdict::Limited(58..=60)), "{v:?}");
+        }
+    }
+}
+
 /// A chart that is installed starts its replicas at the same moment, on a database with nothing in
 /// it. On PostgreSQL two of them both found a table missing and both created it, and one gave up
 /// with "already exists" although the statement says IF NOT EXISTS.

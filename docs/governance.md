@@ -279,7 +279,7 @@ What to know:
 - **Per server:** calls per minute for each caller. The limit holds for any 60 seconds, not for each minute of the clock, so a caller cannot spend one allowance at the end of a minute and another at the start of the next. Time is counted in whole seconds. Only calls that were let through count, and a refused caller is told in how many seconds a call fits again.
 - **Per agent:** calls per UTC day, across all servers.
 
-With PostgreSQL, replicas share both counts. If the database is unreachable, each replica counts calls per minute by itself, and calls that depend on a daily quota are refused.
+With PostgreSQL, replicas share both counts, and the time a call is counted at is the database's, so replicas whose clocks differ count as one. If the database is unreachable, each replica counts calls per minute by itself and starts from nothing: for that time a caller can have one allowance from each replica, also a caller that had just used its own. Calls that depend on a daily quota are refused.
 
 ## Pause and stop
 

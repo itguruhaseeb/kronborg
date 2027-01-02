@@ -3,6 +3,10 @@
 //! With PostgreSQL, counts are shared by all replicas. With SQLite there is one
 //! process, so rate-limit counts stay in memory and only daily quotas are stored.
 //!
+//! Replicas that share counts take the time from the database, so that clocks which differ
+//! do not matter. Without the database each replica counts by itself and starts from nothing:
+//! a caller can then have one allowance from each replica, on top of what it had used.
+//!
 //! A rate limit looks at the 60 seconds that end now, counted second by second, so it holds
 //! across the turn of a minute as well. Only calls that were let through are counted: a caller
 //! who keeps asking while refused does not push the end of the refusal away.
@@ -45,9 +49,10 @@ impl Limiter {
         }
         let name = format!("s:{key}");
         match self.db.count_within(&name, now, limit).await {
-            Ok(true) => Verdict::Allowed,
-            Ok(false) => Verdict::Limited(match self.db.counted_within(&name, now).await {
-                Ok(counted) => wait(counted, limit, now),
+            Ok((true, _)) => Verdict::Allowed,
+            // `at` is the second the count was made in, which is the database's where replicas share it.
+            Ok((false, at)) => Verdict::Limited(match self.db.counted_within(&name, at).await {
+                Ok(counted) => wait(counted, limit, at),
                 Err(_) => WINDOW,
             }),
             Err(e) => {
@@ -195,8 +200,8 @@ mod tests {
             assert_eq!(l.per_minute("a", 1, 100).await, Verdict::Allowed);
             l.sweep(130);
             assert_eq!(l.per_minute("a", 1, 130).await, Verdict::Limited(30));
-            l.sweep(400);
-            l.db.sweep(400).await.unwrap();
+            l.sweep(800);
+            l.db.sweep(800).await.unwrap();
             assert!(l.local.is_empty());
             assert!(l.db.counted_within("s:a", 159).await.unwrap().is_empty());
         }

@@ -735,26 +735,38 @@ impl Db {
     }
 
     /// Adds one to the counter of this second, unless the 60 seconds that end with it already
-    /// hold `limit`. True when it was added. One statement: the seconds before this one are
-    /// summed inside it, and this second's own row is read under its lock, so two replicas
-    /// cannot both take the last place. Seconds that are over do not change, apart from a
-    /// replica whose clock is behind.
-    pub async fn count_within(&self, name: &str, now: i64, limit: i64) -> anyhow::Result<bool> {
-        let row = sqlx::query(
-            "INSERT INTO counters (name, bucket, n) \
+    /// hold `limit`. Says whether it was added, and which second it took as now.
+    ///
+    /// On PostgreSQL the second is the database's, not the replica's, and the count is made
+    /// under a lock for this name. Replicas whose clocks differ would otherwise write into
+    /// different seconds, and a statement does not see what another has not committed yet, so
+    /// each would take the last place. The lock is held until the count is committed, and the
+    /// statement after it starts with everything the holder before it wrote.
+    pub async fn count_within(&self, name: &str, now: i64, limit: i64) -> anyhow::Result<(bool, i64)> {
+        const ADD: &str = "INSERT INTO counters (name, bucket, n) \
              SELECT $1, $2, 1 WHERE \
                (SELECT COALESCE(SUM(p.n), 0) FROM counters p WHERE p.name = $1 AND p.bucket > $3 AND p.bucket < $2) < $4 \
              ON CONFLICT (name, bucket) DO UPDATE SET n = counters.n + 1 WHERE counters.n + \
                (SELECT COALESCE(SUM(p.n), 0) FROM counters p WHERE p.name = $1 AND p.bucket > $3 AND p.bucket < $2) < $4 \
-             RETURNING n",
+             RETURNING n";
+        if self.sqlite {
+            // One process writes at a time, and it has one clock.
+            let row = sqlx::query(ADD).bind(name).bind(now).bind(now - WINDOW).bind(limit).fetch_optional(&self.pool).await?;
+            return Ok((row.is_some(), now));
+        }
+        let mut tx = self.pool.begin().await?;
+        // The lock first and the clock after it: a wait for the lock must not make the second old.
+        let now: i64 = sqlx::query(
+            "SELECT CAST(floor(extract(epoch FROM clock_timestamp())) AS BIGINT) \
+             FROM (SELECT pg_advisory_xact_lock(4120340, hashtext($1)) OFFSET 0) held",
         )
         .bind(name)
-        .bind(now)
-        .bind(now - WINDOW)
-        .bind(limit)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.is_some())
+        .fetch_one(&mut *tx)
+        .await?
+        .try_get(0)?;
+        let row = sqlx::query(ADD).bind(name).bind(now).bind(now - WINDOW).bind(limit).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok((row.is_some(), now))
     }
 
     /// What was counted in the 60 seconds that end with `now`, oldest first.
@@ -781,8 +793,9 @@ impl Db {
     pub async fn sweep(&self, now: i64) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM redeemed WHERE expires_at < $1").bind(now).execute(&self.pool).await?;
         // Buckets of one second are named "s:...", day buckets "d:...". Minute buckets, "m:...",
-        // are written by 0.2 and older, which may still run beside this version.
-        sqlx::query("DELETE FROM counters WHERE name LIKE 's:%' AND bucket < $1").bind(now - 2 * WINDOW).execute(&self.pool).await?;
+        // are written by 0.2 and older, which may still run beside this version. The seconds are
+        // the database's and `now` is this replica's, so what is deleted is well out of any window.
+        sqlx::query("DELETE FROM counters WHERE name LIKE 's:%' AND bucket < $1").bind(now - 10 * WINDOW).execute(&self.pool).await?;
         sqlx::query("DELETE FROM counters WHERE name LIKE 'm:%' AND bucket < $1").bind(now / 60 - 5).execute(&self.pool).await?;
         sqlx::query("DELETE FROM counters WHERE name LIKE 'd:%' AND bucket < $1").bind(now / 86_400 - 40).execute(&self.pool).await?;
         Ok(())
