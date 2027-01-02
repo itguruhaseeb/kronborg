@@ -170,9 +170,25 @@ curl -X PUT "$URL/api/services/$SERVICE/credential" -H "Authorization: Bearer $T
 }'
 ```
 
-**It is part of what a reviewer approves.** The review page says in words where people sign in, where the gateway gets tokens, as which client and with which scope, and whether tokens are handed back. The approval is bound to these. With [two-person review](governance.md#reviews), whoever set them cannot approve the service, and on a service that is live only an admin may change them.
+**It is part of what a reviewer approves.** The review page says in words where people sign in, where the gateway gets tokens, as which client and with which scope, and whether tokens are handed back. The approval is bound to these. With [two-person review](governance.md#reviews), whoever set them cannot approve the service, and on a service that is live another setting [waits for a second person](#a-change-on-a-live-service-waits-for-a-second-person).
 
 **Changing the settings ends every connection.** If anything but the client secret changes, the accounts that people connected under the old settings are forgotten, and each person connects again. The dialog says so before you save. Storing a new client secret alone ends nothing.
+
+### A change on a live service waits for a second person
+
+People type their password where this setting sends them. So on a service with a live revision, another sign-in setting is not for one person to put under tools that are in use. That is every change of the setting but a new client secret: an address, the client, the scope, how the secret is sent, and also giving this setting to a live service that had another credential. It holds for an API and for an [upstream MCP server](#an-upstream-mcp-server-where-each-person-signs-in) alike, and for addresses written by hand as for addresses the gateway read.
+
+With [two-person review](governance.md#reviews) on:
+
+- **Storing it puts nothing in effect.** `PUT /api/services/{id}/credential` by an administrator answers 202 with `"waits": true`. The service keeps the setting it has. Accounts that are connected go on, and are renewed at the addresses the service holds.
+- **Nobody new is signed in until it is decided.** `POST /api/connections/start` answers 409 for a person, for an agent and for the reading account. Nobody is sent to the new address before a second person has seen it, and nobody is sent to the old one under a setting that is about to go.
+- **The page shows both.** The service's page says at its top that another setting waits, who stored it and when, and each part that differs: what the service holds, and what it would hold. `GET /api/services/{id}` carries the same as `sign_in_change`: the `identity` it would hold, `by`, `at`, a `mark`, and `stored_by_you`. The client secret that was stored with it is kept encrypted and is shown nowhere.
+- **Somebody else approves.** A reviewer sends `POST /api/services/{id}/approve-sign-in` with `{"mark": "<the mark shown>", "note": "..."}`. The person who stored the change gets 403, whatever their role. Approved, the setting takes effect exactly as it was stored, every connection ends, and each person connects again. The record `sign_in.approved` names who stored it and who approved it.
+- **Or it is turned down.** `POST /api/services/{id}/reject-sign-in` with the same body, by a reviewer, or by the person who stored it to take it back. Nothing changes, and new sign-ins go on as before (`sign_in.rejected`).
+
+One setting waits at a time. Storing another one replaces it, and the record `sign_in.proposed` says which one it replaced. A new client secret alone takes effect at once and leaves a waiting change where it is. A credential of another kind that an administrator stores on the service takes the waiting change away.
+
+With two-person review off, an administrator changes the setting alone and it takes effect at once. The record `service.credential` then carries `"decided_by_one_person": true`.
 
 ### Who may sign in to connect
 
@@ -195,7 +211,7 @@ The agent's calls then run as that account, and only that one. An account that a
 | The API refuses to renew it (`invalid_grant`): the person took the access back there, or it ran out | `connection.end`, by the gateway |
 | The API gave nothing to renew it with, and the token ran out | `connection.end`, by the gateway |
 | Nobody used it for `KRONBORG_CONNECTION_IDLE_DAYS` days (90 unless you set it; 0 keeps it for ever) | `connection.end`, by the gateway |
-| An administrator changes how the service connects accounts: anything in the setting but the client secret | `connection.end`, by the administrator |
+| An administrator changes how the service connects accounts: anything in the setting but the client secret | `connection.end`, by the administrator, or with two-person review by whoever approved the change |
 | The service is deleted | `connection.end`, by whoever deleted it |
 | The service lost the setting another way, such as a replica of an older version that rewrote the service | `connection.end`, by the gateway, at its next hourly look |
 
@@ -279,11 +295,15 @@ curl -X POST "$URL/api/services" -H "Authorization: Bearer $TOKEN" -H 'Content-T
 
 The gateway reads the server once more. If it names other addresses now than the ones you were shown, nothing is stored and the answer is 409. Otherwise the service is stored with the addresses, and with no revision: nothing can be listed at such a server without an account.
 
+**In the console** it is the same two steps. Under **Services**, **Register a service**, choose **Existing MCP server**, type the address and press **Register**. The dialog then shows where people sign in, where the gateway gets tokens and hands them back, what the sign-in server calls itself, the scope, and where all of it was read. Addresses that are plain `http://` are named in red. Below are the redirect address to register at the vendor, with a button to copy it, and the fields for the client. Nothing is stored before you send that second step.
+
 **The addresses can be written by hand** instead, as for any connected account: `authorization_url`, `token_url` and the rest in `identity`. Use this where the server publishes nothing the gateway can use. Addresses written by hand are never compared with what the server publishes later.
 
 ### The reading account
 
-The gateway needs one account at the vendor to list the tools with. An administrator connects it: `POST /api/connections/start` with `{"service": "desk", "reader": true}`, signed in to the console with their company account, and then the vendor's own sign-in in the browser. Use an account that sees what your people are to be offered, such as a service account, and not a person's own. Whoever connects the reading account is the first person who is sent to the sign-in address, and no reviewer has looked at it yet: read `identity.authorization_url` on the service before you sign in there.
+The gateway needs one account at the vendor to list the tools with. An administrator connects it: on the service's page, under **Reading account**, with **Connect the reading account**, or `POST /api/connections/start` with `{"service": "desk", "reader": true}`. Either way they are signed in to the console with their company account, and then sign in at the vendor in the browser. Use an account that sees what your people are to be offered, such as a service account, and not a person's own. Whoever connects the reading account is the first person who is sent to the sign-in address, and no reviewer has looked at it yet. The panel names the address beside the button, and the API shows it as `identity.authorization_url` on the service: read it before you sign in there.
+
+A browser that is already signed in at the vendor is usually not asked again, and connects the account it is signed in with. Sign out at the vendor first, or use a private window, so that the reading account is the one you mean. The panel says as which account it is connected, and **Connect another account** replaces it.
 
 - **What the reading account lists becomes the first revision**, right after it is connected (recorded as `service.read`), and a reviewer decides about it like about any other. The [checks for changes](governance.md#when-a-source-changes) read with it from then on.
 - **Its token is never sent with a call.** No caller is the reading account, and a call that would go out with it is stopped in the gateway. A person who has not connected is told where to connect, also while the reading account is connected.
@@ -311,7 +331,7 @@ People type their passwords at the sign-in address, so it must not change withou
 Then somebody decides:
 
 - **The addresses the service holds stay.** A reviewer sends `POST /api/services/{id}/keep-sign-in` with `{"mark": "<the mark shown>", "note": "..."}`. New sign-ins go on at the addresses the service holds, `sign_in_moved` stays on the service with `kept_by`, and the record `sign_in.keep` names the reviewer. Should the server name yet other addresses later, it is asked again.
-- **The new addresses are taken.** An administrator stores the sign-in setting again (`PUT /api/services/{id}/credential` with `identity` and the client secret). As with every change of that setting, every connection ends, each person connects again at the new addresses, and the reading account is connected again.
+- **The new addresses are taken.** An administrator stores the sign-in setting again: `PUT /api/services/{id}/credential` with `identity` and the client secret. Where `identity` carries the client and no addresses, the gateway reads the server's documents and stores what they name. With `sign_in_mark` set to the `mark` under `sign_in_moved`, it stores them only if they are still the ones that were shown, and answers 409 otherwise. The console's **Take the new addresses** does exactly this. As with every change of that setting, every connection ends, each person connects again at the new addresses, and the reading account is connected again. With two-person review, the stored setting [waits for a second person](#a-change-on-a-live-service-waits-for-a-second-person) first, and the hold stays until then.
 
 Storing the client secret again, with the addresses as they are, changes nothing about this: the hold stays, and so does a reviewer's decision. Where the server goes back to naming the addresses the service holds, the hold ends by itself (`sign_in.back`). A check that could not read the documents changes nothing in either direction.
 
@@ -324,4 +344,5 @@ Storing the client secret again, with the addresses as they are, changes nothing
 - **Tools only.** The server's resources and prompts, and questions it asks the person during a call, are not passed on.
 - **Whether a call can be undone is not known.** MCP has no field for it, so an approver reads that the server does not say.
 - **Upgrade every replica before you choose it.** A replica that runs 0.2 does not know the setting. It sends calls to such a server with no credential at all, which the server refuses, and it drops the setting when it rewrites the service.
-- **What was run.** A stand-in MCP server with an authorization server of its own, in the project's tests on every change: two people as two accounts also under parallel calls, a server that keeps sessions, renewal after a refused token, moved addresses, the reading account. Not run: any vendor's own server.
+- **Keycloak does not act on `resource` yet.** Keycloak 26.4 takes the parameter and issues a token without regard to it. A server that checks the audience of its tokens, as the specification asks, needs the audience from elsewhere: in Keycloak, an audience mapper on the scope that the server asks for. The example in `examples/keycloak` and `scripts/vendor_check.sh` sets it up that way.
+- **What was run.** In the project's CI on every change, with `scripts/vendor_check.sh`: a server built with the official MCP Python SDK (`examples/vendor-mcp/reference_server.py`, `mcp` 2.4.1), which checks the signature, issuer, audience and scope of every token itself, with Keycloak 26.4 as its authorization server. In a browser an administrator registers the server in the console and connects the reading account, a second person approves, and two people connect in browsers of their own. The server sees each of them as their own account, also under 24 calls at once, and never the reading account. Its tokens live for 30 seconds, so every later call is renewed. An agent's key is refused, and another client stored on the live service waits for a second person. At the end the server is started again with another sign-in server: the page shows the addresses held and the ones named now, nobody new is signed in, and a reviewer keeps the old ones. Besides, in the project's tests on every change, a stand-in MCP server with an authorization server of its own: a server that keeps sessions, renewal after a refused token, moved addresses. Not run: any vendor's own server.

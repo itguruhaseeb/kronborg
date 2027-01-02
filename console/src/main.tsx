@@ -224,7 +224,7 @@ function App() {
 
   const page = () => {
     if (section === "runs") return <Runs key={path} path={path} />;
-    if (id && section === "services") return <ServicePage key={id} id={id} me={me} />;
+    if (id && section === "services") return <ServicePage key={id} id={id} me={me} query={query} />;
     if (id && section === "revisions") return <RevisionPage key={id} id={id} me={me} />;
     if (id && section === "agents") return <AgentPage key={id} id={id} me={me} query={query} />;
     if (section === "connections") return me.through_provider ? <MyConnections key={query} me={me} query={query} /> : <NoPerson />;

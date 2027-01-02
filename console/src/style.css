@@ -75,10 +75,15 @@ main { padding: 1.75rem clamp(1rem, 3vw, 2.5rem) 4rem; display: grid; gap: 1.25r
 main > form { display: grid; gap: 1.25rem; }
 main > .danger, main > .confirm { justify-self: start; }
 header.page, .panel > header, dialog > header { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap; }
+/* A dialog's long title breaks in itself, and the button that closes the dialog stays beside it. */
+dialog > header { flex-wrap: nowrap; }
+dialog > header > h2 { min-width: 0; overflow-wrap: anywhere; }
 .actions { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
 /* A list shows its longest entry, and a long name would make it wider than the page. It may shrink instead. */
 .actions { min-width: 0; max-width: 100%; }
 .actions > select { min-width: 0; flex: 0 1 auto; }
+/* A notice asks in whole sentences, and so do its buttons. One that is longer than the row, on a phone with larger text, breaks its words there. */
+.notice .actions > button { white-space: normal; max-width: 100%; }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
 .panel > header { padding: 0.9rem 1.1rem; }
 .pad { padding: 0.9rem 1.1rem; }
@@ -146,6 +151,10 @@ legend { margin-bottom: 0.4rem; }
 .notice { padding: 0.7rem 1rem; border-radius: 8px; background: var(--wash); }
 .notice.good { color: var(--good); }
 .notice.bad { color: var(--bad); background: color-mix(in srgb, var(--bad) 9%, transparent); }
+/* A notice that asks somebody to decide: its first line carries the colour, the rest is there to be read. */
+.notice.hold { background: color-mix(in srgb, var(--bad) 9%, transparent); display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.6rem; }
+.notice.hold strong { color: var(--bad); }
+.notice.hold p { margin: 0; }
 .notice ul { margin: 0.3rem 0 0; padding-left: 1.1rem; }
 .notice p { margin: 0.3rem 0 0; }
 .notice li { overflow-wrap: anywhere; }
@@ -278,6 +287,16 @@ td.step small, td.nowrap > small, td.stack > small { display: block; color: var(
 .effect .actions { margin-top: 0.3rem; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 1rem; font-size: 0.92rem; }
 dt { color: var(--soft); }
+dl.where { grid-template-columns: minmax(0, 1fr); gap: 0.6rem; margin: 0; }
+dl.where > div { display: grid; gap: 0.1rem; min-width: 0; }
+dl.where dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+dl.where dd small { color: var(--soft); white-space: nowrap; }
+/* What is held and what would take its place, one under the other, so that two addresses can be compared letter by letter. */
+dl.held { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.6rem; margin: 0; font-size: inherit; }
+dl.held > div { display: grid; gap: 0.15rem; min-width: 0; padding: 0.7rem 0.9rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+dl.held dt { color: inherit; font-weight: 550; font-size: 0.9rem; }
+dl.held dd { margin: 0; display: grid; grid-template-columns: 5.4rem minmax(0, 1fr); gap: 0.6rem; align-items: baseline; overflow-wrap: anywhere; }
+dl.held dd > span:first-child { color: var(--soft); font-size: 0.9rem; }
 .tag { display: inline-block; margin-right: 0.6rem; }
 pre { margin: 0; overflow: auto; font: 0.84rem/1.5 var(--mono); max-height: 26rem; }
 .panel > pre { border-top: 1px solid var(--line); }

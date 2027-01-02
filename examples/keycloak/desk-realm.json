@@ -1,0 +1,85 @@
+{
+  "realm": "desk",
+  "displayName": "Desk (an MCP server with accounts of its own)",
+  "enabled": true,
+  "sslRequired": "none",
+  "accessTokenLifespan": 30,
+  "users": [
+    {
+      "username": "reader.desk",
+      "enabled": true,
+      "email": "reader@desk.example",
+      "emailVerified": true,
+      "firstName": "Reading",
+      "lastName": "At Desk",
+      "realmRoles": [
+        "default-roles-desk"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "reader.desk-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "erin.desk",
+      "enabled": true,
+      "email": "erin@desk.example",
+      "emailVerified": true,
+      "firstName": "Erin",
+      "lastName": "At Desk",
+      "realmRoles": [
+        "default-roles-desk"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "erin.desk-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "dana.desk",
+      "enabled": true,
+      "email": "dana@desk.example",
+      "emailVerified": true,
+      "firstName": "Dana",
+      "lastName": "At Desk",
+      "realmRoles": [
+        "default-roles-desk"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "dana.desk-password",
+          "temporary": false
+        }
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "kronborg",
+      "name": "Kronborg gateway",
+      "description": "The gateway's client at this MCP server's sign-in. People sign in here and let the gateway act for them.",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "only-for-this-example-desk",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [
+        "http://127.0.0.1:18080/api/connections/callback/desk"
+      ],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      }
+    }
+  ]
+}

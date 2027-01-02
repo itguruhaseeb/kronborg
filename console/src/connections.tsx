@@ -44,7 +44,7 @@ export function useArrival(query: string, keep: string[] = NOTHING) {
 }
 
 /** Sends the browser to the API's own sign-in. The gateway answers with the address and remembers what was asked. */
-export async function connect(body: { service: string; for?: string; agent?: string }) {
+export async function connect(body: { service: string; for?: string; agent?: string; reader?: boolean }) {
   const r = await api<{ url: string }>("POST", "/connections/start", body);
   location.assign(r.url);
   // The page is about to be left. Nothing after this line should treat the action as finished.
@@ -194,12 +194,14 @@ function Account({ c }: { c: Connection }) {
 /** Who is connected at one service. For operators, on the service's page. An administrator can end each. */
 export function ServiceConnections({ s, me }: { s: Service; me: Me }) {
   const { data, error, reload } = useApi<{ connections: Connection[] }>("/connections");
-  const rows = data?.connections.filter((c) => c.service === s.slug) ?? [];
+  // The reading account is no caller's account. It has a panel of its own.
+  const rows = data?.connections.filter((c) => c.service === s.slug && !c.reader) ?? [];
   const admin = me.roles.includes("admin");
+  const there = s.kind === "mcp" ? "the server" : "the API";
   return (
     <Panel
       title="Connected accounts"
-      note="Each person's calls reach the API with the account that they connected themselves. Nobody's account is used for anybody else. Ending one hands it back to the API, and that person's calls stop until they connect again."
+      note={`Each person's calls reach ${there} with the account that they connected themselves. Nobody's account is used for anybody else. Ending one hands it back to ${there}, and that person's calls stop until they connect again.`}
     >
       <Problem text={error} />
       {data && !rows.length && <Empty>Nobody has connected an account yet. A person is given the address to connect at when a call of theirs needs it.</Empty>}
@@ -209,7 +211,7 @@ export function ServiceConnections({ s, me }: { s: Service; me: Me }) {
             <thead>
               <tr>
                 <th>Whose calls</th>
-                <th>Account at the API</th>
+                <th>Account at {there}</th>
                 <th>Connected</th>
                 <th>Last used</th>
                 {admin && <th />}

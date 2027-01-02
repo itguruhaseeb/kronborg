@@ -1,0 +1,400 @@
+// Each person signs in at an upstream MCP server with their own account, in a browser, against an MCP
+// server and an identity provider that Kronborg did not write.
+// Usage: node scripts/vendor_check.mjs <gateway URL> <Keycloak URL> <administrator's token> <MCP server URL> <calls file> [gateway log]
+// It expects Keycloak with examples/keycloak/realm.json (the company) and examples/keycloak/desk-realm.json
+// (the MCP server's own accounts), examples/vendor-mcp/reference_server.py at the MCP address, and an empty
+// gateway with two-person review that signs people in at the company's realm. `scripts/vendor_check.sh`
+// starts all of it and runs this.
+//
+// What it does: an administrator registers the server in the console, where the gateway shows the sign-in
+// addresses that it read from the server, and connects one account to list the tools with. A second person
+// approves them. Two people then connect their own accounts, and the server sees each call come from the
+// caller's account and never from the reading account, also in parallel and after its tokens ran out. An
+// agent's key is nobody there. Another sign-in setting, stored by one administrator, waits for a second person.
+// At the end the server is started again with another sign-in server, as a vendor that moves its sign-in:
+// nobody new is signed in until a reviewer has decided. For that, MCP_PYTHON, MCP_PID and MCP_LOG name the
+// Python that runs the server, the file with its process id, and its log.
+import { spawn } from "node:child_process";
+import { openSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+const [url, keycloak, token, mcp, callsFile, log] = process.argv.slice(2);
+if (!callsFile) {
+  console.error("Usage: node scripts/vendor_check.mjs <gateway URL> <Keycloak URL> <administrator's token> <MCP server URL> <calls file> [gateway log]");
+  process.exit(2);
+}
+const company = `${keycloak}/realms/acme`;
+const desk = `${keycloak}/realms/desk`;
+const oidc = `${desk}/protocol/openid-connect`;
+// The client of examples/keycloak/desk-realm.json. The secret is in that file, for this example only.
+const CLIENT = ["kronborg", "only-for-this-example-desk"];
+let passed = 0;
+const failed = [];
+function check(what, ok, detail = "") {
+  if (ok) passed += 1;
+  else failed.push(`${what}${detail ? `: ${detail}` : ""}`);
+  console.log(`${ok ? "ok  " : "FAIL"} ${what}${!ok && detail ? `: ${detail}` : ""}`);
+}
+
+async function api(method, path, { bearer = token, body } = {}) {
+  const headers = { Authorization: `Bearer ${bearer}` };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const r = await fetch(`${url}/api${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await r.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {}
+  return { status: r.status, json, text };
+}
+async function must(method, path, body) {
+  const r = await api(method, path, { body });
+  if (r.status >= 400) throw new Error(`${method} ${path}: ${r.status} ${r.text}`);
+  return r.json;
+}
+async function form(address, fields) {
+  const r = await fetch(address, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(fields) });
+  return { status: r.status, json: await r.json().catch(() => null) };
+}
+const audit = async () => (await api("GET", "/audit?limit=1000")).json ?? [];
+const records = async (action) => (await audit()).filter((r) => r.action === action);
+/** What the MCP server wrote down: one line per tool call, with the account it saw. */
+const seenByTheServer = () =>
+  readFileSync(callsFile, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => JSON.parse(l));
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Stops the MCP server and starts it again with another sign-in server, as a vendor does that moves its sign-in. */
+async function serverWith(issuer) {
+  const { MCP_PYTHON: python, MCP_PID: pidFile, MCP_LOG: out } = process.env;
+  if (!python || !pidFile || !out) throw new Error("MCP_PYTHON, MCP_PID and MCP_LOG are not set: scripts/vendor_check.sh sets them.");
+  process.kill(Number(readFileSync(pidFile, "utf8")));
+  for (let i = 0; i < 100; i++) {
+    if (!(await fetch(mcp, { method: "POST" }).catch(() => null))) break;
+    await sleep(100);
+  }
+  const to = openSync(out, "a");
+  const args = ["examples/vendor-mcp/reference_server.py", "--issuer", issuer, "--port", new URL(mcp).port, "--calls", callsFile];
+  const child = spawn(python, args, { detached: true, stdio: ["ignore", to, to], env: { ...process.env, NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" } });
+  child.unref();
+  writeFileSync(pidFile, String(child.pid));
+  for (let i = 0; i < 150; i++) {
+    const r = await fetch(mcp, { method: "POST" }).catch(() => null);
+    if (r?.status === 401) return;
+    await sleep(100);
+  }
+  throw new Error("The MCP server did not start again.");
+}
+
+/** A tool call as an MCP client of 2026-07-28 sends it. */
+async function call(bearer, name, args = {}) {
+  const version = "2026-07-28";
+  const meta = { "io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {} };
+  const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${bearer}`, "MCP-Protocol-Version": version, "Mcp-Method": "tools/call", "Mcp-Name": name };
+  const params = { name, arguments: args, _meta: meta };
+  const r = await fetch(`${url}/mcp/ops`, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params }) });
+  const json = await r.json().catch(() => null);
+  return json?.result ?? { isError: true, problem: `${r.status} ${JSON.stringify(json)}` };
+}
+/** A person's own token from the company's sign-in, as their MCP client would hold it. */
+async function own(user) {
+  const r = await form(`${company}/protocol/openid-connect/token`, { grant_type: "password", client_id: "kronborg-cli", username: user, password: `${user}-password`, scope: "openid mcp:tools" });
+  if (r.status !== 200) throw new Error(`Keycloak did not sign ${user} in: ${r.status} ${JSON.stringify(r.json)}`);
+  return r.json.access_token;
+}
+
+/** Fills in Keycloak's form where the page is one of Keycloak's, for the realm at `realm`. */
+async function atKeycloak(page, realm, user) {
+  await page.waitForURL((u) => u.href.startsWith(realm) || u.href.startsWith(url));
+  if (!page.url().startsWith(realm)) return false;
+  await page.fill("#username", user);
+  await page.fill("#password", `${user}-password`);
+  await page.click("#kc-login");
+  await page.waitForURL((u) => u.href.startsWith(url));
+  return true;
+}
+/** Waits for Keycloak's form of the realm at `realm`, which a script of the page leads to, and fills it in. */
+async function signInAt(page, realm, user) {
+  await page.waitForURL((u) => u.href.startsWith(realm));
+  await page.fill("#username", user);
+  await page.fill("#password", `${user}-password`);
+  await page.click("#kc-login");
+  await page.waitForURL((u) => u.href.startsWith(url));
+  return true;
+}
+const shot = async (page, name) => process.env.SHOTS && page.screenshot({ path: `${process.env.SHOTS}/${name}.png`, fullPage: true });
+const fits = (page) => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll("dialog[open]")].every((d) => d.scrollWidth <= d.clientWidth));
+/**
+ * The page as it is now, at a phone's width: does it fit, and a dialog that is open too? With
+ * `larger`, in the text size of a reader who asked for larger text, a third more than the
+ * console's own; CHECK_FONT names another typeface for that, as in the console check. The width
+ * and the text it had are put back.
+ */
+const fitsAPhone = async (page, name, larger = false) => {
+  const before = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const font = process.env.CHECK_FONT ?? "";
+  const css = `:root { font-size: 20px !important; }` + (font ? ` :root, button, input, select, textarea { font-family: "${font}", sans-serif !important; }` : "");
+  const style = larger ? await page.addStyleTag({ content: css }) : null;
+  await page.waitForTimeout(300);
+  const ok = await fits(page);
+  if (name) await shot(page, `${name}-phone${larger ? "-larger-text" : ""}`);
+  if (style) await style.evaluate((e) => e.remove());
+  await page.setViewportSize(before);
+  await page.waitForTimeout(300);
+  return ok;
+};
+/** A changing request as the console of this page sends it, with the person's session. */
+const asThePage = (page, method, path, body) =>
+  page.evaluate(
+    async ([method, path, body]) => {
+      const me = await (await fetch("/api/me")).json();
+      const r = await fetch(`/api${path}`, { method, headers: { "Content-Type": "application/json", "X-Kronborg-Console": me.console }, body: JSON.stringify(body) });
+      return { status: r.status, json: await r.json().catch(() => null) };
+    },
+    [method, path, body],
+  );
+const panel = (page, title) => page.locator("section.panel", { has: page.getByRole("heading", { name: title, exact: true }) });
+const tokenLike = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/;
+
+const browser = await chromium.launch();
+try {
+  const errors = [];
+  // ---- Dana is an administrator. She registers the MCP server in the console.
+  const adminContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const admin = await adminContext.newPage();
+  admin.on("pageerror", (e) => errors.push(String(e)));
+  await admin.goto(`${url}/#/services`);
+  await admin.getByRole("link", { name: "Sign in with your company account" }).click();
+  await atKeycloak(admin, company, "dana");
+  await admin.getByRole("button", { name: "Register a service" }).first().click();
+  await admin.getByRole("tab", { name: "Existing MCP server" }).click();
+  await admin.getByLabel("Name", { exact: true }).fill("Desk");
+  await admin.getByLabel("MCP endpoint").fill(mcp);
+  await admin.getByRole("button", { name: "Register", exact: true }).click();
+
+  // The server answers only to somebody who signed in. The gateway read where, and shows it before anything is stored.
+  const step = admin.getByRole("dialog", { name: "This server asks each person to sign in" });
+  await step.waitFor();
+  const shown = await step.innerText();
+  check("the gateway read where people sign in from the server and shows it", shown.includes(`${oidc}/auth`) && shown.includes(`${oidc}/token`) && shown.includes(`${oidc}/revoke`) && shown.includes(desk), shown.slice(0, 400));
+  check("it shows the scope the server asks for, and where it read all this", shown.includes("desk.tools") && shown.includes("/.well-known/oauth-protected-resource/mcp"), shown.slice(0, 600));
+  check("it shows the redirect address to register for the gateway's client", shown.includes(`${url}/api/connections/callback/desk`));
+  check("nothing is registered yet", (await must("GET", "/services")).length === 0);
+  await shot(admin, "1-sign-in-addresses");
+  check("on a phone the step is not wider than the screen, with its addresses", await fitsAPhone(admin, "1-sign-in-addresses"));
+  await step.getByRole("textbox", { name: /^Client ID/ }).fill(CLIENT[0]);
+  await step.getByRole("textbox", { name: /^Client secret/ }).fill(CLIENT[1]);
+  await step.getByRole("button", { name: "Register", exact: true }).click();
+  await admin.getByRole("heading", { name: "Reading account", exact: true }).waitFor();
+  const service = (await must("GET", "/services"))[0];
+  check("the server is registered, with the addresses that were shown and nothing read yet", service.slug === "desk" && service.identity?.authorization_url === `${oidc}/auth` && service.identity.resource === mcp && !service.live && !service.pending, JSON.stringify(service).slice(0, 400));
+  check("the page says what the next step is", (await admin.locator("main").innerText()).includes("none of its tools has been read yet"));
+  const reading = panel(admin, "Reading account");
+  check("before a reviewer looked, the page names the address she is sent to", (await reading.innerText()).includes(`${oidc}/auth`) && (await reading.innerText()).includes("No reviewer has looked at this address yet"));
+  await shot(admin, "2-registered");
+  check("on a phone the service's page is not wider than the screen", await fitsAPhone(admin, "2-registered"));
+
+  // ---- She connects the one account that the tools are listed with.
+  await reading.getByRole("button", { name: "Connect the reading account" }).click();
+  check("the server's own sign-in asks which account reads", await signInAt(admin, desk, "reader.desk"));
+  await admin.getByRole("heading", { name: "Reading account", exact: true }).waitFor();
+  await reading.getByRole("status").waitFor();
+  const said = await reading.innerText();
+  check("she comes back to the service's page, which says what was read", said.includes("The reading account is connected") && said.includes("waiting for review") && said.includes("reader.desk"), said.slice(0, 400));
+  check("the address no longer carries the result", !admin.url().includes("reading="), admin.url());
+  const page1 = await must("GET", `/services/${service.id}`);
+  check("the tools that account lists wait for review", page1.reading_account?.connected === true && page1.pending?.number === 1 && !page1.live, JSON.stringify(page1.reading_account));
+  check("reading them is on record, with the account and no token", (await records("service.read")).length === 1 && !tokenLike.test(JSON.stringify(await audit())));
+  await shot(admin, "3-reading-account");
+  check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "3-reading-account"));
+
+  // ---- The review. Whoever stored the setting or connected the reading account is not the one to approve.
+  const revision = await must("GET", `/revisions/${page1.pending.id}`);
+  const names = revision.catalog.tools.map((t) => t.name).sort();
+  check("the review lists the server's three tools", JSON.stringify(names) === JSON.stringify(["close_ticket", "list_tickets", "whoami"]), names.join(", "));
+  await admin.goto(`${url}/#/revisions/${page1.pending.id}`);
+  await admin.getByRole("heading", { name: "Credential", exact: true }).waitFor();
+  const review = await admin.locator("main").innerText();
+  check("the review page says that the server sees each caller, and where people sign in", review.includes("The server sees each caller as themselves") && review.includes(`${oidc}/auth`) && review.includes("which no call ever goes out with"), review.slice(0, 300));
+  await shot(admin, "4-review");
+  check("on a phone the review page is not wider than the screen", await fitsAPhone(admin, "4-review"));
+  const own_yes = await asThePage(admin, "POST", `/revisions/${page1.pending.id}/approve`, { content_hash: revision.content_hash });
+  check("with two-person review she cannot approve it herself", own_yes.status === 403, JSON.stringify(own_yes));
+  await must("POST", `/revisions/${page1.pending.id}/approve`, { content_hash: revision.content_hash });
+  const agent = await must("POST", "/consumers", { slug: "bot", name: "Bot" });
+  const key = (await must("POST", `/consumers/${agent.id}/keys`, { name: "check" })).token;
+  const may = { max_risk: "destructive", skip_confirmation: true };
+  await must("POST", "/servers", { slug: "ops", name: "Ops", members: [{ service_id: service.id }], confirm_by: "client", access: [{ subject: "authenticated", ...may }, { subject: `agent:${agent.id}`, ...may }] });
+
+  // ---- Erin has no role in the console. She calls a tool with her own token.
+  const first = await call(await own("erin"), "desk_whoami");
+  const where = first.structuredContent?.url ?? "";
+  check("a call by a person who has not connected says where to connect", first.isError === false && first.structuredContent?.status === "connection_needed" && where.startsWith(`${url}/#/connections?service=desk&for=`), JSON.stringify(first).slice(0, 300));
+  check("no tool ran at the server: not with the reading account either", seenByTheServer().length === 0, JSON.stringify(seenByTheServer()));
+
+  // ---- She follows the address on her phone and signs in at the server with her own account.
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(where);
+  await page.getByRole("link", { name: "Sign in with your company account" }).click();
+  await atKeycloak(page, company, "erin");
+  await page.getByRole("button", { name: "Connect your account" }).click();
+  check("the server's own sign-in asks her who she is there", await signInAt(page, desk, "erin.desk"));
+  await page.getByRole("button", { name: "Disconnect" }).waitFor();
+  check("she comes back connected, and the page says as which account", (await page.locator("main").innerText()).includes("Connected as erin.desk"));
+  check("on a phone the page is not wider than the screen", await fits(page));
+  await shot(page, "5-connected-phone");
+
+  // ---- Dana connects her own account, in a window of its own: her first one is signed in at the server as the reading account.
+  const danaContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const hers = await danaContext.newPage();
+  hers.on("pageerror", (e) => errors.push(String(e)));
+  await hers.goto(`${url}/#/connections?service=desk`);
+  await hers.getByRole("link", { name: "Sign in with your company account" }).click();
+  await atKeycloak(hers, company, "dana");
+  await hers.getByRole("button", { name: "Connect your account" }).click();
+  await signInAt(hers, desk, "dana.desk");
+  await hers.getByRole("button", { name: "Disconnect" }).waitFor();
+
+  // ---- Two people, two identities at the server.
+  const [erin, dana] = [await own("erin"), await own("dana")];
+  const asErin = await call(erin, "desk_whoami");
+  const asDana = await call(dana, "desk_whoami");
+  check("the server sees Erin's call come from Erin's account", asErin.structuredContent?.account === "erin.desk", JSON.stringify(asErin).slice(0, 300));
+  check("and Dana's from Dana's, though she also connected the reading account", asDana.structuredContent?.account === "dana.desk", JSON.stringify(asDana).slice(0, 300));
+  const both = await Promise.all(Array.from({ length: 24 }, (_, i) => call(i % 2 ? erin : dana, "desk_whoami").then((r) => [i % 2 ? "erin.desk" : "dana.desk", r.structuredContent?.account])));
+  check("24 calls at the same time: each answer is for the caller's own account", both.every(([expected, got]) => expected === got), JSON.stringify(both.filter(([a, b]) => a !== b)));
+  const closed = await call(erin, "desk_close_ticket", { ticket: "T-1" });
+  check("Erin closes one of her tickets", closed.structuredContent?.closed === "T-1" && closed.structuredContent.open === 1, JSON.stringify(closed).slice(0, 300));
+  const danas = await call(dana, "desk_list_tickets");
+  check("Dana's tickets are untouched", danas.structuredContent?.account === "dana.desk" && danas.structuredContent.tickets?.length === 2, JSON.stringify(danas).slice(0, 300));
+  const gone = await call(erin, "desk_close_ticket", { ticket: "T-1" });
+  check("what the server refuses is said as the server said it", gone.isError === true && JSON.stringify(gone).includes("has no open ticket T-1"), JSON.stringify(gone).slice(0, 300));
+  const record = (await audit()).find((r) => r.kind === "call" && r.outcome === "ok" && r.action === "desk_close_ticket");
+  check("the record names the mode, the person, and who the server saw", record?.detail?.identity?.mode === "user_connection" && record.detail.identity.issuer === company && !!record.detail.identity.upstream_subject, JSON.stringify(record?.detail?.identity));
+
+  // ---- An agent's key has no person. It is nobody at the server.
+  const byKey = await call(key, "desk_whoami");
+  check("a call with an agent's key is refused, and not made with anybody's account", byKey.isError === true && JSON.stringify(byKey).includes("no account is connected for this agent"), JSON.stringify(byKey).slice(0, 300));
+
+  // ---- The server's tokens last 30 seconds. After that the gateway has renewed them, and nobody was asked.
+  await new Promise((r) => setTimeout(r, 34_000));
+  const later = await call(await own("erin"), "desk_whoami");
+  check("after the server's token ran out her call still works: the gateway renewed it", later.structuredContent?.account === "erin.desk", JSON.stringify(later).slice(0, 300));
+  check("and Dana's too", (await call(await own("dana"), "desk_whoami")).structuredContent?.account === "dana.desk");
+  const accounts = [...new Set(seenByTheServer().map((c) => c.account))].sort();
+  check("through all of it the server saw calls from the two people only, and none from the reading account", JSON.stringify(accounts) === JSON.stringify(["dana.desk", "erin.desk"]), accounts.join(", "));
+
+  // ---- Another sign-in setting under tools that are in use waits for a second person.
+  await admin.goto(`${url}/#/services/${service.id}`);
+  await panel(admin, "Credential").getByRole("button", { name: "Replace" }).click();
+  const dialog = admin.getByRole("dialog", { name: "Replace the credential" });
+  await dialog.waitFor();
+  check("the dialog says that a change waits for a second person", (await dialog.innerText()).includes("waits for a second person"));
+  await dialog.getByRole("textbox", { name: /^Client ID/ }).fill("another-client");
+  await dialog.getByRole("textbox", { name: /^Client secret/ }).fill("another-secret-for-this-check");
+  await dialog.getByRole("button", { name: "Save credential" }).click();
+  const waits = admin.getByText("Another sign-in setting for this service waits for a second person.");
+  await waits.waitFor();
+  const notice = await admin.locator("main .notice.hold").first().innerText();
+  check("the page shows what the service holds and what it would hold", notice.includes("another-client") && notice.includes("Held here") && notice.includes("Would be") && notice.includes("You stored it") && !notice.includes("another-secret"), notice.slice(0, 500));
+  check("and tells her that somebody else has to approve it", notice.includes("Somebody else has to approve it"));
+  await shot(admin, "6-waits-for-a-second-person");
+  check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "6-waits-for-a-second-person"));
+  check("with larger text it is not wider either", await fitsAPhone(admin, "6-waits-for-a-second-person", true));
+  const page2 = await must("GET", `/services/${service.id}`);
+  check("nothing of it is in effect", page2.identity.client_id === CLIENT[0] && page2.sign_in_change?.identity?.client_id === "another-client", JSON.stringify(page2.sign_in_change));
+  const her_yes = await asThePage(admin, "POST", `/services/${service.id}/approve-sign-in`, { mark: page2.sign_in_change.mark });
+  check("she cannot approve her own change", her_yes.status === 403, JSON.stringify(her_yes));
+  check("who is connected goes on meanwhile", (await call(await own("erin"), "desk_whoami")).structuredContent?.account === "erin.desk");
+  await panel(hers, "Desk").getByRole("button", { name: "Disconnect" }).click();
+  await panel(hers, "Desk").getByRole("button", { name: "Disconnect" }).click();
+  await hers.getByRole("button", { name: "Connect your account" }).click();
+  await hers.getByRole("alert").first().waitFor();
+  check("nobody new is signed in until it is decided", (await hers.getByRole("alert").first().innerText()).includes("a second person has to approve"), await hers.getByRole("alert").first().innerText());
+  await must("POST", `/services/${service.id}/reject-sign-in`, { mark: page2.sign_in_change.mark, note: "Nobody registered that client." });
+  await admin.reload();
+  await admin.getByRole("heading", { name: "Reading account", exact: true }).waitFor();
+  check("turned down by a second person, the page no longer shows it", (await waits.count()) === 0 && !(await must("GET", `/services/${service.id}`)).sign_in_change);
+  await hers.getByRole("button", { name: "Connect your account" }).click();
+  // Handing her tokens back ended her session at the server's sign-in, so it asks her again.
+  const asked = hers.locator("#username");
+  const back = hers.getByRole("button", { name: "Disconnect" });
+  await asked.or(back).first().waitFor();
+  if (await asked.isVisible()) {
+    await asked.fill("dana.desk");
+    await hers.fill("#password", "dana.desk-password");
+    await hers.click("#kc-login");
+  }
+  await back.waitFor();
+  check("and people are signed in again where the service holds", (await call(await own("dana"), "desk_whoami")).structuredContent?.account === "dana.desk");
+
+  // ---- The vendor moves its sign-in: the server now names another sign-in server than the one that was approved.
+  await serverWith(company);
+  const there = `${company}/protocol/openid-connect/auth`;
+  await admin.goto(`${url}/#/services/${service.id}`);
+  await admin.getByRole("button", { name: "Check for changes" }).click();
+  const moved = admin.locator("main .notice.hold").filter({ hasText: "now names other addresses to sign in at" });
+  await moved.waitFor();
+  const says = await moved.innerText();
+  check("when the server names another sign-in server, the page says so and shows both", says.includes("Held here") && says.includes("Named now") && says.includes(`${oidc}/auth`) && says.includes(there), says.slice(0, 700));
+  await shot(admin, "7-sign-in-moved");
+  check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "7-sign-in-moved"));
+  check("with larger text it is not wider either", await fitsAPhone(admin, "7-sign-in-moved", true));
+  const noted = await records("sign_in.moved");
+  check("it is on record, once", noted.length === 1, JSON.stringify(noted).slice(0, 300));
+  const held = await asThePage(page, "POST", "/connections/start", { service: "desk" });
+  check("nobody new is signed in, at the old address or the new one", held.status === 409 && !JSON.stringify(held.json).includes("/auth?"), JSON.stringify(held).slice(0, 300));
+  // An administrator takes the new addresses. With two-person review that waits for a second person too.
+  await moved.getByRole("button", { name: "Take the new addresses" }).click();
+  const take = admin.getByRole("dialog", { name: "Take the addresses the server names now" });
+  await take.waitFor();
+  const offered = await take.innerText();
+  check("the dialog shows the addresses the server names now, and says that they wait for a second person", offered.includes(there) && offered.includes("wait for a second person"), offered.slice(0, 500));
+  await shot(admin, "8-take-the-new-addresses");
+  check("on a phone the dialog is not wider than the screen", await fitsAPhone(admin, "8-take-the-new-addresses"));
+  check("with larger text it is not wider either", await fitsAPhone(admin, "8-take-the-new-addresses", true));
+  await take.getByRole("textbox", { name: /^Client ID/ }).fill("kronborg-at-the-new-place");
+  await take.getByRole("textbox", { name: /^Client secret/ }).fill("another-secret-for-the-new-place");
+  await take.getByRole("button", { name: "Take these addresses" }).click();
+  await waits.waitFor();
+  const taken = await must("GET", `/services/${service.id}`);
+  check("taken by one administrator, the new addresses are not in effect", taken.identity.authorization_url === `${oidc}/auth` && taken.sign_in_change?.identity?.authorization_url === there && !!taken.sign_in_moved, JSON.stringify(taken.sign_in_change).slice(0, 400));
+  const sideBySide = await admin.locator("main .notice.hold").filter({ hasText: "waits for a second person" }).first().innerText();
+  check("the page shows the address people would be sent to beside the one they are sent to now", sideBySide.includes(`${oidc}/auth`) && sideBySide.includes(there), sideBySide.slice(0, 600));
+  await must("POST", `/services/${service.id}/reject-sign-in`, { mark: taken.sign_in_change.mark, note: "The vendor says nothing about a move." });
+  // A reviewer keeps the addresses the service holds.
+  await admin.reload();
+  await moved.waitFor();
+  await moved.getByLabel("Why, for the record").fill("The vendor says nothing about a move.");
+  await moved.getByRole("button", { name: "Keep the addresses this service holds" }).click();
+  const kept = admin.locator("main details.notice");
+  await kept.waitFor();
+  check("a reviewer keeps the addresses the service holds, and the page says who decided", (await kept.innerText()).includes("decided that the addresses this service holds stay"), (await kept.innerText()).slice(0, 300));
+  check("on a phone the page is not wider than the screen", await fitsAPhone(admin, "9-kept"));
+  const again = await asThePage(page, "POST", "/connections/start", { service: "desk" });
+  check("and people are signed in at those again", again.status === 200 && String(again.json?.url).startsWith(`${oidc}/auth?`), JSON.stringify(again).slice(0, 300));
+  check("the decision is on record", (await records("sign_in.keep")).length === 1);
+
+  // ---- Nothing secret was written anywhere.
+  const all = JSON.stringify(await audit());
+  check("the audit log holds no token and no client secret", !tokenLike.test(all) && !all.includes(CLIENT[1]) && !all.includes("another-secret"));
+  if (log) {
+    const text = readFileSync(log, "utf8");
+    check("the gateway's log holds no token and no client secret", !tokenLike.test(text) && !text.includes(CLIENT[1]) && !text.includes("another-secret"));
+  }
+  check("no page raised an error", errors.length === 0, errors.join("; "));
+} catch (e) {
+  failed.push(`the walk stopped: ${e.stack ?? e}`);
+  console.log(`FAIL the walk stopped: ${e.stack ?? e}`);
+} finally {
+  await browser.close();
+}
+console.log(`\n${passed} checks passed, ${failed.length} failed.`);
+for (const f of failed) console.log(`  failed: ${f}`);
+process.exit(failed.length ? 1 : 0);

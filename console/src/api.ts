@@ -25,7 +25,35 @@ export type Identity = {
   revocation_url?: string;
   /** User connection: how the gateway's client proves itself at the token address. */
   client_auth?: "basic" | "post";
+  /** User connection at an upstream MCP server: the server's address, which every token is asked for and sent to. */
+  resource?: string;
+  /** What the server's own document calls it, where that is an address above its own. */
+  resource_as?: string;
+  /** Where the gateway read the sign-in addresses. Empty where an operator wrote them by hand. */
+  found_at?: string;
+  /** The sign-in server says that it names itself in every answer, so an answer without its name is refused. */
+  iss_required?: boolean;
 };
+
+/** What the gateway read from an upstream MCP server about where people sign in, before anything is stored. */
+export interface SignInFound {
+  found_at: string;
+  resource: string;
+  issuer: string;
+  /** Further sign-in servers that the server names, where it names any. The gateway uses the first. */
+  others?: string[];
+  authorization_url: string;
+  token_url: string;
+  revocation_url: string;
+  scope: string;
+  /** How the sign-in server takes a client secret, among the two ways this version knows. Empty where it takes neither. */
+  client_auth: ("basic" | "post")[];
+  iss_required: boolean;
+  /** Stands for exactly these addresses. Sent back, so that what is stored is what was shown. */
+  mark: string;
+  /** Where the sign-in server sends a person back to. To be registered there for the gateway's client. */
+  redirect_uri: string;
+}
 
 /** An account that a person, or an administrator for an agent, connected at an API. */
 export interface Connection {
@@ -36,6 +64,8 @@ export interface Connection {
   owner: string;
   /** The agent's id, where it is an agent's. */
   agent: string | null;
+  /** The reading account of an upstream MCP server: it lists the tools, and no call goes out with it. */
+  reader?: boolean;
   made_by: string;
   /** The account's identifier at the API, where its token says. */
   account: string;
@@ -159,6 +189,36 @@ export interface Service {
   credential_changed?: { by: string | null; at: string; stored: boolean } | null;
   /** Where callers' sign-in tokens go, for a service that exchanges them, as it is for the API called now. */
   tokens_sent_to?: TokensSentTo;
+  /** For an upstream MCP server where people sign in: the one account that the gateway lists its tools with. */
+  reading_account?: {
+    connected: boolean;
+    id?: string;
+    account?: string;
+    account_name?: string;
+    made_by?: string;
+    since?: string | null;
+    used?: string | null;
+    renews?: boolean;
+  };
+  /** Present while such a server names other sign-in addresses than the ones this service holds. */
+  sign_in_moved?: {
+    issuer: string;
+    authorization_url: string;
+    token_url: string;
+    revocation_url?: string;
+    mark: string;
+    since: string;
+    /** The reviewer who decided that the addresses the service holds stay. */
+    kept_by?: string;
+  };
+  /** Another sign-in setting that one person stored under tools that are in use. Nothing of it is in effect until a second person approved it. */
+  sign_in_change?: {
+    identity: Identity;
+    by: string;
+    at: string;
+    mark: string;
+    stored_by_you?: boolean;
+  };
   breaker: string;
   revisions?: RevisionRow[];
 }
@@ -471,6 +531,8 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    /** The whole answer, where a page needs more of it than the sentence. */
+    public body?: unknown,
   ) {
     super(message);
   }
@@ -498,6 +560,6 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
   } catch {
     v = { error: text };
   }
-  if (!r.ok) throw new ApiError(r.status, (v as { error?: string } | null)?.error || `The gateway answered ${r.status}.`);
+  if (!r.ok) throw new ApiError(r.status, (v as { error?: string } | null)?.error || `The gateway answered ${r.status}.`, v);
   return v as T;
 }

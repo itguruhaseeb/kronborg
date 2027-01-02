@@ -101,7 +101,7 @@ async function look(page, where, kind, stopped = false) {
     }
     const shown = (e) => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
     // The sample data is in order, so a first visitor must not meet a warning about it.
-    for (const e of stopped ? [] : document.querySelectorAll("main .notice.bad, main .badge.bad")) {
+    for (const e of stopped ? [] : document.querySelectorAll("main .notice.bad, main .notice.hold, main .badge.bad")) {
       const says = (e.textContent ?? "").trim();
       if (shown(e) && (e.matches(".notice") || /attention/.test(says))) out.push(`the sample data is marked as faulty: ${says.slice(0, 80)}`);
     }

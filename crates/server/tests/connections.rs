@@ -1422,6 +1422,64 @@ async fn a_setting_that_nobody_approved_lets_nobody_in() {
     assert_eq!((done.status, done.location.as_str()), (303, "/#/connections?service=ledger&result=connected"), "{}", done.body);
 }
 
+// People type their password where the setting sends them, at an API as much as at an MCP server,
+// and whoever wrote the addresses. With two-person review another setting under tools that are in
+// use waits for a second person.
+#[tokio::test]
+async fn another_sign_in_setting_for_a_live_api_waits_for_a_second_person() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &["--two-person-review"]).await;
+    let new = json!({ "slug": "ledger", "name": "Ledger", "spec": spec().to_string(), "base_url": l.api });
+    let v = g.api("POST", "/services", new).await.ok();
+    let (svc, rev) = (v["id"].as_str().unwrap().to_string(), v["revision"].as_str().unwrap().to_string());
+    let put = format!("/services/{svc}/credential");
+    let other = |client: &str| {
+        let mut i = connects(&l);
+        i["client_id"] = client.into();
+        json!({ "identity": i, "secret": "another-secret" })
+    };
+    // Before anything is live the setting is the publisher's to write. The review of the revision covers it.
+    let pat = g.operator("pat", &["publisher"]).await;
+    assert_eq!(g.api_as(&pat, "PUT", &put, other("draft")).await.status, 200);
+    g.api("PUT", &put, json!({ "identity": connects(&l), "secret": SECRET })).await.ok();
+    let accept = json!({ "overrides": { "archiveEntry": { "accept_effect": true }, "restoreEntry": { "accept_effect": true } } });
+    g.api("PATCH", &format!("/revisions/{rev}"), accept).await.ok();
+    let rita = g.operator("rita", &["reviewer"]).await;
+    let shown = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok();
+    g.api_as(&rita, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": shown["content_hash"] })).await.ok();
+    let server = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "confirm_by": "client",
+                         "access": [{ "subject": "authenticated", "max_risk": "destructive", "skip_confirmation": true }] });
+    g.api("POST", "/servers", server).await.ok();
+    connected(&g, &c, &l, "alice", "a-100").await;
+    let page = || async { g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok() };
+    let before = page().await["identity"].clone();
+
+    // Live: a publisher changes nothing, as before. An administrator's other client waits.
+    assert_eq!(g.api_as(&pat, "PUT", &put, other("other-client")).await.status, 403);
+    assert!(page().await.get("sign_in_change").is_none());
+    let stored = g.api("PUT", &put, other("other-client")).await;
+    assert_eq!((stored.status, &stored.body["waits"]), (202, &json!(true)), "{}", stored.body);
+    let mark = stored.body["sign_in_change"]["mark"].clone();
+    assert_eq!(page().await["identity"], before);
+    let mut bob = Browser::at(&g.url);
+    bob.sign_in(&g, &c, "bob").await;
+    let r = bob.change(&g, "POST", "/api/connections/start", json!({ "service": "ledger" })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("a second person has to approve"), "{}", r.body);
+    // Who is connected goes on.
+    assert_eq!(g.call(&c.caller(&g, "alice"), "ledger_balance", json!({})).await["structuredContent"]["account"], "a-100");
+    assert!(records_of(&g, "connection.end").await.is_empty());
+
+    // The administrator then gives the service one shared credential instead. That replaces the setting the
+    // change was about, so the change goes with it: nobody approves it into effect afterwards.
+    g.api("PUT", &put, json!({ "auth": { "type": "bearer" }, "secret": "one-for-all" })).await.ok();
+    let now = page().await;
+    assert!(now["identity"].is_null() && now.get("sign_in_change").is_none(), "{now}");
+    let r = g.api_as(&rita, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(page().await["identity"].is_null());
+}
+
 #[tokio::test]
 async fn a_held_call_runs_with_the_account_as_it_is_when_it_runs() {
     async fn waiting(g: &Gateway, ann: &str) -> Vec<Value> {
@@ -1597,7 +1655,8 @@ async fn the_setting_is_checked() {
     assert_eq!(r.status, 409, "{}", r.body);
     let now = g.api("GET", &format!("/revisions/{rev}"), Value::Null).await.ok()["content_hash"].clone();
     g.api_as(&reviewer, "POST", &format!("/revisions/{rev}/approve"), json!({ "content_hash": now })).await.ok();
-    // Live: a publisher can no longer change it, an administrator can.
+    // Live: a publisher can no longer change it. An administrator can, and with two-person review
+    // another setting of hers waits for a second person.
     let publisher = g.operator("pia", &["publisher"]).await;
     let r = g.api_as(&publisher, "PUT", &put, with(json!({ "scope": "ledger.read ledger.write" }))).await;
     assert_eq!(r.status, 403, "{}", r.body);
@@ -1612,12 +1671,16 @@ async fn the_setting_is_checked() {
     // The client secret alone is replaced: the connection goes on.
     g.api("PUT", &put, with(json!({ "scope": "ledger.read" }))).await.ok();
     assert_eq!(connection_rows(&g).await.len(), 1);
-    g.api("PUT", &put, with(json!({ "scope": "ledger.read ledger.write" }))).await.ok();
+    let waits = g.api("PUT", &put, with(json!({ "scope": "ledger.read ledger.write" }))).await;
+    assert_eq!(waits.status, 202, "{}", waits.body);
+    assert_eq!(connection_rows(&g).await.len(), 1, "nothing of it is in effect yet");
+    let yes = json!({ "mark": waits.body["sign_in_change"]["mark"] });
+    g.api_as(&reviewer, "POST", &format!("/services/{svc}/approve-sign-in"), yes).await.ok();
     assert!(connection_rows(&g).await.is_empty());
     let ended = records_of(&g, "connection.end").await;
     assert_eq!(
         (ended[0]["actor"].as_str(), ended[0]["detail"]["reason"].as_str()),
-        (Some("operator:bootstrap"), Some("the way this service connects accounts was changed")),
+        (Some("operator:rita"), Some("the way this service connects accounts was changed")),
         "{ended:?}"
     );
     assert!(needs_connection(&g.call(&alice, "ledger_balance", json!({})).await));

@@ -564,7 +564,10 @@ async fn ready(g: &Gateway, c: &Company, d: &Desk, reader: &str, server: Value) 
     let done = erin.connect_with(g, d, json!({ "service": "desk", "reader": true }), reader).await;
     assert_eq!((done.status, done.location), (303, format!("/#/services/{svc}?reading=connected")), "{}", done.body);
     let page = g.api("GET", &format!("/services/{svc}"), Value::Null).await.ok();
-    g.approve(page["pending"]["id"].as_str().expect("the tools wait for review")).await.ok();
+    // Approved by somebody who neither stored the setting nor connected the reading account, as two-person review wants it.
+    let (pending, second) = (page["pending"]["id"].as_str().expect("the tools wait for review"), g.operator("second", &["reviewer"]).await);
+    let shown = g.api("GET", &format!("/revisions/{pending}"), Value::Null).await.ok();
+    g.api_as(&second, "POST", &format!("/revisions/{pending}/approve"), json!({ "content_hash": shown["content_hash"] })).await.ok();
     let (con, key) = g.consumer("bot").await;
     let mut s = json!({ "slug": "ops", "name": "Ops", "members": [{ "service_id": svc }], "confirm_by": "client",
         "access": [{ "subject": "authenticated", "max_risk": "destructive", "skip_confirmation": true },
@@ -1202,8 +1205,19 @@ async fn when_the_server_names_other_sign_in_addresses_new_sign_ins_wait() {
     // and every connection that was made at the old addresses ends.
     d.set(|k| k.says = json!({}));
     d.set(|k| k.moved = true);
-    let again = json!({ "identity": { "mode": "user_connection", "client_id": CLIENT }, "secret": SECRET });
-    g.api("PUT", &format!("/services/{svc}/credential"), again).await.ok();
+    let mut again = json!({ "identity": { "mode": "user_connection", "client_id": CLIENT }, "secret": SECRET });
+    let put = format!("/services/{svc}/credential");
+    // Whoever does that says which addresses they were shown. They were shown the ones of the last finding, and the server names others by now.
+    again["sign_in_mark"] = service(&g, &svc).await["sign_in_moved"]["mark"].clone();
+    let r = g.api("PUT", &put, again.clone()).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("other sign-in addresses now than the ones you were shown"), "{}", r.body);
+    assert_eq!(service(&g, &svc).await["identity"]["token_url"], format!("{}/token", d.id), "nothing was stored");
+    assert!(records_of(&g, "connection.end").await.is_empty());
+    // After a check the page shows what the server names now, and those are stored.
+    check().await;
+    again["sign_in_mark"] = service(&g, &svc).await["sign_in_moved"]["mark"].clone();
+    g.api("PUT", &put, again).await.ok();
     let page = service(&g, &svc).await;
     assert_eq!(page["identity"]["token_url"], format!("{}/token", d.elsewhere), "{page}");
     assert!(page.get("sign_in_moved").is_none(), "{page}");
@@ -1216,6 +1230,218 @@ async fn when_the_server_names_other_sign_in_addresses_new_sign_ins_wait() {
     }
     assert_eq!(records_of(&g, "connection.end").await.len(), 3, "alice's, bob's and the reading account's");
     assert!(needs_connection(&g.call(&alice, "desk_whoami", json!({})).await));
+}
+
+/// Another place to sign in at, as an administrator writes it by hand.
+fn at_the_other_place(d: &Desk, client: &str) -> Value {
+    json!({ "mode": "user_connection", "client_id": client, "authorization_url": format!("{}/authorize", d.elsewhere),
+            "token_url": format!("{}/token", d.elsewhere) })
+}
+
+/// Where the gateway sends this browser to sign in for "desk", or the status of its refusal.
+async fn sent_to(b: &mut Browser, g: &Gateway) -> Result<String, u16> {
+    let a = b.change(g, "POST", "/api/connections/start", json!({ "service": "desk" })).await;
+    if a.status == 200 { Ok(a.body["url"].as_str().unwrap().to_string()) } else { Err(a.status) }
+}
+
+// People type their vendor password where the sign-in setting sends them. With two-person review
+// that is not for one person to change under tools that are in use.
+#[tokio::test]
+async fn another_sign_in_setting_on_a_live_service_waits_for_a_second_person() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &["--two-person-review"]).await;
+    let (svc, _, _, mut erin) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let alice = c.caller(&g, "alice");
+    connected(&g, &c, &d, "alice", "a-1").await;
+    let before = service(&g, &svc).await;
+    let (put, approve, reject) =
+        (format!("/services/{svc}/credential"), format!("/services/{svc}/approve-sign-in"), format!("/services/{svc}/reject-sign-in"));
+    let (pat, rita) = (g.operator("pat", &["publisher"]).await, g.operator("rita", &["reviewer"]).await);
+    c.groups("bob", &[]);
+    let mut bob = signed_in(&g, &c, "bob").await;
+
+    // An administrator stores another place to sign in at, with another client. It is taken, and nothing of it is in effect.
+    let r = g.api("PUT", &put, json!({ "identity": at_the_other_place(&d, "first-other"), "secret": "first-other-secret" })).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(r.body["waits"], true, "{}", r.body);
+    let page = service(&g, &svc).await;
+    assert_eq!(page["identity"], before["identity"], "the service keeps the setting it has");
+    let first = page["sign_in_change"].clone();
+    assert_eq!(first["identity"]["authorization_url"], format!("{}/authorize", d.elsewhere), "{page}");
+    assert_eq!(first["identity"]["client_id"], "first-other", "{page}");
+    assert_eq!((first["by"].as_str(), first["stored_by_you"].as_bool()), (Some("operator:bootstrap"), Some(true)), "{page}");
+    assert!(!page.to_string().contains("first-other-secret") && first.get("sealed").is_none(), "{page}");
+    let rita_sees = g.api_as(&rita, "GET", &format!("/services/{svc}"), Value::Null).await.ok();
+    assert_eq!(rita_sees["sign_in_change"]["stored_by_you"], false, "{rita_sees}");
+
+    // Nobody new is signed in meanwhile, at the old place or the new one: not a person, and not the reading account.
+    let asked = d.knows.lock().unwrap().asked.len();
+    assert_eq!(sent_to(&mut bob, &g).await, Err(409));
+    let r = erin.change(&g, "POST", "/api/connections/start", json!({ "service": "desk", "reader": true })).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("a second person has to approve"), "{}", r.body);
+    // Who is connected goes on, and a token is renewed where it was approved, by the client that was approved.
+    d.run_out("a-1");
+    assert_eq!(g.call(&alice, "desk_whoami", json!({})).await["structuredContent"]["account"], "a-1");
+    let renewals = d.forms("refresh_token");
+    assert_eq!(renewals.len(), 1);
+    assert_eq!(renewals[0]["authorization"], format!("Basic {}", STANDARD.encode(format!("{CLIENT}:{SECRET}"))), "{renewals:?}");
+
+    // Whoever stored it does not approve it, and neither does somebody without the role. A decision names the change it is about.
+    let r = g.api("POST", &approve, json!({ "mark": first["mark"] })).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("someone other than the person who stored this change"), "{}", r.body);
+    assert_eq!(g.api_as(&pat, "POST", &approve, json!({ "mark": first["mark"] })).await.status, 403);
+    assert_eq!(g.api_as(&pat, "POST", &reject, json!({ "mark": first["mark"] })).await.status, 403);
+    assert_eq!(g.api_as(&rita, "POST", &approve, json!({ "mark": "0".repeat(16) })).await.status, 409);
+    assert_eq!(service(&g, &svc).await["identity"], before["identity"]);
+
+    // A new client secret for the setting as it is takes effect at once and leaves the change waiting.
+    let r = g.api("PUT", &put, json!({ "identity": before["identity"], "secret": SECRET })).await;
+    assert_eq!((r.status, r.body.get("waits")), (200, None), "{}", r.body);
+    assert_eq!(service(&g, &svc).await["sign_in_change"]["mark"], first["mark"]);
+
+    // Stored once more, it is another change. Nobody approves what they were not shown.
+    let r = g.api("PUT", &put, json!({ "identity": at_the_other_place(&d, "second-other"), "secret": "second-other-secret" })).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let second = service(&g, &svc).await["sign_in_change"].clone();
+    assert!(second["mark"] != first["mark"], "{second}");
+    assert_eq!(g.api_as(&rita, "POST", &approve, json!({ "mark": first["mark"] })).await.status, 409);
+    assert_eq!(sent_to(&mut bob, &g).await, Err(409));
+    // Through all of this nothing went to the other place, and nobody's connection ended.
+    assert!(d.elsewhere().is_empty(), "{:?}", d.elsewhere());
+    assert_eq!(d.knows.lock().unwrap().asked.len(), asked);
+    assert!(records_of(&g, "connection.end").await.is_empty());
+
+    // A second person approves. From then on the setting holds, and people are sent where it says.
+    g.api_as(&rita, "POST", &approve, json!({ "mark": second["mark"], "note": "The vendor moved its sign-in." })).await.ok();
+    let page = service(&g, &svc).await;
+    assert_eq!(page["identity"]["authorization_url"], format!("{}/authorize", d.elsewhere), "{page}");
+    assert_eq!(page["identity"]["client_id"], "second-other", "{page}");
+    assert!(page.get("sign_in_change").is_none(), "{page}");
+    assert_eq!(g.api_as(&rita, "POST", &approve, json!({ "mark": second["mark"] })).await.status, 409, "decided once");
+    let to = sent_to(&mut bob, &g).await.expect("signed in again");
+    assert!(to.starts_with(&format!("{}/authorize?", d.elsewhere)) && to.contains("client_id=second-other"), "{to}");
+    // The accounts that were connected at the old place end, the reading account too.
+    for _ in 0..100 {
+        if records_of(&g, "connection.end").await.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(records_of(&g, "connection.end").await.len(), 2, "alice's and the reading account's");
+    assert!(needs_connection(&g.call(&alice, "desk_whoami", json!({})).await));
+    // The record says who stored what and who approved it. The one who stored it stays the one who set the credential.
+    let proposed = records_of(&g, "sign_in.proposed").await;
+    assert_eq!(proposed.len(), 2);
+    assert!(proposed.iter().any(|p| p["detail"]["replaces"] == first["mark"] && p["detail"]["mark"] == second["mark"]), "{proposed:?}");
+    let approved = &records_of(&g, "sign_in.approved").await[0];
+    assert_eq!(
+        (approved["actor"].as_str(), approved["detail"]["stored_by"].as_str()),
+        (Some("operator:rita"), Some("operator:bootstrap")),
+        "{approved}"
+    );
+    assert_eq!(approved["detail"]["identity_before"]["authorization_url"], format!("{}/authorize", d.id), "{approved}");
+    assert_eq!(approved["detail"]["identity"]["authorization_url"], format!("{}/authorize", d.elsewhere), "{approved}");
+    assert_eq!(page["credential_changed"]["by"], "operator:bootstrap", "{page}");
+    assert!(!g.audit("limit=1000").await.iter().any(|r| r.to_string().contains("other-secret")), "no secret in the record");
+}
+
+#[tokio::test]
+async fn a_sign_in_setting_that_waits_can_be_turned_down() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &["--two-person-review"]).await;
+    let (svc, ..) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let before = service(&g, &svc).await;
+    let rita = g.operator("rita", &["reviewer"]).await;
+    c.groups("bob", &[]);
+    let mut bob = signed_in(&g, &c, "bob").await;
+    let put = format!("/services/{svc}/credential");
+    let stored = g.api("PUT", &put, json!({ "identity": at_the_other_place(&d, "other"), "secret": "other-secret" })).await;
+    assert_eq!(stored.status, 202, "{}", stored.body);
+    assert_eq!(sent_to(&mut bob, &g).await, Err(409));
+    let reject = format!("/services/{svc}/reject-sign-in");
+    assert_eq!(g.api_as(&rita, "POST", &reject, json!({ "mark": "0".repeat(16) })).await.status, 409);
+    let mark = stored.body["sign_in_change"]["mark"].clone();
+    g.api_as(&rita, "POST", &reject, json!({ "mark": mark, "note": "Nobody knows this address." })).await.ok();
+    // The service keeps what it had, and people are signed in there again.
+    let page = service(&g, &svc).await;
+    assert_eq!(page["identity"], before["identity"]);
+    assert!(page.get("sign_in_change").is_none(), "{page}");
+    let to = sent_to(&mut bob, &g).await.expect("signed in again");
+    assert!(to.starts_with(&format!("{}/authorize?", d.id)), "{to}");
+    let turned_down = &records_of(&g, "sign_in.rejected").await[0];
+    assert_eq!(turned_down["detail"]["note"], "Nobody knows this address.", "{turned_down}");
+    assert_eq!(g.api_as(&rita, "POST", &format!("/services/{svc}/approve-sign-in"), json!({ "mark": mark })).await.status, 409);
+    assert!(d.elsewhere().is_empty(), "{:?}", d.elsewhere());
+}
+
+/// One change waits at a time, and an approval is of the change it names. Between the moment an
+/// approval reads the change and the moment it writes, another one can take its place: the write
+/// is of exactly the change that was read, or of nothing.
+#[tokio::test]
+async fn an_approval_writes_the_change_it_names_or_nothing() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &["--two-person-review"]).await;
+    let (svc, ..) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let before = service(&g, &svc).await;
+    let rita = g.operator("rita", &["reviewer"]).await;
+    let put = format!("/services/{svc}/credential");
+    let first = g.api("PUT", &put, json!({ "identity": at_the_other_place(&d, "first"), "secret": "first-secret" })).await;
+    assert_eq!(first.status, 202, "{}", first.body);
+    let second = g.api("PUT", &put, json!({ "identity": at_the_other_place(&d, "second"), "secret": "second-secret" })).await;
+    assert_eq!(second.status, 202, "{}", second.body);
+    let (first_mark, second_mark) = (first.body["sign_in_change"]["mark"].clone(), second.body["sign_in_change"]["mark"].clone());
+    assert_ne!(first_mark, second_mark);
+    // The second took the place of the first, and the record says which one it replaced.
+    let proposed = records_of(&g, "sign_in.proposed").await;
+    assert_eq!(proposed.len(), 2, "{proposed:?}");
+    assert_eq!(proposed.iter().filter(|r| r["detail"]["replaces"] == first_mark).count(), 1, "{proposed:?}");
+    assert_eq!(service(&g, &svc).await["sign_in_change"]["identity"]["client_id"], "second");
+    // An approval of the first is of a change that is no more.
+    let approve = format!("/services/{svc}/approve-sign-in");
+    assert_eq!(g.api_as(&rita, "POST", &approve, json!({ "mark": first_mark })).await.status, 409);
+    // And one that had read the first before the second was stored finds at the write that another one waits.
+    let identity: kronborg::domain::UpstreamIdentity = serde_json::from_value(first.body["sign_in_change"]["identity"].clone()).unwrap();
+    let write = kronborg::db::CredentialWrite {
+        secret: Some(("http://127.0.0.1", "sealed-under-the-first")),
+        auth: &kronborg::domain::UpstreamAuth::None,
+        identity: Some(&identity),
+        by: "operator:bootstrap",
+        unless_live: false,
+        waiting: kronborg::db::Waiting::Is(first_mark.as_str().unwrap()),
+    };
+    assert!(!g.app.db.change_credential(&svc, &write).await.unwrap(), "the first change was written though the second waits");
+    g.app.commit().await.unwrap();
+    let page = service(&g, &svc).await;
+    assert_eq!(page["identity"], before["identity"], "{page}");
+    assert_eq!(page["sign_in_change"]["mark"], second_mark, "{page}");
+    // The second is approved as stored.
+    g.api_as(&rita, "POST", &approve, json!({ "mark": second_mark, "note": "The vendor moved." })).await.ok();
+    let page = service(&g, &svc).await;
+    assert_eq!(page["identity"]["client_id"], "second", "{page}");
+    assert!(page.get("sign_in_change").is_none(), "{page}");
+}
+
+#[tokio::test]
+async fn without_two_person_review_one_person_changes_the_sign_in_setting_and_the_record_says_so() {
+    let (c, d) = (company().await, desk().await);
+    let g = gateway(&c, &[]).await;
+    let (svc, ..) = ready(&g, &c, &d, "reader-1", json!({})).await;
+    let before = service(&g, &svc).await;
+    let put = format!("/services/{svc}/credential");
+    // A new client secret alone is no other setting.
+    g.api("PUT", &put, json!({ "identity": before["identity"], "secret": SECRET })).await.ok();
+    let r = g.api("PUT", &put, json!({ "identity": at_the_other_place(&d, "other"), "secret": "other-secret" })).await;
+    assert_eq!((r.status, r.body.get("waits")), (200, None), "{}", r.body);
+    let page = service(&g, &svc).await;
+    assert_eq!(page["identity"]["authorization_url"], format!("{}/authorize", d.elsewhere), "{page}");
+    assert!(page.get("sign_in_change").is_none(), "{page}");
+    let records = records_of(&g, "service.credential").await;
+    let marked: Vec<&Value> = records.iter().filter(|r| r["detail"]["decided_by_one_person"] == true).collect();
+    assert_eq!(marked.len(), 1, "{records:?}");
+    assert_eq!(marked[0]["detail"]["identity"]["client_id"], "other", "{records:?}");
+    assert!(records_of(&g, "sign_in.proposed").await.is_empty());
 }
 
 #[tokio::test]

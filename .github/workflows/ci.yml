@@ -76,6 +76,13 @@ jobs:
       - name: A person connects their own account at an API, with Keycloak as the API's sign-in, in a browser
         run: NODE_PATH="$RUNNER_TEMP/browser/node_modules" scripts/connect_check.sh
         env: { BIN: target/debug/kronborg }
+      # An MCP server that Kronborg did not write: built with the official MCP Python SDK, it checks each token's
+      # signature, issuer, audience and scope itself. Keycloak is its sign-in.
+      - name: Each person signs in at an MCP server built with the official SDK, with Keycloak as its sign-in, in a browser
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mcp" && "$RUNNER_TEMP/mcp/bin/pip" install --quiet mcp==2.4.1 "PyJWT[crypto]==2.15.1"
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" REFERENCE_PYTHON="$RUNNER_TEMP/mcp/bin/python" scripts/vendor_check.sh
+        env: { BIN: target/debug/kronborg }
 
   # The same checks with the tools of macOS are in macos.yml, which says why they are not here.
 
