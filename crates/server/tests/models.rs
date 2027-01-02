@@ -1137,9 +1137,7 @@ async fn a_provider_that_fails_is_passed_on_then_left_alone_for_a_while() {
     assert_eq!(m.g.api("GET", "/model-providers/an", Value::Null).await.ok()["breaker"], "closed");
 
     // A provider that is not there: one more try, then a plain refusal that says nothing about the inside.
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let gone = format!("http://{}/v1", l.local_addr().unwrap());
-    drop(l);
+    let gone = format!("http://{NOWHERE}/v1");
     m.g.api(
         "POST",
         "/model-providers",

@@ -1760,11 +1760,8 @@ async fn a_connection_ends_here_also_when_the_api_does_not_take_its_tokens_back(
 
     // And when nothing answers at the revocation address at all.
     l.set(|k| k.keeps = None);
-    let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed = format!("http://{}/revoke", nobody.local_addr().unwrap());
-    drop(nobody);
     let mut unreachable = connects(&l);
-    unreachable["revocation_url"] = closed.into();
+    unreachable["revocation_url"] = format!("http://{NOWHERE}/revoke").into();
     g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": unreachable, "secret": SECRET })).await.ok();
     let mut b = connected(&g, &c, &l, "bob", "b-200").await;
     assert_eq!(g.call(&bob, "ledger_balance", json!({})).await["structuredContent"]["account"], "b-200");
