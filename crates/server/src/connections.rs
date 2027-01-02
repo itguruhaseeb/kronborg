@@ -404,7 +404,11 @@ async fn held(app: &App, svc: &Service, row: &ConnectionRow) -> Option<Result<He
 /// Hands tokens back to the API's authorization server (RFC 7009).
 async fn hand_back(app: &App, held: &Held) -> Result<(), String> {
     for token in &held.tokens {
-        codeflow::revoke(&app.egress, &held.provider, token).await.map_err(|e| e.to_string())?;
+        // In the words of handing back. The error's own words are about a sign-in.
+        codeflow::revoke(&app.egress, &held.provider, token).await.map_err(|e| match e {
+            FlowError::Exchange(said) => format!("the API's authorization server did not take the tokens back: {said}"),
+            other => format!("the tokens were not handed back: {other}"),
+        })?;
     }
     if held.tokens.is_empty() { Err("there was no token to hand back".into()) } else { Ok(()) }
 }

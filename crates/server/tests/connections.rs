@@ -170,6 +170,8 @@ struct LedgerKnows {
     issued: u64,
     /// Requests to a place that nothing may ask.
     elsewhere: u32,
+    /// The status the revocation address answers with instead of taking a token back.
+    keeps: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -287,6 +289,9 @@ async fn ledger_revoke(State(l): State<Ledger>, headers: HeaderMap, Form(f): For
     }
     let token = f.get("token").cloned().unwrap_or_default();
     let mut k = l.knows.lock().unwrap();
+    if let Some(status) = k.keeps {
+        return (StatusCode::from_u16(status).unwrap(), Json(json!({ "error": "temporarily_unavailable" }))).into_response();
+    }
     k.access.remove(&token);
     k.refresh.remove(&token);
     k.revoked.push(token);
@@ -1411,6 +1416,77 @@ async fn the_setting_is_checked() {
     assert_eq!(handed[0]["outcome"], "ok", "{handed:?}");
     assert_eq!(l.revoked().len(), 2, "{:?}", l.revoked());
     assert!(l.knows.lock().unwrap().access.is_empty(), "the API still takes a token of a connection that ended");
+}
+
+/// A connection that ends is gone here whether or not the API takes its tokens back, and the
+/// record says which happened: the API answers with an error, or it cannot be reached at all.
+#[tokio::test]
+async fn a_connection_ends_here_also_when_the_api_does_not_take_its_tokens_back() {
+    let (c, l) = (company().await, ledger().await);
+    let g = gateway(&c, &["--egress-allow", "127.0.0.0/8"]).await;
+    let (svc, _, _) = ready(&g, &l, json!({})).await;
+    let mut a = connected(&g, &c, &l, "alice", "a-100").await;
+    connected(&g, &c, &l, "bob", "b-200").await;
+    connected(&g, &c, &l, "carol", "c-300").await;
+    let (alice, bob, carol) = (c.caller(&g, "alice"), c.caller(&g, "bob"), c.caller(&g, "carol"));
+
+    // The API's authorization server is there and answers with an error. Alice disconnects.
+    l.set(|k| k.keeps = Some(503));
+    let r = a.change(&g, "POST", "/api/connections/end", json!({ "service": "ledger" })).await;
+    assert_eq!((r.status, r.body["ended"].as_bool()), (200, Some(true)), "{}", r.body);
+    assert_eq!(connection_rows(&g).await.len(), 2);
+    assert!(needs_connection(&g.call(&alice, "ledger_balance", json!({})).await));
+    let handed = handed_back(&g, 1).await;
+    assert_eq!((handed[0]["outcome"].as_str(), handed[0]["actor"].as_str()), (Some("failed"), Some("user:alice")), "{handed:?}");
+    assert_eq!(
+        handed[0]["detail"]["reason"], "the API's authorization server did not take the tokens back: status 503, temporarily_unavailable",
+        "{handed:?}"
+    );
+    assert!(l.revoked().is_empty());
+
+    // The same when an administrator changes how the service connects accounts: the two that are
+    // left are gone from the database, and each record says that the API did not take the tokens.
+    let mut changed = connects(&l);
+    changed["scope"] = "ledger.read".into();
+    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": changed, "secret": SECRET })).await.ok();
+    assert!(connection_rows(&g).await.is_empty());
+    let handed = handed_back(&g, 3).await;
+    assert!(handed.iter().all(|h| h["outcome"] == "failed"), "{handed:?}");
+    for who in [&bob, &carol] {
+        assert!(needs_connection(&g.call(who, "ledger_balance", json!({})).await));
+    }
+    sqlx::any::install_default_drivers();
+    let pool = sqlx::AnyPool::connect(&g.db).await.unwrap();
+    let left = sqlx::query("SELECT id FROM connections").fetch_all(&pool).await.unwrap();
+    assert!(left.is_empty(), "a connection's tokens stayed in the database");
+
+    // And when nothing answers at the revocation address at all.
+    l.set(|k| k.keeps = None);
+    let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = format!("http://{}/revoke", nobody.local_addr().unwrap());
+    drop(nobody);
+    let mut unreachable = connects(&l);
+    unreachable["revocation_url"] = closed.into();
+    g.api("PUT", &format!("/services/{svc}/credential"), json!({ "identity": unreachable, "secret": SECRET })).await.ok();
+    let mut b = connected(&g, &c, &l, "bob", "b-200").await;
+    assert_eq!(g.call(&bob, "ledger_balance", json!({})).await["structuredContent"]["account"], "b-200");
+    let r = b.change(&g, "POST", "/api/connections/end", json!({ "service": "ledger" })).await;
+    assert_eq!((r.status, r.body["ended"].as_bool()), (200, Some(true)), "{}", r.body);
+    assert!(connection_rows(&g).await.is_empty());
+    assert!(needs_connection(&g.call(&bob, "ledger_balance", json!({})).await));
+    let handed = handed_back(&g, 4).await;
+    let last = handed.iter().find(|h| h["actor"] == "user:bob" && h["detail"]["reason"].as_str().is_some_and(|r| !r.contains("503")));
+    let last = last.unwrap_or_else(|| panic!("no record of bob's: {handed:?}"));
+    assert_eq!(
+        (last["outcome"].as_str(), last["detail"]["reason"].as_str()),
+        (Some("failed"), Some("the API's authorization server did not take the tokens back: it could not be reached")),
+        "{handed:?}"
+    );
+    // No record of a hand-back carries a token.
+    let words = serde_json::to_string(&handed).unwrap();
+    for token in l.tokens() {
+        assert!(!words.contains(&token), "a record of handing back holds a token");
+    }
 }
 
 /// A service that is deleted takes its connections with it, and the API gets the tokens back:
