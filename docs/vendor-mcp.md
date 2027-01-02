@@ -6,14 +6,14 @@ You already approve MCP servers that vendors run for their own products, and eac
 
 A vendor knows its own product: its users, its roles and its data. No gateway knows those. Two examples, as their documentation read on 2 January 2027:
 
-- **ServiceNow, MCP Server Console.** An administrator builds MCP servers on an instance and chooses the tools each one exposes. A client signs in with OAuth, and a person's calls run as that person, under their roles and access controls. With the AI Gateway of AI Control Tower, connections of clients go through an approval, and usage is recorded with an audit history. Sources: ServiceNow's [MCP Server Console FAQ](https://www.servicenow.com/community/now-assist-articles/mcp-server-console-faq/ta-p/3550125) and [Exploring MCP Server Console](https://www.servicenow.com/docs/r/intelligent-experiences/enable-ai-experiences/exploring-mcp-server-console.html).
-- **Databricks, managed MCP servers.** A call runs as the user or the service principal that the token names. For the servers that reach data, that identity's permissions in Unity Catalog decide what it gets. For the servers behind Unity Gateway, grants decide who may call them, and policies govern single calls. Sources: Databricks' [managed MCP servers](https://docs.databricks.com/aws/en/agents/mcp-tools/managed-mcp) and [MCP authentication](https://docs.databricks.com/aws/en/agents/mcp-tools/authentication-networking).
+- **ServiceNow, MCP Server Console.** An administrator builds MCP servers on an instance and chooses the tools each one exposes. A client signs in with OAuth, and a person's calls run as that person, under their roles and access controls. With the AI Gateway of AI Control Tower, connections of clients go through an approval, and usage is recorded with an audit history. Sources: ServiceNow's [MCP Server Console FAQ](https://www.servicenow.com/community/servicenow-otto-articles/mcp-server-console-faq/ta-p/3550125) and [Exploring MCP Server Console](https://www.servicenow.com/docs/r/intelligent-experiences/exploring-mcp-server-console.html).
+- **Databricks, the MCP servers that it provides.** A call runs as the user or the service principal that the token names. For the servers that reach data, that identity's permissions in Unity Catalog decide what it gets. For the servers behind Unity Gateway, grants decide who may call them, and policies govern single calls. Databricks also documents that Unity Gateway can stand in front of MCP servers that it does not provide, your own or another vendor's, with one shared account at that server or each person's own. Sources: [Databricks-provided MCPs](https://docs.databricks.com/aws/en/agents/mcp-tools/built-in-mcp-services) and [MCP authentication](https://docs.databricks.com/aws/en/agents/mcp-tools/authentication-networking).
 
 Keep these controls. Kronborg does not replace them and cannot: who may read which table or which ticket is decided best where the tables and the tickets are. If a vendor changed its product since that date, its page is right and this one is out of date.
 
 ## What Kronborg adds across all of them
 
-Each vendor's controls end at that vendor's product. An agent does not: in one piece of work it may read a ticket at one vendor, run a query at another and call an internal API of yours. Kronborg is one place in front of all of them.
+A vendor's controls are made for that vendor's product first. An agent does not stay there: in one piece of work it may read a ticket at one vendor, run a query at another and call an internal API of yours. Kronborg is one place in front of all of them, and you run it yourself.
 
 | | What 0.2.1 does for a vendor's MCP server |
 |---|---|
@@ -45,6 +45,7 @@ Databricks documents OAuth for machines and personal access tokens. From that we
 - You use one vendor, and agents only read there. The vendor's own controls and its own log answer your questions.
 - You rely on a vendor's rules for each user, and one shared identity is not acceptable. Connect your people to the vendor directly. Behind 0.2.1 the vendor could not tell them apart.
 - Every call is made by a person at a client that asks before each tool call, and you need no record across vendors.
+- One vendor's own gateway already stands in front of your other servers, as Databricks documents for Unity Gateway, and you are content to keep the rules and the record inside that vendor's platform. We have not run Kronborg beside it and make no comparison.
 
 You have a use for it when agents act by themselves on more than one system, when a call that cannot be taken back should wait for a person, or when you have to show afterwards what an agent did across all of them.
 
@@ -70,4 +71,4 @@ You can repeat it with any version. It needs Python 3.9 or later and the gateway
 python3 examples/vendor-mcp/walk.py /path/to/kronborg
 ```
 
-**Read, not run:** everything this page says about ServiceNow and Databricks. We have no account at either. The sentences about them come from the four pages linked above, read on 2 January 2027, and say nothing about how those products behave beyond what is written there.
+**Read, not run:** everything this page says about ServiceNow and Databricks. We have no account at either. The sentences about them come from the four pages linked above, read on 2 January 2027, and say nothing about how those products behave beyond what is written there. ServiceNow's FAQ was last changed on 2 December 2026, and its page on the console on 10 September 2026.

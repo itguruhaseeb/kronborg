@@ -52,7 +52,7 @@ What an agent gets to see at all is decided earlier, when an API is registered. 
 
 ## Already approving vendors' MCP servers?
 
-A vendor's own controls, such as those of ServiceNow or Databricks, decide who may use which tool inside that product, and they know its users and its data better than any gateway can. Keep them. What they do not give you is one answer across vendors, and that is what Kronborg adds:
+A vendor's own controls, such as those of ServiceNow or Databricks, decide who may use which tool inside that product, and they know its users and its data better than any gateway can. Keep them. They are made for that vendor's product first. One answer across all of them, in a place that you run yourself, is what Kronborg adds:
 
 - **a person's yes for one call**, with its exact arguments, whichever vendor the tool belongs to,
 - **a hold when a vendor changes a tool**: agents keep the text that a reviewer approved until somebody has looked at the change,
