@@ -5,7 +5,7 @@
 
 Starts the stand-in of `vendor_mcp.py` and a gateway with a throwaway database on free ports, walks
 through the steps of docs/vendor-mcp.md and prints what happened at each. It checks nothing: it is
-a record of behaviour, so that the guide's sentences can be compared with a run. Needs Python 3 only.
+a record of behaviour, so that the guide's sentences can be compared with a run. Needs Python 3.9 or later.
 """
 import base64
 import json
@@ -23,6 +23,8 @@ import urllib.request
 if len(sys.argv) != 2:
     sys.exit(__doc__)
 BIN = sys.argv[1]
+if not (os.path.isfile(BIN) and os.access(BIN, os.X_OK)):
+    sys.exit(f"{BIN} is not a program that can be run. Give the path of the gateway's program, for example target/debug/kronborg.")
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {},
@@ -60,8 +62,7 @@ env = {**os.environ, "KRONBORG_LISTEN": gateway.removeprefix("http://"), "KRONBO
        "KRONBORG_MASTER_KEY": base64.b64encode(secrets.token_bytes(32)).decode(), "KRONBORG_BOOTSTRAP_TOKEN": admin,
        "KRONBORG_EGRESS_ALLOW": "127.0.0.0/8", "KRONBORG_DRIFT_INTERVAL": "0"}
 log = open(work + "/gateway.log", "w")
-procs = [subprocess.Popen([sys.executable, os.path.join(HERE, "vendor_mcp.py"), vendor.rsplit(":", 1)[1]]),
-         subprocess.Popen([BIN, "serve"], env=env, stdout=log, stderr=subprocess.STDOUT)]
+procs = []
 
 
 def api(method, path, body=None):
@@ -95,12 +96,18 @@ def seen():
 
 
 try:
+    # Inside the try, so that whatever goes wrong from here on, both are stopped and nothing is left behind.
+    procs.append(subprocess.Popen([sys.executable, os.path.join(HERE, "vendor_mcp.py"), vendor.rsplit(":", 1)[1]]))
+    procs.append(subprocess.Popen([BIN, "serve"], env=env, stdout=log, stderr=subprocess.STDOUT))
     for _ in range(150):
         try:
             if http("GET", f"{gateway}/readyz")[0] == 200:
                 break
         except OSError:
-            time.sleep(0.1)
+            pass
+        time.sleep(0.1)
+    else:
+        sys.exit(f"{BIN} did not start a gateway within 15 seconds. Is it the gateway's program?")
     say("The gateway", subprocess.run([BIN, "--version"], capture_output=True, text=True).stdout.strip())
 
     mcp = {"slug": "tickets", "name": "Vendor tickets", "kind": "mcp", "base_url": f"{vendor}/mcp"}

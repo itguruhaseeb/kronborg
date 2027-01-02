@@ -19,7 +19,7 @@ Each vendor's controls end at that vendor's product. An agent does not: in one p
 |---|---|
 | **A person's yes for one call** | A tool that the vendor marks as destructive runs only with a person's yes: from the person at the agent's client, or, for an agent that runs by itself, from an approver in the [inbox](governance.md#approvals-inbox), who sees the agent, its owner and every argument. The yes is for that call with exactly those arguments. The same tool with another ticket number waits again. |
 | **Risk that you set** | A vendor's annotations can raise a tool's [risk](governance.md#risk) at the gateway and never lower it. A tool that the vendor calls read-only counts as a write until one of your reviewers says otherwise. |
-| **A hold when a vendor changes a tool** | Agents read the tool text that a reviewer approved. The gateway reads the vendor's tool list again every 15 minutes, and a [change waits for review](governance.md#when-a-source-changes) while agents keep the approved text. Every tool carries a [digest](../standards/tool-definition-digest.md) of exactly what the agent reads. |
+| **A hold when a vendor changes a tool** | Agents read the tool text that a reviewer approved. The gateway reads the vendor's tool list again, every 15 minutes by default, and a [change waits for review](governance.md#when-a-source-changes) while agents keep the approved text. Every tool carries a [digest](../standards/tool-definition-digest.md) of exactly what the agent reads. |
 | **One stop button** | An operator [pauses one agent or stops all agent traffic](governance.md#pause-and-stop), for every vendor's server, every internal API and every model, within two seconds. |
 | **One record** | Every call is in one [audit log](governance.md#audit-log), whichever vendor the tool belongs to, and one page shows a [run](governance.md#runs) of an agent across all of them. The record keeps the names of arguments and a keyed digest, never a value. |
 | **Agents with owners** | Each [agent](governance.md#agents) has an owner and keys of its own, and [rules](governance.md#access-rules) say which agent gets which tool of which vendor. |
@@ -64,7 +64,7 @@ You have a use for it when agents act by themselves on more than one system, whe
 | The record | Seven records of those calls, no value of an argument in them, and the log's chains verified |
 | The stored token ran out | The agent was told "unknown error". A check of the source said that the server answered 401 |
 
-You can repeat it with any version. It needs Python 3 and the gateway's program, and prints what happened at each step:
+You can repeat it with any version. It needs Python 3.9 or later and the gateway's program, and prints what happened at each step:
 
 ```bash
 python3 examples/vendor-mcp/walk.py /path/to/kronborg

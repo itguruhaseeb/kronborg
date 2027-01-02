@@ -8,4 +8,4 @@
 python3 examples/vendor-mcp/walk.py /path/to/kronborg
 ```
 
-It needs Python 3 and the gateway's program, uses two free ports on this machine and leaves nothing behind. It checks nothing: it is a record of what a version does, to compare with what the guide says.
+It needs Python 3.9 or later and the gateway's program, uses two free ports on this machine and leaves nothing behind. It checks nothing: it is a record of what a version does, to compare with what the guide says.
