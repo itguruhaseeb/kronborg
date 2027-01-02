@@ -178,7 +178,7 @@ def make():
     ran, said = call("erin")
     check("while the change waits, her calls go on reaching the API as that account", ran, said)
     with open(os.open(args.state, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        json.dump({"second": second, "service": own["id"], "mark": change.get("mark"), "connection": connection.get("id")}, f)
+        json.dump({"second": second, "service": own["id"], "mark": change.get("mark"), "connection": connection.get("id"), "called": time.time()}, f)
 
 
 def after():
@@ -207,8 +207,12 @@ def again():
     with open(args.state) as f:
         state = json.load(f)
     second, service, mark = state["second"], state["service"], state["mark"]
-    # Her token for the API from before the way back has run out by now (30 seconds in the example realm), so this
-    # call renews it: the gateway opens what it kept encrypted before the way back, and Keycloak takes it.
+    # Her token for the API from before the way back lasts 30 seconds in the example realm. The way back takes
+    # minutes, but this waits until that time has passed for certain, so that the call below has to renew it:
+    # the gateway opens what it kept encrypted before the way back, and Keycloak takes it.
+    time.sleep(max(0.0, state["called"] + 40 - time.time()))
+    age = time.time() - state["called"]
+    check("more time has passed since her last call than her token for the API lasts", age > 35, f"{age:.0f} seconds")
     ran, said = call("erin")
     check("after the way back and forward again, a tool call by the person reaches the API as the account she connected before", ran, said)
     erin = Person(args.url)
