@@ -16,6 +16,7 @@ Kronborg is the MCP server in that picture, not the authorization server. It is 
 4. The gateway is called with that token. It runs the tool as that person, and the audit log names them by the subject Keycloak gave them.
 5. The same grant gives a token for another resource. The gateway refuses it, and refuses the assertion itself.
 6. Keycloak refuses twenty assertions or requests that are wrong in one thing each: the cases are in the table below.
+7. The same once more with no shared secret and no RSA key. A second issuer signs its assertion with ES256. A second client has no secret: it sends an assertion about itself that it signed with ES256 (`private_key_jwt`), and Keycloak reads its public key from an address the administrator entered. Keycloak signs that client's access token with ES256, and the gateway takes it. Keycloak refuses thirteen more requests that are wrong in one thing each.
 
 The run prints what it saw of the things Keycloak 26.7 does not check. Those lines are in the table as "not met".
 
@@ -73,11 +74,11 @@ Claude's requirements for connectors are on two pages: [Authentication for conne
 | Lists `urn:ietf:params:oauth:grant-type:jwt-bearer` in `grant_types_supported` and takes it at the token endpoint | met | `idjag-check` |
 | `token_endpoint` is on the same domain as `issuer` | met | `idjag-check` |
 | Takes the client's secret in the request body (`client_secret_post`), and refuses a wrong one | met | `idjag-check` |
-| Takes a signed client assertion (`private_key_jwt`) from Claude's `confidential_client` document | not run | The metadata lists `private_key_jwt` |
+| Takes a signed client assertion (`private_key_jwt`) from Claude's `confidential_client` document | met for a client whose key address the administrator entered; not run with Claude's document | `idjag-check`, signed with ES256. Refused: a key the client does not publish, an assertion presented a second time, an expired one, one made out to another server, one with no `jti`, an unsigned one, a signature in DER form, one client's key in another client's name, and that client sending no assertion or a secret instead |
 | Answers with a standard token response that has `expires_in` and no refresh token | met | `idjag-check` |
 | 1. Issuer: `iss` matches a registered issuer in full, path included | met | Refused: an issuer nobody registered, one that differs only in its path, one that was removed, and one registered for another client |
 | 2. Keys: read through `<iss>/.well-known/openid-configuration`; a key named in the assertion's header is ignored | not met as written | Keycloak read the keys from the address its administrator entered and did not read the issuer's configuration document. A key in the header was not run |
-| 3. Signature: verified against the issuer's keys; only ES256 and RS256 | met for RS256 | Refused: a key the issuer does not publish, an unsigned assertion, and the issuer's public key used as a shared secret (HS256). ES256 was not run |
+| 3. Signature: verified against the issuer's keys; only ES256 and RS256 | met for RS256 and ES256 | A token was given for each. Refused: a key the issuer does not publish (both kinds), an unsigned assertion, the issuer's public key used as a shared secret (HS256), and an ES256 assertion whose header says RS256. Whether any other algorithm is refused was not run |
 | 4. Type: the `typ` header is `oauth-id-jag+jwt` | not met | An assertion with `typ` `JWT` got a token |
 | 5. Audience: `aud` is the authorization server's issuer, as one value | not met as written | Refused: another authorization server, and two audiences. Accepted: the issuer, alone or as a list of one, and also the address of the token endpoint |
 | 6. Client: the `client_id` claim is the client of the request | met | Refused: another client, and no `client_id` claim |
