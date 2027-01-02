@@ -26,9 +26,20 @@ pub async fn fetch(app: &App, svc: &Service, base_url: &str) -> anyhow::Result<(
     let secret = stored_secret(app, &svc.id).await?;
     match svc.kind {
         ServiceKind::Mcp => {
-            let usable = secret.as_ref().filter(|(_, bound)| origin(base_url).as_deref() == Some(bound)).map(|(s, _)| s.as_str());
-            let auth = if usable.is_some() { &svc.auth } else { &UpstreamAuth::None };
-            let (info, tools) = upstream::fetch_tools(app, base_url, auth, usable).await?;
+            let signs_in = crate::connections::settings(svc.identity.as_ref()).filter(crate::connections::Settings::for_mcp);
+            let (info, tools) = if let Some(set) = signs_in {
+                // A server where people sign in lists its tools for the reading account, whose
+                // token goes to the address that it was signed in for and to no other.
+                anyhow::ensure!(
+                    crate::connections::same_address(set.resource, base_url),
+                    "the revision names another address than the MCP server that people signed in for"
+                );
+                read_as_reader(app, svc, base_url).await?
+            } else {
+                let usable = secret.as_ref().filter(|(_, bound)| origin(base_url).as_deref() == Some(bound)).map(|(s, _)| s.as_str());
+                let auth = if usable.is_some() { &svc.auth } else { &UpstreamAuth::None };
+                upstream::fetch_tools(app, base_url, auth, usable, None).await?
+            };
             let get = |k: &str| info[k].as_str().unwrap_or_default().to_string();
             let c = kronborg_compiler::mcp::catalog(&get("name"), &get("version"), &tools);
             anyhow::ensure!(!c.tools.is_empty(), "the MCP server lists no usable tools");
@@ -41,6 +52,75 @@ pub async fn fetch(app: &App, svc: &Service, base_url: &str) -> anyhow::Result<(
             Ok((kronborg_compiler::compile(&text)?, found))
         }
     }
+}
+
+/// Lists the tools of an upstream MCP server with its reading account. Where the server answers
+/// 401, the token is renewed if that can be done and the list is asked for once more.
+async fn read_as_reader(app: &App, svc: &Service, base_url: &str) -> anyhow::Result<(serde_json::Value, Vec<serde_json::Value>)> {
+    use upstream::UpstreamError;
+    let unconnected = || {
+        anyhow::anyhow!(
+            "no reading account is connected, or the one that was could not be renewed. An administrator connects one on the service's page"
+        )
+    };
+    let token = |e: UpstreamError| match e {
+        UpstreamError::ConnectionNeeded => unconnected(),
+        other => anyhow::anyhow!(other.to_string()),
+    };
+    let reader = crate::connections::reader_token(app, svc).await.map_err(token)?;
+    match upstream::fetch_tools(app, base_url, &UpstreamAuth::None, None, Some(&reader.token)).await {
+        Err(UpstreamError::AccountRefused) => {
+            crate::connections::refused_by_api(app, &reader).await;
+            let renewed = crate::connections::reader_token(app, svc).await.map_err(token)?;
+            match upstream::fetch_tools(app, base_url, &UpstreamAuth::None, None, Some(&renewed.token)).await {
+                Err(UpstreamError::AccountRefused) => {
+                    crate::connections::refused_by_api(app, &renewed).await;
+                    anyhow::bail!(
+                        "the MCP server did not take the reading account's token, nor a renewed one. An administrator connects the reading account again on the service's page"
+                    )
+                }
+                other => Ok(other?),
+            }
+        }
+        other => Ok(other?),
+    }
+}
+
+/// Reads the tools of an upstream MCP server where people sign in, now that its reading account
+/// is connected, and puts them up for review as the service's first revision. `None` where the
+/// service has a revision already: from then on the checks compare what the server lists.
+pub async fn first_read(app: &App, svc: &Service, by: &str) -> anyhow::Result<Option<Revision>> {
+    let Some(address) =
+        crate::connections::settings(svc.identity.as_ref()).filter(crate::connections::Settings::for_mcp).map(|s| s.resource.to_string())
+    else {
+        return Ok(None);
+    };
+    if !app.db.revisions(&svc.id).await?.is_empty() {
+        return Ok(None);
+    }
+    let read = fetch(app, svc, &address).await;
+    let (catalog, base) = match read {
+        Ok(found) => found,
+        Err(e) => {
+            // Said on the service's page, where the administrator who connected the account is sent back to.
+            note_check(app, svc, DriftCheck { at: now(), result: "error".into(), message: e.to_string() }).await?;
+            return Err(e);
+        }
+    };
+    // Whoever registered the address chose where the tools come from, and is an author of what is read there.
+    let chose = app.db.watch(&svc.id).await?.chosen(svc).cloned().unwrap_or_default();
+    let r = submit(app, svc, catalog, base, "upload", by, "Read with the reading account.", chose).await?;
+    app.audit
+        .record(Event {
+            kind: "admin",
+            actor: by.into(),
+            action: "service.read".into(),
+            target: svc.slug.clone(),
+            outcome: "ok".into(),
+            detail: json!({ "revision": r.number, "tools": r.catalog.tools.len(), "catalog": r.catalog_hash, "as": "the reading account" }),
+        })
+        .await?;
+    Ok(Some(r))
 }
 
 /// Resolves a definition's server URL, which may be relative to where it was found.
@@ -455,10 +535,25 @@ pub async fn check_drift(app: &App, svc: &Service, asked_by: Option<&str>) -> an
     let live = history.iter().find(|r| r.status == Status::Live);
     // What agents use is what has to be watched, whatever else is waiting for review. Before anything
     // is live, that is the revision waiting.
+    let done = |result: &str, message: String| DriftCheck { at: now(), result: result.into(), message };
+    // Where people sign in for an upstream MCP server, what the server says about that is read
+    // again first. It is compared whether or not the tools can be read just now.
+    if let Err(e) = sign_in_check(app, svc).await {
+        tracing::warn!(service = %svc.slug, error = %e, "cannot note what an MCP server says about signing in");
+    }
     let Some(target) = live.or_else(|| history.iter().find(|r| r.status == Status::Pending)) else {
+        // An MCP server where people sign in has nothing to compare before its reading account
+        // has listed the tools. A check reads them then, if the account is connected by now.
+        if history.is_empty() && crate::connections::settings(svc.identity.as_ref()).is_some_and(|set| set.for_mcp()) {
+            return match first_read(app, svc, asked_by.unwrap_or(GATEWAY)).await {
+                Ok(Some(r)) => note_check(app, svc, done("changed", format!("Revision {} is waiting for review.", r.number))).await,
+                Ok(None) => Ok(done("unchanged", String::new())),
+                // Noted on the service already.
+                Err(e) => Ok(done("error", e.to_string())),
+            };
+        }
         anyhow::bail!("there is no revision to compare with");
     };
-    let done = |result: &str, message: String| DriftCheck { at: now(), result: result.into(), message };
     current(app, svc, &history).await?;
     let catalog = match fetch(app, svc, &target.base_url).await {
         Ok((catalog, _)) => catalog,
@@ -524,6 +619,74 @@ pub async fn check_drift(app: &App, svc: &Service, asked_by: Option<&str>) -> an
         }
     };
     note_check(app, svc, done("changed", message)).await
+}
+
+/// Reads again where people sign in for an upstream MCP server whose addresses the gateway read
+/// itself, and notes when the server names other addresses than the service is set to.
+///
+/// People who are connected go on renewing their tokens at the addresses that were approved.
+/// While the note stands and no reviewer has kept those addresses, nobody new is signed in. A
+/// reading that fails says nothing: what was noted before stays.
+pub async fn sign_in_check(app: &App, svc: &Service) -> anyhow::Result<()> {
+    use crate::domain::SignInMoved;
+    let read = crate::connections::settings(svc.identity.as_ref()).filter(|set| set.for_mcp() && !set.found_at.is_empty());
+    let Some(set) = read else { return Ok(()) };
+    let found = match crate::discovery::probe(app, set.resource).await {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::info!(service = %svc.slug, reason = e.words(), "what an MCP server says about signing in could not be read");
+            return Ok(());
+        }
+    };
+    let (mark, approved) = (found.mark(), set.addresses_mark());
+    let (mut noted, mut changed) = (None, false);
+    app.db
+        .modify_watch(&svc.id, |w| {
+            let next = match &w.sign_in {
+                _ if mark == approved => None,
+                // The same addresses as at the last check: since when, and what a reviewer decided, stay.
+                Some(known) if known.mark == mark => Some(known.clone()),
+                _ => Some(SignInMoved {
+                    issuer: found.issuer.clone(),
+                    authorization_url: found.authorization_url.clone(),
+                    token_url: found.token_url.clone(),
+                    revocation_url: found.revocation_url.clone(),
+                    mark: mark.clone(),
+                    since: now(),
+                    kept_by: None,
+                }),
+            };
+            changed = w.sign_in != next;
+            w.sign_in = next.clone();
+            noted = next;
+            changed
+        })
+        .await?;
+    if !changed {
+        return Ok(());
+    }
+    app.commit().await?;
+    let named = |issuer: &str, authorization_url: &str, token_url: &str, revocation_url: &str| json!({ "issuer": issuer, "authorization_url": authorization_url, "token_url": token_url, "revocation_url": revocation_url });
+    let approved = named(set.issuer, set.authorization_url, set.token_url, set.revocation_url);
+    let (action, detail) = match &noted {
+        Some(m) => (
+            "sign_in.moved",
+            json!({ "read_at": set.found_at, "approved": approved, "mark": m.mark,
+                "named_by_the_server": named(&m.issuer, &m.authorization_url, &m.token_url, &m.revocation_url) }),
+        ),
+        None => ("sign_in.back", json!({ "read_at": set.found_at, "approved": approved })),
+    };
+    app.audit
+        .record(Event {
+            kind: "system",
+            actor: GATEWAY.into(),
+            action: action.into(),
+            target: svc.slug.clone(),
+            outcome: "ok".into(),
+            detail,
+        })
+        .await?;
+    Ok(())
 }
 
 /// Sets or ends the record of an unreviewed difference between the source and the live revision `live`.

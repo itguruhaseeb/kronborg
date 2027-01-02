@@ -32,7 +32,13 @@ pub struct ServiceRuntime {
     /// are kept here and nowhere else: not in the database, and not longer than this process.
     exchanged: std::sync::Mutex<HashMap<String, (Exchanged, Instant)>>,
     session: Mutex<Option<McpSession>>,
+    /// The sessions at an upstream MCP server where each caller signs in: one for each connection,
+    /// by its id, so that nothing a server keeps with a session is shared between two accounts.
+    own_sessions: std::sync::Mutex<HashMap<String, Arc<Mutex<Option<McpSession>>>>>,
 }
+
+/// How many sessions of connections one service keeps at most. Past that, all are opened anew.
+const OWN_SESSIONS_MOST: usize = 10_000;
 
 /// A token that the identity provider issued for one caller and this service.
 #[derive(Clone)]
@@ -55,6 +61,15 @@ struct McpSession {
 }
 
 impl ServiceRuntime {
+    /// The place of one connection's session at an upstream MCP server.
+    fn own_session(&self, connection: &str) -> Arc<Mutex<Option<McpSession>>> {
+        let mut all = self.own_sessions.lock().expect("no code panics while holding this lock");
+        if all.len() >= OWN_SESSIONS_MOST && !all.contains_key(connection) {
+            all.clear();
+        }
+        all.entry(connection.to_string()).or_default().clone()
+    }
+
     /// `closed`, `open` or `half_open`.
     pub fn breaker(&self) -> &'static str {
         let until = self.open_until.load(Ordering::Relaxed);
@@ -116,6 +131,13 @@ pub enum UpstreamError {
     /// another one now, or as one that cannot be told to be the same.
     #[error("The caller is now connected as another account at this service, so the call was not sent.")]
     AnotherAccount,
+    /// An upstream MCP server answered 401 to the token of the caller's own connected account,
+    /// also to a renewed one where the gateway could renew it.
+    #[error(
+        "Your account at this service is connected, and the server there did not take its token, nor a renewed one where the gateway could get one. \
+         The call did not run. Open My connections in the console, end the connection and connect your account again. Then call the tool again."
+    )]
+    AccountRefused,
 }
 
 impl UpstreamError {
@@ -133,6 +155,7 @@ impl UpstreamError {
             Self::IdentityUnavailable(_) => "identity_unavailable",
             Self::ConnectionNeeded => "connection_needed",
             Self::AnotherAccount => "another_account",
+            Self::AccountRefused => "account_refused",
         }
     }
 }
@@ -220,19 +243,31 @@ pub async fn call(
         None => None,
         Some(identity) => {
             callable_as(identity, whom)?;
-            if !matches!(tool.binding, Binding::Http { .. }) {
-                return Err(UpstreamError::Config(
-                    "each caller's own identity is for an HTTP API, and this tool is at an upstream MCP server.".into(),
-                ));
-            }
-            Some(match (crate::connections::settings(Some(identity)), whom.owner) {
-                (Some(_), Some(owner)) => {
-                    let connected = crate::connections::token_for(app, svc, owner).await?;
-                    if whom.account.is_some_and(|then| !then.same(&connected.which())) {
-                        return Err(UpstreamError::AnotherAccount);
-                    }
-                    AsCaller::Connected(connected)
+            let set = crate::connections::settings(Some(identity));
+            // People sign in for an MCP server or for an HTTP API, and a tool is at one of the two.
+            // A setting for the one never sends a token to the other.
+            match (&tool.binding, set.as_ref().map(crate::connections::Settings::for_mcp)) {
+                (Binding::Http { .. }, Some(false) | None) | (Binding::Mcp { .. }, Some(true)) => {}
+                (Binding::Mcp { .. }, Some(false)) => {
+                    return Err(UpstreamError::Config(
+                        "people connect an account for an HTTP API here, and this tool is at an upstream MCP server. \
+                         Store the sign-in setting for the MCP server."
+                            .into(),
+                    ));
                 }
+                (Binding::Mcp { .. }, None) => {
+                    return Err(UpstreamError::Config(
+                        "exchanging each caller's sign-in is for an HTTP API, and this tool is at an upstream MCP server.".into(),
+                    ));
+                }
+                (Binding::Http { .. }, Some(true)) => {
+                    return Err(UpstreamError::Config(
+                        "people sign in for an upstream MCP server here, and this tool is at an HTTP API.".into(),
+                    ));
+                }
+            }
+            Some(match (set, whom.owner) {
+                (Some(_), Some(owner)) => AsCaller::Connected(connected_as(app, svc, owner, whom).await?),
                 _ => AsCaller::Exchanged(exchange(app, &rt, svc, identity, whom.person).await?),
             })
         }
@@ -240,9 +275,27 @@ pub async fn call(
     let start = Instant::now();
     let limit = Duration::from_millis(svc.service.settings.timeout_ms);
     let work = async {
-        match &tool.binding {
-            Binding::Http { .. } => http_call(app, &rt, svc, tool, args, traceparent, as_caller.as_ref()).await,
-            Binding::Mcp { tool: name } => mcp_call(app, &rt, svc, tool, name, args, traceparent).await,
+        match (&tool.binding, &as_caller) {
+            (Binding::Http { .. }, _) => http_call(app, &rt, svc, tool, args, traceparent, as_caller.as_ref()).await,
+            (Binding::Mcp { tool: name }, Some(AsCaller::Connected(account))) => {
+                let first = mcp_call(app, &rt, svc, tool, name, args, traceparent, Some(account)).await;
+                if !matches!(first, Err(UpstreamError::AccountRefused)) {
+                    return first;
+                }
+                // The server answered 401, so it did not run the call. The token is renewed where
+                // that can be done, and the same call goes out once more with the new one: once,
+                // and only after a 401. Where nothing can renew it the connection ends here, and
+                // the caller is told to connect again.
+                crate::connections::refused_by_api(app, account).await;
+                let owner = whom.owner.expect("a connection was found for this owner");
+                let renewed = connected_as(app, svc, owner, whom).await?;
+                let second = mcp_call(app, &rt, svc, tool, name, args, traceparent, Some(&renewed)).await;
+                if matches!(second, Err(UpstreamError::AccountRefused)) {
+                    crate::connections::refused_by_api(app, &renewed).await;
+                }
+                second
+            }
+            (Binding::Mcp { tool: name }, _) => mcp_call(app, &rt, svc, tool, name, args, traceparent, None).await,
         }
     };
     let out = tokio::time::timeout(limit, work).await.unwrap_or(Err(UpstreamError::Timeout(svc.service.settings.timeout_ms)));
@@ -257,6 +310,16 @@ pub async fn call(
         tracing::warn!(service = %svc.service.slug, error = %why, "upstream unreachable");
     }
     out
+}
+
+/// The token of `owner`'s connected account for one call, and only where it is the account that
+/// the call has to go out with.
+async fn connected_as(app: &App, svc: &LiveService, owner: &str, whom: Whom<'_>) -> Result<crate::connections::Connected, UpstreamError> {
+    let connected = crate::connections::token_for(app, svc, owner).await?;
+    if whom.account.is_some_and(|then| !then.same(&connected.which())) {
+        return Err(UpstreamError::AnotherAccount);
+    }
+    Ok(connected)
 }
 
 // ---------- HTTP ----------
@@ -873,6 +936,11 @@ struct Rpc<'a> {
     base_url: &'a str,
     auth: &'a UpstreamAuth,
     secret: Option<&'a str>,
+    /// The token of one connected account. With it, the request carries this token and nothing
+    /// else: the service's own credential is not sent.
+    bearer: Option<&'a str>,
+    /// Where the session with the server is kept: the service's, or one connection's.
+    session: &'a Mutex<Option<McpSession>>,
     limit: usize,
 }
 
@@ -880,6 +948,8 @@ struct RpcReply {
     status: u16,
     session: Option<String>,
     body: Option<Value>,
+    /// What the server's refusal says a bearer token lacks (`WWW-Authenticate`).
+    challenge: Option<String>,
 }
 
 /// Header values outside printable ASCII travel as `=?base64?...?=`.
@@ -907,12 +977,21 @@ impl Rpc<'_> {
         for (k, v) in extra {
             req = req.header(k, v);
         }
-        req = authorize(&self.app.egress, self.rt, self.auth, self.secret, req).await?;
+        req = match self.bearer {
+            Some(token) => {
+                let mut v = HeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|_| UpstreamError::Identity("the token of the connected account is one that a header cannot carry.".into()))?;
+                v.set_sensitive(true);
+                req.header("authorization", v)
+            }
+            None => authorize(&self.app.egress, self.rt, self.auth, self.secret, req).await?,
+        };
         let want = body.get("id").cloned();
         let mut res = req.body(body.to_string()).send().await.map_err(|e| UpstreamError::Unreachable(explain(&e.without_url())))?;
         let status = res.status().as_u16();
         let get = |k: &str| res.headers().get(k).and_then(|v| v.to_str().ok()).map(String::from);
         let session = get("mcp-session-id");
+        let challenge = get("www-authenticate");
         let sse = get("content-type").is_some_and(|c| c.starts_with("text/event-stream"));
         let broken = |e: reqwest::Error| UpstreamError::Unreachable(explain(&e.without_url()));
         if !sse {
@@ -920,7 +999,7 @@ impl Rpc<'_> {
             if cut {
                 return Err(UpstreamError::TooLarge(self.limit));
             }
-            return Ok(RpcReply { status, session, body: serde_json::from_slice(&b).ok() });
+            return Ok(RpcReply { status, session, body: serde_json::from_slice(&b).ok(), challenge });
         }
         // The stream may carry notifications first. Stop at the response to this request.
         let (mut buf, mut total) = (Vec::<u8>::new(), 0);
@@ -940,11 +1019,11 @@ impl Rpc<'_> {
                     && v.get("id") == want.as_ref()
                     && (v.get("result").is_some() || v.get("error").is_some())
                 {
-                    return Ok(RpcReply { status, session, body: Some(v) });
+                    return Ok(RpcReply { status, session, body: Some(v), challenge });
                 }
             }
         }
-        Ok(RpcReply { status, session, body: None })
+        Ok(RpcReply { status, session, body: None, challenge })
     }
 
     /// Tries the stateless protocol first and falls back to the `initialize` handshake.
@@ -957,11 +1036,19 @@ impl Rpc<'_> {
             return Ok((s, result.pointer("/_meta/io.modelcontextprotocol~1serverInfo").cloned().unwrap_or_default()));
         }
         if matches!(r.status, 401 | 403) {
-            return Err(UpstreamError::Config(format!("the MCP server answered HTTP {}. Check the credential.", r.status)));
+            return Err(match self.bearer {
+                None => UpstreamError::Config(format!("the MCP server answered HTTP {}. Check the credential.", r.status)),
+                Some(_) => {
+                    self.turned_away(&r).unwrap_or_else(|| rpc_result(r.body, r.status).err().unwrap_or(UpstreamError::AccountRefused))
+                }
+            });
         }
         let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": LEGACY[0], "capabilities": {}, "clientInfo": client_info() } });
         let r = self.post(&s, init, &[]).await?;
+        if let Some(refusal) = self.turned_away(&r) {
+            return Err(refusal);
+        }
         let result = rpc_result(r.body, r.status)?;
         s.version = result["protocolVersion"].as_str().unwrap_or(LEGACY[0]).into();
         s.id = r.session;
@@ -978,7 +1065,7 @@ impl Rpc<'_> {
     ) -> Result<Value, UpstreamError> {
         for fresh in [false, true] {
             let session = {
-                let mut slot = self.rt.session.lock().await;
+                let mut slot = self.session.lock().await;
                 match &*slot {
                     Some(s) if !fresh && s.base_url == self.base_url => s.clone(),
                     _ => {
@@ -1002,12 +1089,21 @@ impl Rpc<'_> {
             if r.status == 404 && session.id.is_some() && !fresh {
                 continue;
             }
-            if let Some(refusal) = turned_away(r.status, r.body.as_ref()) {
+            if let Some(refusal) = self.turned_away(&r) {
                 return Err(refusal);
             }
             return rpc_result(r.body, r.status);
         }
         Err(UpstreamError::Unreachable("the MCP session could not be re-established".into()))
+    }
+
+    /// What it means for this request that the server answered 401 or 403: for the credential
+    /// that the gateway holds, or for the caller's own connected account.
+    fn turned_away(&self, r: &RpcReply) -> Option<UpstreamError> {
+        match self.bearer {
+            None => turned_away(r.status, r.body.as_ref()),
+            Some(_) => own_account_turned_away(r.status, r.body.as_ref(), r.challenge.as_deref()),
+        }
     }
 }
 
@@ -1042,14 +1138,44 @@ fn turned_away(status: u16, body: Option<&Value>) -> Option<UpstreamError> {
     }
 }
 
+/// The same for a request that carried the token of the caller's own connected account. A 401
+/// says that the server does not take the token: the gateway renews it and asks once more, so
+/// this is no sentence yet. A 403 says that the account is signed in and may not do this, and
+/// where the server names a scope that is missing, the caller is told which.
+fn own_account_turned_away(status: u16, body: Option<&Value>, challenge: Option<&str>) -> Option<UpstreamError> {
+    match status {
+        401 => Some(UpstreamError::AccountRefused),
+        403 => {
+            let asked = challenge.map(crate::discovery::challenge).unwrap_or_default();
+            let said = body.and_then(|b| b.pointer("/error/message")).and_then(Value::as_str).map(|m| crate::signin::shown(m, 300));
+            let mut words = "HTTP 403. Your own account at this server is not allowed to do this.".to_string();
+            if asked.error.as_deref() == Some("insufficient_scope") {
+                words.push_str(" The server says that the connection lacks a permission");
+                if let Some(scope) = asked.scope.filter(|s| !s.is_empty()) {
+                    words.push_str(&format!(" (scope {scope})"));
+                }
+                words.push_str(". If you were asked for fewer permissions than this tool needs when you connected, an administrator has to add the scope to the service, and you connect again.");
+            }
+            if let Some(said) = said.filter(|s| !s.is_empty()) {
+                words.push_str(&format!(" The server's own words: {said}"));
+            }
+            Some(UpstreamError::Rpc(words))
+        }
+        _ => None,
+    }
+}
+
 fn rpc_result(body: Option<Value>, status: u16) -> Result<Value, UpstreamError> {
     let mut body = body.ok_or_else(|| UpstreamError::Rpc(format!("HTTP {status} without a JSON-RPC reply")))?;
     if let Some(e) = body.get("error") {
-        // Its own words where it has any. Some servers put one word there and no object.
-        let words = e["message"].as_str().or_else(|| e.as_str()).map(str::trim).filter(|m| !m.is_empty());
-        return Err(UpstreamError::Rpc(
-            words.map_or_else(|| format!("HTTP {status}, and it gave no reason"), |m| m.chars().take(500).collect()),
-        ));
+        // Its own words where it has any, without what cannot be seen in them. Some servers put one word there and no object.
+        let words = e["message"].as_str().or_else(|| e.as_str()).map(|m| crate::signin::shown(m, 500)).filter(|m| !m.is_empty());
+        return Err(UpstreamError::Rpc(match words {
+            Some(words) => words,
+            // The status says something only where it is not the one of an answer that arrived as it should.
+            None if (200..300).contains(&status) => "it gave no reason".into(),
+            None => format!("HTTP {status}, and it gave no reason"),
+        }));
     }
     body.get_mut("result").map(Value::take).ok_or_else(|| UpstreamError::Rpc(format!("HTTP {status} without a result")))
 }
@@ -1065,6 +1191,7 @@ fn mirrored(schema: &Value, args: &Value, out: &mut Vec<(String, String)>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mcp_call(
     app: &App,
     rt: &ServiceRuntime,
@@ -1073,9 +1200,21 @@ async fn mcp_call(
     name: &str,
     args: &Map<String, Value>,
     traceparent: &str,
+    account: Option<&crate::connections::Connected>,
 ) -> Result<Reply, UpstreamError> {
     let limit = svc.service.settings.max_response_bytes;
-    let rpc = Rpc { app, rt, base_url: &svc.base_url, auth: &svc.service.auth, secret: svc.secret.as_deref(), limit };
+    // A connected account has a session of its own at the server, and never the one that another account opened.
+    let own = account.map(|a| rt.own_session(&a.id));
+    let rpc = Rpc {
+        app,
+        rt,
+        base_url: &svc.base_url,
+        auth: &svc.service.auth,
+        secret: svc.secret.as_deref(),
+        bearer: account.map(|a| &*a.token),
+        session: own.as_deref().unwrap_or(&rt.session),
+        limit,
+    };
     let args = Value::Object(args.clone());
     let mut headers = vec![];
     mirrored(&tool.input_schema, &args, &mut headers);
@@ -1094,19 +1233,23 @@ async fn mcp_call(
         is_error: r["isError"].as_bool().unwrap_or(false),
         status: None,
         bytes,
-        acted_as: None,
+        acted_as: account.and_then(|a| a.subject.clone()),
     })
 }
 
 /// Lists an upstream MCP server's tools. Returns its `serverInfo` and the tools.
+///
+/// With `bearer`, the list is asked for with that token and nothing else: the token of the
+/// reading account, at a server where people sign in.
 pub async fn fetch_tools(
     app: &App,
     base_url: &str,
     auth: &UpstreamAuth,
     secret: Option<&str>,
+    bearer: Option<&str>,
 ) -> Result<(Value, Vec<Value>), UpstreamError> {
     let rt = ServiceRuntime::default();
-    let rpc = Rpc { app, rt: &rt, base_url, auth, secret, limit: 32 << 20 };
+    let rpc = Rpc { app, rt: &rt, base_url, auth, secret, bearer, session: &rt.session, limit: 32 << 20 };
     let work = async {
         let (session, info) = rpc.connect().await?;
         *rt.session.lock().await = Some(session);
