@@ -677,6 +677,39 @@ fn count(rules: usize) -> String {
     }
 }
 
+/// A set of rules against the one in effect, in words, with what would hold less said first.
+fn against(wanted: &[crate::policies::Rule], live: &[crate::policies::Rule]) -> String {
+    use crate::policies::Effect;
+    let lead = match (wanted.len(), live.len()) {
+        (0, n) => format!("no rules in place of {}", count(n)),
+        (w, n) if w < n => format!("fewer rules, {} in place of {}", count(w), count(n)),
+        (w, n) => format!("{} in place of {}", count(w), count(n)),
+    };
+    let (mut less, mut other) = (vec![], vec![]);
+    for was in live {
+        let Some(now) = wanted.iter().find(|r| r.id == was.id) else {
+            less.push(format!("{} is taken away", was.id));
+            continue;
+        };
+        if was.effect == Effect::Refuse && now.effect == Effect::Ask {
+            less.push(format!("{} would ask where it refuses now", was.id));
+        }
+        let every = |r: &crate::policies::Rule| r.tools.iter().any(|t| t == "*");
+        if !every(now) && (every(was) || was.tools.iter().any(|t| !now.tools.contains(t))) {
+            less.push(format!("{} is about fewer tools", was.id));
+        }
+        if was.when != now.when {
+            less.push(format!("{} has another condition", was.id));
+        }
+        if less.last().is_none_or(|l| !l.starts_with(&format!("{} ", was.id))) && was != now {
+            other.push(format!("{} is changed", was.id));
+        }
+    }
+    other.extend(wanted.iter().filter(|r| !live.iter().any(|l| l.id == r.id)).map(|r| format!("{} is new", r.id)));
+    less.extend(other);
+    if less.is_empty() { lead } else { format!("{lead}: {}", less.join("; ")) }
+}
+
 fn risk_rank(r: Option<Risk>) -> u8 {
     match r {
         Some(Risk::Read) => 0,
@@ -1120,9 +1153,8 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
             continue;
         }
         let mut text = format!(
-            "{} in place of {}. They are proposed as a set that waits, and are counted against calls without holding any; {} until a person approves the set at the gateway",
-            count(wanted.len()),
-            count(live.len()),
+            "{}. They are proposed as a set that waits, and are counted against calls without holding any; {} until a person approves the set at the gateway",
+            against(wanted, live),
             if live.is_empty() { "no rule is in effect".to_string() } else { "the rules there now stay in effect".to_string() }
         );
         if waits.is_some() {
@@ -1521,4 +1553,33 @@ pub fn machine(p: &Plan) -> Value {
     let changes = p.lines.iter().filter(|l| l.when != When::Note).count();
     json!({ "changes": changes, "widening": p.lines.iter().filter(|l| l.widening).count(), "exit_code": p.exit_code(), "lines": p.lines,
             "files": p.files, "gateway": p.gateway, "prune": p.prune })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::against;
+    use crate::policies::{Effect, Rule};
+
+    fn rule(id: &str, tools: &[&str], when: &str, effect: Effect) -> Rule {
+        Rule { id: id.into(), sentence: "s".into(), tools: tools.iter().map(|t| t.to_string()).collect(), when: when.into(), effect }
+    }
+
+    /// A person decides on a set that apply proposed, and the plan is where the author reads what it would hold less.
+    #[test]
+    fn a_plan_says_in_words_what_a_set_of_rules_would_hold_less() {
+        let live = [
+            rule("a", &["*"], "true", Effect::Refuse),
+            rule("b", &["x", "y"], "args.n > 1", Effect::Ask),
+            rule("c", &["x"], "true", Effect::Ask),
+        ];
+        assert_eq!(against(&[], &live), "no rules in place of 3 rules: a is taken away; b is taken away; c is taken away");
+        let fewer = [rule("a", &["x"], "true", Effect::Ask), rule("b", &["x"], "args.n > 2", Effect::Ask)];
+        assert_eq!(
+            against(&fewer, &live),
+            "fewer rules, 2 rules in place of 3 rules: a would ask where it refuses now; a is about fewer tools; b is about fewer tools; b has another condition; c is taken away"
+        );
+        let more = [live[0].clone(), live[1].clone(), rule("c", &["x"], "true", Effect::Refuse), rule("d", &["x"], "true", Effect::Ask)];
+        assert_eq!(against(&more, &live), "4 rules in place of 3 rules: c is changed; d is new");
+        assert_eq!(against(&live, &[]), "3 rules in place of no rule: a is new; b is new; c is new");
+    }
 }

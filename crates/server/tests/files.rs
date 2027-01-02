@@ -842,6 +842,15 @@ async fn rules_on_arguments_are_in_the_files_and_apply_proposes_them_and_never_a
     let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
     assert!(plan.exit_code() == 0 && matches!(rules(&plan).as_slice(), [(When::Note, t)] if t.contains("They stay")), "{}", plan.text());
     let prune = files::Allow { prune: true, ..allow() };
+    // What would hold less is said in words: a person decides on it, and has to see it.
+    let loose = file.replace("every-refund", "some-refunds").replace("'true'", "args.body.reason == 'x'");
+    std::fs::write(dir.path().join("rules/ops.yaml"), &loose).unwrap();
+    let text = files::plan_for(&at, dir.path(), allow()).await.unwrap().text();
+    assert!(text.contains("every-refund is taken away; some-refunds is new") && text.contains("waits for a person"), "{text}");
+    std::fs::write(dir.path().join("rules/ops.yaml"), "server: ops\nrules: []\n").unwrap();
+    let text = files::plan_for(&at, dir.path(), allow()).await.unwrap().text();
+    assert!(text.contains("no rules in place of 1 rule: every-refund is taken away"), "{text}");
+    std::fs::remove_file(dir.path().join("rules/ops.yaml")).unwrap();
     let did = files::apply(&mut at, dir.path(), prune, None).await.unwrap();
     assert_eq!(did.done, ["rules/ops: proposed, waits for a person"], "{did:?}");
     let p = policies().await;

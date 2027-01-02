@@ -59,6 +59,56 @@ function Table({ set }: { set: RuleSet }) {
   );
 }
 
+/** What a waiting set would change against the one in effect. What would hold less comes first. */
+function Against({ waiting, live }: { waiting: RuleSet; live: RuleSet }) {
+  const every = (r: Rule) => r.tools.includes("*");
+  const less: string[] = [];
+  const unsure: string[] = [];
+  const other: string[] = [];
+  for (const was of live.rules) {
+    const now = waiting.rules.find((r) => r.id === was.id);
+    if (!now) {
+      less.push(`${was.id} is taken away: "${was.sentence}" would no longer hold.`);
+      continue;
+    }
+    const n = less.length + unsure.length;
+    if (was.effect === "refuse" && now.effect === "ask") less.push(`${was.id} would ask a person where it refuses now.`);
+    const gone = was.tools.filter((t) => t !== "*" && !now.tools.includes(t));
+    if (!every(now) && (every(was) || gone.length > 0)) less.push(`${was.id} would be about fewer tools${gone.length > 0 ? `: no longer ${gone.join(", ")}` : ""}.`);
+    if (was.when !== now.when) unsure.push(`${was.id} has another condition, which may hold less. In effect now: ${was.when}`);
+    if (less.length + unsure.length === n && (was.sentence !== now.sentence || was.effect !== now.effect || was.tools.join() !== now.tools.join())) other.push(`${was.id} is changed and holds no less.`);
+  }
+  for (const r of waiting.rules) if (!live.rules.some((l) => l.id === r.id)) other.push(`${r.id} is new.`);
+  const same = less.length + unsure.length + other.length === 0;
+  return (
+    <div data-rules-against>
+      <p>
+        <strong>Against the rules in effect{less.length > 0 ? ", this would hold less" : ""}:</strong>
+        {same ? " the same rules in another order." : ""}
+      </p>
+      {!same && (
+        <ul>
+          {less.map((t) => (
+            <li key={t} data-holds-less>
+              <Badge tone="bad">holds less</Badge> <bdi>{t}</bdi>
+            </li>
+          ))}
+          {unsure.map((t) => (
+            <li key={t} data-may-hold-less>
+              <Badge tone="warn">look</Badge> <bdi className="mono">{t}</bdi>
+            </li>
+          ))}
+          {other.map((t) => (
+            <li key={t}>
+              <bdi>{t}</bdi>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 /** The rules on the arguments of a server's calls: the set in effect, the one that waits, and a place to propose another. */
 export function ServerRules({ slug, me }: { slug: string; me: Me }) {
   const { data, error, reload } = useApi<Rules>(`/servers/${slug}/policies`);
@@ -101,6 +151,7 @@ export function ServerRules({ slug, me }: { slug: string; me: Me }) {
             proposed it on {when(waiting.at)}. Nothing of it is in effect. Since then it has looked at {calls(waiting.would?.seen ?? 0)} and decided none of them: the table says what
             it would have done. Approved, it replaces {live ? "the rules in effect" : "nothing, as no rules are in effect"}.
           </p>
+          {live && <Against waiting={waiting} live={live} />}
           <Table set={waiting} />
           <p className="mono">Set {waiting.hash.slice(0, 12)}</p>
           <Problem text={text === null ? act.error : ""} />
