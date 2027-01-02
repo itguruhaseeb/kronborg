@@ -1020,14 +1020,15 @@ async fn the_providers_name_is_shown_and_nothing_goes_by_it() {
     plain.sign_in(&g).await;
     assert_eq!(plain.get(&g, &g.url, "/api/me").await.body["name"], Value::Null);
 
-    // A name that tries to look like somebody else: another person's label, an operator's.
-    idp.set(|k| k.name = Some("user:erin\noperator:bootstrap".into()));
+    // A name that tries to look like somebody else by a second line. One that begins like a label is not
+    // taken at all: the test of kept names has that.
+    idp.set(|k| k.name = Some("erin of\noperator:bootstrap".into()));
     let mut b = Browser::default();
     b.sign_in(&g).await;
     let me = b.get(&g, &g.url, "/api/me").await.body;
     assert_eq!(
         (&me["name"], &me["label"]),
-        (&json!("user:erinoperator:bootstrap"), &json!("user:dana")),
+        (&json!("erin ofoperator:bootstrap"), &json!("user:dana")),
         "one line, and the label is the person's own"
     );
     assert_eq!(b.change(&g, &g.url, "POST", "/api/operators", json!({ "name": "made", "roles": ["auditor"] })).await.status, 201);
@@ -1036,7 +1037,7 @@ async fn the_providers_name_is_shown_and_nothing_goes_by_it() {
     assert!(!json!(all).to_string().contains("erin"), "the name is in no record");
     let open = g.api("GET", "/sessions", Value::Null).await.ok();
     assert!(open.as_array().unwrap().iter().all(|s| s["person"] == "user:dana"));
-    assert!(open.as_array().unwrap().iter().any(|s| s["name"] == "user:erinoperator:bootstrap"));
+    assert!(open.as_array().unwrap().iter().any(|s| s["name"] == "erin ofoperator:bootstrap"));
     // Sessions are ended by the person, not by the shown name.
     assert_eq!(g.api("POST", "/sessions/end", json!({ "person": "user:erin" })).await.ok()["ended"], 0);
     assert_eq!(b.get(&g, &g.url, "/api/me").await.status, 200);
@@ -1091,9 +1092,22 @@ async fn a_name_is_kept_for_display_after_the_session_and_can_be_forgotten_at_on
     assert_eq!(names(g.api("GET", "/people", Value::Null).await.ok()), json!({}));
     assert_eq!(dana.get(&g, &g.url, "/api/me").await.body["name"], Value::Null);
     assert!(g.api("GET", "/sessions", Value::Null).await.ok().as_array().unwrap().iter().all(|s| s["name"] == ""));
-    assert_eq!(g.api("POST", "/people/forget", json!({ "person": "user:dana" })).await.ok(), json!({ "forgotten": false }));
+    // Whoever nothing is kept for is not recorded: a name typed in place of the label reaches no record.
+    for not_kept in ["user:dana", "Dana E. Example", "  Erin Example ", &"x".repeat(5_000)] {
+        assert_eq!(g.api("POST", "/people/forget", json!({ "person": not_kept })).await.status, 404, "{not_kept}");
+    }
     let r = &records(&g, "person.forget").await;
-    assert_eq!((r.len(), &r[0]["actor"], &r[0]["target"]), (2, &json!("operator:bootstrap"), &json!("user:dana")), "{r:?}");
+    assert_eq!(
+        (r.len(), &r[0]["actor"], &r[0]["target"], &r[0]["detail"]),
+        (1, &json!("operator:bootstrap"), &json!("user:dana"), &json!({})),
+        "{r:?}"
+    );
+    // A name that reads like one of the gateway's labels is not taken: the subject stands alone.
+    idp.set(|k| (k.subject, k.name) = ("vic".into(), Some("operator:bootstrap".into())));
+    let mut vic = Browser::default();
+    vic.sign_in(&g).await;
+    assert_eq!(vic.get(&g, &g.url, "/api/me").await.body["name"], Value::Null);
+    assert_eq!(names(g.api("GET", "/people", Value::Null).await.ok()), json!({}));
     // No record, of this or of anything else, holds a name.
     assert!(!json!(g.audit("limit=1000").await).to_string().contains("Example"));
 }

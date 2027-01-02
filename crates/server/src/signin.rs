@@ -266,12 +266,21 @@ async fn callback(State(app): State<App>, headers: HeaderMap, Query(q): Query<Ha
 /// beside issuer and subject and nothing else is done with it, so it is cut short and kept to one
 /// line. Characters that draw nothing or turn the direction of the text are taken out first, so a
 /// name cannot be drawn as something it does not say; a name of only such characters is no name.
+/// Whether a name a provider gave reads like one of the gateway's own labels, such as
+/// `operator:bootstrap`. Such a name is not shown: beside a subject it would read as another actor.
+pub(crate) fn like_a_label(name: &str) -> bool {
+    let kind = name.split(':').next().unwrap_or_default().trim().to_ascii_lowercase();
+    name.contains(':')
+        && ["operator", "user", "agent", "consumer", "group", "service", "server", "system", "key", "session"].contains(&kind.as_str())
+        || ["system", "public", "authenticated", "the reading account"].contains(&name.trim().to_ascii_lowercase().as_str())
+}
+
 fn display_name(claims: &Value) -> String {
     ["name", "preferred_username"]
         .iter()
         .filter_map(|c| claims[*c].as_str())
         .map(|n| shown(n, 80))
-        .find(|n| !n.is_empty())
+        .find(|n| !n.is_empty() && !like_a_label(n))
         .unwrap_or_default()
 }
 
@@ -342,16 +351,24 @@ async fn remember(app: &App, row: &SessionRow) {
 /// last sign-in. Whoever has a role in the console sees subjects already, and gets the names with them.
 async fn people(State(app): State<App>, _op: Operator) -> Result<Json<Value>, ApiError> {
     let names: serde_json::Map<String, Value> =
-        app.db.people(now() - NAME_KEPT, NAMES).await?.into_iter().map(|(l, n)| (l, n.into())).collect();
+        app.db.people(now() - NAME_KEPT, NAMES).await?.into_iter().filter(|(_, n)| !like_a_label(n)).map(|(l, n)| (l, n.into())).collect();
     Ok(Json(json!({ "names": names, "kept_days": NAME_KEPT / 86_400 })))
 }
 
 /// Forgets one person's name at once. The record says whose, by the subject, and never the name.
 async fn forget_person(State(app): State<App>, op: Operator, Json(b): Json<EndOf>) -> Result<Json<Value>, ApiError> {
     need(&op, Role::Admin)?;
-    let kept = app.db.person_forget(b.person.trim()).await?;
-    crate::admin::log(&app, &op, "person.forget", b.person.trim(), json!({ "kept": kept })).await?;
-    Ok(Json(json!({ "forgotten": kept })))
+    // Only a label that a name is kept for is ever recorded: what somebody typed in its place, a
+    // name for one, goes into no record and no log line.
+    let label = b.person.trim();
+    if label.len() > 600 || !app.db.person_forget(label).await? {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "No name is kept for this person. Give the person as the list shows them, such as user:<subject>.".into(),
+        ));
+    }
+    crate::admin::log(&app, &op, "person.forget", label, json!({})).await?;
+    Ok(Json(json!({ "forgotten": true })))
 }
 
 async fn end(app: &App, row: &SessionRow, why: &str) {
