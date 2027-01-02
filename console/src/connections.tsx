@@ -44,11 +44,58 @@ export function useArrival(query: string, keep: string[] = NOTHING) {
 }
 
 /** Sends the browser to the API's own sign-in. The gateway answers with the address and remembers what was asked. */
-export async function connect(body: { service: string; for?: string; agent?: string; reader?: boolean }) {
+export async function connect(body: { service: string; for?: string; agent?: string; reader?: boolean } & Meant) {
   const r = await api<{ url: string }>("POST", "/connections/start", body);
   location.assign(r.url);
   // The page is about to be left. Nothing after this line should treat the action as finished.
   await new Promise(() => {});
+}
+
+/** What the one who connects says after the API signed them in as a service's reading account. */
+type Meant = { same_as_reader?: boolean; another_account?: boolean };
+
+/** The words in the address for a sign-in that came back as the service's reading account. Nothing was connected. */
+const READING = ["reading-account", "reading-account-waits"];
+
+/**
+ * Said where the API signed the browser in as the account that the gateway reads the service's
+ * tools with. A browser in which somebody signed in as that account gets it again without a
+ * question, so the gateway connects nothing until the one who connects has said which account
+ * they mean. The page does not name the account: the address that brought the browser back carries no name.
+ */
+function IsReadingAccount({ word, apiName, agent, again }: { word: string; apiName: string; agent: boolean; again: (meant: Meant) => Promise<void> }) {
+  const { busy, error, run } = useAction();
+  return (
+    <div className="notice hold" role="status">
+      <p>
+        <strong>
+          {apiName} signed you in as{" "}
+          {word === "reading-account-waits"
+            ? "the account that waits to be confirmed as this service's reading account"
+            : "this service's reading account"}
+          , so nothing was connected.
+        </strong>{" "}
+        The reading account is the one that this gateway lists the tools of {apiName} with. A browser in which somebody signed in as it is
+        given the same account again without being asked.
+      </p>
+      <p>
+        {agent
+          ? `Connected like this, this agent's calls to ${apiName} would run as the reading account.`
+          : `Connected like this, your calls to ${apiName} would run as the reading account and not as you.`}{" "}
+        To connect another account, sign in as it when {apiName} asks. If {apiName} shows the reading account's name there, choose to sign
+        in as somebody else, or use a private window.
+      </p>
+      <Problem text={error} />
+      <div className="actions">
+        <button type="button" className="primary" disabled={busy} onClick={() => run(() => again({ another_account: true }))}>
+          Sign in as another account
+        </button>
+        <button type="button" disabled={busy} onClick={() => run(() => again({ same_as_reader: true }))}>
+          {agent ? "Use the reading account for this agent" : "Use the reading account for my calls"}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 const KEEP = ["service", "for"];
@@ -133,6 +180,15 @@ export function MyConnections({ me, query }: { me: Me; query: string }) {
         <p className={said.good ? "notice good" : "notice"} role="status">
           {said.text}
         </p>
+      )}
+      {/* Once the page knows the service's name: the notice names it. */}
+      {READING.includes(result) && service && data && (
+        <IsReadingAccount
+          word={result}
+          apiName={named?.service_name ?? service}
+          agent={false}
+          again={(meant) => connect(madeFor && !others ? { service, for: madeFor, ...meant } : { service, ...meant })}
+        />
       )}
       {others && (
         <p className="notice" role="status">
@@ -286,6 +342,9 @@ export function AgentConnections({ agent, slug, connections, me, query, reload }
         <p className={said.good ? "notice good" : "notice"} role="status">
           {said.good ? `The account at ${about} is connected for this agent.` : said.text}
         </p>
+      )}
+      {READING.includes(result) && came.get("service") && data && (
+        <IsReadingAccount word={result} apiName={about} agent again={(meant) => connect({ service: came.get("service") ?? "", agent, ...meant })} />
       )}
       <Problem text={error} />
       {connections.length > 0 && (
