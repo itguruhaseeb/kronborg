@@ -32,6 +32,8 @@ pub enum Approved {
     CredentialChanged,
 }
 
+static ON_PURPOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Clone)]
 pub struct Db {
     pub pool: AnyPool,
@@ -302,7 +304,8 @@ impl Db {
         if db.sqlite {
             let _ = sqlx::query("ALTER TABLE sessions ADD COLUMN name TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
         } else {
-            db.prepare(&["ALTER TABLE sessions ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''", "ALTER TABLE counters ADD COLUMN IF NOT EXISTS on_purpose BIGINT NOT NULL DEFAULT 0", "ALTER TABLE counters ALTER COLUMN on_purpose DROP DEFAULT"])
+            ON_PURPOSE.store(true, std::sync::atomic::Ordering::Relaxed);
+            db.prepare(&["ALTER TABLE sessions ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''", "ALTER TABLE audit ADD COLUMN IF NOT EXISTS on_purpose TEXT NOT NULL DEFAULT ''", "ALTER TABLE audit ALTER COLUMN on_purpose DROP DEFAULT"])
                 .await
                 .context("cannot prepare the database")?;
         }
@@ -720,11 +723,10 @@ impl Db {
 
     /// Adds one to a counter shared by all replicas and returns the new value.
     pub async fn count(&self, name: &str, bucket: i64) -> anyhow::Result<i64> {
-        let row = sqlx::query(if self.sqlite {
-            "INSERT INTO counters (name, bucket, n) VALUES ($1, $2, 1) ON CONFLICT (name, bucket) DO UPDATE SET n = counters.n + 1 RETURNING n"
-        } else {
-            "INSERT INTO counters (name, bucket, n, on_purpose) VALUES ($1, $2, 1, 0) ON CONFLICT (name, bucket) DO UPDATE SET n = counters.n + 1 RETURNING n"
-        })
+        let row = sqlx::query(
+            "INSERT INTO counters (name, bucket, n) VALUES ($1, $2, 1) \
+             ON CONFLICT (name, bucket) DO UPDATE SET n = counters.n + 1 RETURNING n",
+        )
         .bind(name)
         .bind(bucket)
         .fetch_one(&self.pool)
@@ -1237,11 +1239,11 @@ impl Db {
 
 /// Writes one record. Safe to repeat: a chain has one writer, so a conflict means the record is already there.
 async fn insert_audit_row(tx: &mut sqlx::AnyConnection, r: &AuditRow) -> anyhow::Result<()> {
-    sqlx::query(
-        "INSERT INTO audit (chain, seq, at, kind, actor, action, target, outcome, detail, hash) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) \
-         ON CONFLICT (chain, seq) DO NOTHING",
-    )
+    sqlx::query(if ON_PURPOSE.load(std::sync::atomic::Ordering::Relaxed) {
+        "INSERT INTO audit (chain, seq, at, kind, actor, action, target, outcome, detail, hash, on_purpose) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'') ON CONFLICT (chain, seq) DO NOTHING"
+    } else {
+        "INSERT INTO audit (chain, seq, at, kind, actor, action, target, outcome, detail, hash) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (chain, seq) DO NOTHING"
+    })
     .bind(&r.chain)
     .bind(r.seq)
     .bind(&r.at)
