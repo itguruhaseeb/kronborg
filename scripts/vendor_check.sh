@@ -121,7 +121,7 @@ if [ -z "$ready" ]; then
 fi
 
 status=0
-MCP_PYTHON="$python" MCP_PID="$work/mcp.pid" MCP_LOG="$work/mcp.log" \
+MCP_PYTHON="$python" MCP_PID="$work/mcp.pid" MCP_LOG="$work/mcp.log" GATEWAY_DB="$work/data/kronborg.db" \
   node scripts/vendor_check.mjs "http://$gateway" "$keycloak" "$token" "$mcp" "$work/calls.jsonl" "$work/gateway.log" || status=$?
 if [ "$status" -ne 0 ]; then
   echo "Last lines of the gateway log:" >&2

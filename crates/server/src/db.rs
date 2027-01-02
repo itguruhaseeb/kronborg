@@ -38,6 +38,21 @@ pub enum Waiting<'a> {
     Is(&'a str),
 }
 
+/// What came of a change of a service's credential.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Written {
+    /// It is written. With it, the change of the sign-in setting that waited and went with this
+    /// one, because this one replaced the setting it was about.
+    Done(Option<Box<SignInChange>>),
+    /// Nothing is written: the service has a live revision, and the change was not to touch one.
+    Live,
+    /// Nothing is written: the waiting change that this was to put in effect is not there.
+    Gone,
+    /// Nothing is written: the waiting change was stored against another setting than the one
+    /// the service has now. It still waits, for whoever asked to end it.
+    Lapsed,
+}
+
 /// What came of an approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Approved {
@@ -624,15 +639,14 @@ impl Db {
         Ok(())
     }
 
-    /// Stores, replaces or removes a service's credential, or changes nothing. `false` where
-    /// `unless_live` held the change back.
+    /// Stores, replaces or removes a service's credential, or changes nothing, and says which.
     ///
     /// The secret, how it is sent, who changed it and the number that counts the changes are
     /// written together or not at all. So a reviewer's page and an approval never meet a
     /// credential that is half changed. An approval takes the same row of `credential_changes`
     /// first: a change either came before it, whole, and is noticed, or waits until the revision
     /// is live, and is then judged as a change under tools in use.
-    pub async fn change_credential(&self, service_id: &str, w: &CredentialWrite<'_>) -> anyhow::Result<bool> {
+    pub async fn change_credential(&self, service_id: &str, w: &CredentialWrite<'_>) -> anyhow::Result<Written> {
         loop {
             let mut tx = self.pool.begin().await?;
             let q = "INSERT INTO credential_changes (service_id, n) VALUES ($1, 1) \
@@ -645,9 +659,14 @@ impl Db {
                     .await?;
                 if live.is_some() {
                     tx.rollback().await?;
-                    return Ok(false);
+                    return Ok(Written::Live);
                 }
             }
+            // How it is sent now. Read before anything is written: a waiting change is put in
+            // effect only over the setting it was stored against.
+            let row = sqlx::query("SELECT doc FROM services WHERE id = $1").bind(service_id).fetch_optional(&mut *tx).await?;
+            let service: String = row.context("the service is gone")?.try_get("doc")?;
+            let mut svc: Service = serde_json::from_str(&service).context("a stored document cannot be read")?;
             let at = now();
             match w.secret {
                 Some((origin, sealed)) => {
@@ -667,13 +686,18 @@ impl Db {
                 Some(b) => serde_json::from_str(b).context("a stored document cannot be read")?,
                 None => Watch::default(),
             };
+            let mut went = None;
             match w.waiting {
                 Waiting::Stays => {}
-                Waiting::Goes => watch.sign_in_change = None,
+                Waiting::Goes => went = watch.sign_in_change.take().map(Box::new),
                 Waiting::Is(mark) => {
-                    if watch.sign_in_change.take().is_none_or(|c| c.mark != mark) {
+                    let Some(change) = watch.sign_in_change.take().filter(|c| c.mark == mark) else {
                         tx.rollback().await?;
-                        return Ok(false);
+                        return Ok(Written::Gone);
+                    };
+                    if !change.fits(&svc) {
+                        tx.rollback().await?;
+                        return Ok(Written::Lapsed);
                     }
                 }
             }
@@ -699,22 +723,19 @@ impl Db {
                 continue;
             }
             // How it is sent.
-            let row = sqlx::query("SELECT doc FROM services WHERE id = $1").bind(service_id).fetch_optional(&mut *tx).await?;
-            let before: String = row.context("the service is gone")?.try_get("doc")?;
-            let mut svc: Service = serde_json::from_str(&before).context("a stored document cannot be read")?;
             svc.auth = w.auth.clone();
             svc.identity = w.identity.cloned();
             let after = text(&svc);
-            if after != before {
+            if after != service {
                 let q = "UPDATE services SET doc = $1 WHERE id = $2 AND doc = $3";
-                if sqlx::query(q).bind(&after).bind(service_id).bind(&before).execute(&mut *tx).await?.rows_affected() != 1 {
+                if sqlx::query(q).bind(&after).bind(service_id).bind(&service).execute(&mut *tx).await?.rows_affected() != 1 {
                     tx.rollback().await?;
                     continue;
                 }
             }
             sqlx::query("UPDATE meta SET value = value + 1 WHERE name = 'epoch'").execute(&mut *tx).await?;
             tx.commit().await?;
-            return Ok(true);
+            return Ok(Written::Done(went));
         }
     }
 
