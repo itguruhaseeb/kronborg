@@ -161,6 +161,7 @@ pub fn router() -> Router<App> {
         .route("/audit/verify", get(verify_audit))
         .merge(crate::approvals::router())
         .merge(crate::undo::router())
+        .merge(crate::policies::router())
         .merge(crate::signin::router())
         .fallback(|| async { missing("endpoint") })
 }
@@ -1781,7 +1782,26 @@ async fn get_revision(State(app): State<App>, op: Operator, Path(id): Path<Strin
                 .map(|t| (t.name.clone(), json!(t)))
                 .collect::<serde_json::Map<_, _>>()
                 .into();
-            v["previous_base_url"] = l.base_url.into();
+            v["previous_base_url"] = l.base_url.clone().into();
+            // The rules on arguments that are about a tool whose input this revision changes or
+            // takes away, on every server the service is part of: whoever approves the revision
+            // sees which rules it touches, and which would make calls wait afterwards.
+            let stored = crate::policies::all(&app.db).await?;
+            let mut rules = vec![];
+            for server in app.db.list::<Server>(Table::Servers).await?.iter().filter(|x| x.members.iter().any(|m| m.service_id == s.id)) {
+                let name = |t: &str| if server.prefix_names { crate::state::exposed_name(&s.slug, t) } else { t.to_string() };
+                let changed = l
+                    .catalog
+                    .tools
+                    .iter()
+                    .filter_map(|old| match r.catalog.tools.iter().find(|t| t.name == old.name) {
+                        Some(new) if new.input_schema == old.input_schema => None,
+                        new => Some((name(&old.name), new.map(|t| t.input_schema.clone()))),
+                    })
+                    .collect();
+                rules.extend(crate::policies::touched(&stored, server, &changed));
+            }
+            v["rules"] = rules.into();
         }
     }
     Ok(Json(v))
@@ -2243,6 +2263,7 @@ async fn delete_server(State(app): State<App>, op: Operator, Path(id): Path<Stri
     let s = find_server(&app, &id).await?;
     app.db.delete(Table::Servers, &s.id).await?;
     app.db.erase_undo_of(&s.id).await?;
+    crate::policies::forget(&app.db, &s.id).await?;
     app.commit().await?;
     log(&app, &op, "server.delete", &s.slug, json!(s)).await?;
     Ok(StatusCode::NO_CONTENT)

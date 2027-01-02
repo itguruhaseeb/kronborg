@@ -25,6 +25,7 @@ pub mod metrics;
 pub mod mock_models;
 pub mod models;
 pub mod otel;
+pub mod policies;
 pub mod redact;
 pub mod registry;
 pub mod retention;

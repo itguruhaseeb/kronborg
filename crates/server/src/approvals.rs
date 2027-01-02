@@ -83,6 +83,10 @@ pub struct Request {
     /// The classes of data that the server masks, for marking sensitive values.
     #[serde(default)]
     pub redact: Vec<DataClass>,
+    /// The server's rules on arguments that made the call wait, each in the sentence its author
+    /// gave it. Empty where the call waits for its risk alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_because: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,7 +262,17 @@ pub enum Look {
 /// was asked yet.
 ///
 /// `origin` is the detail of the call's own record: its trace and its run go with the request.
-pub async fn look(app: &App, server: &LiveServer, caller: &Caller, tool: &Exposed, args: &Value, origin: &Value) -> Look {
+///
+/// `because` are the rules of the server that made the call wait, in the words an approver reads.
+pub async fn look(
+    app: &App,
+    server: &LiveServer,
+    caller: &Caller,
+    tool: &Exposed,
+    args: &Value,
+    origin: &Value,
+    because: &[String],
+) -> Look {
     let arguments = canonical(args);
     let binding = binding(app, server, caller, tool, &arguments);
     let mut created = false;
@@ -308,6 +322,7 @@ pub async fn look(app: &App, server: &LiveServer, caller: &Caller, tool: &Expose
                 argument_names: show::page(args, &tool.tool.input_schema, &[], true).lines.into_iter().map(|l| l.name).take(500).collect(),
                 arguments_digest: app.keys.digest(&arguments),
                 redact: server.server.redact.clone(),
+                held_because: because.to_vec(),
                 decided_by: None,
                 decided_at: None,
                 note: String::new(),
@@ -674,6 +689,7 @@ async fn view(app: &App, op: &Operator, row: &ApprovalRow, whole: bool) -> Resul
         "tool": doc.tool, "title": show::label(&doc.title), "risk": doc.risk,
         "effect": { "class": doc.effect, "text": doc.effect_text, "declared_by": doc.declared_by },
         "argument_names": doc.argument_names, "arguments_digest": doc.arguments_digest,
+        "held_because": doc.held_because.iter().map(|b| show::label(b)).collect::<Vec<_>>(),
         "decided_by": doc.decided_by, "decided_at": doc.decided_at, "note": doc.note, "by_key_issuer": doc.by_key_issuer,
         "tool_changed": status == "waiting" && tool.is_none(),
     });
