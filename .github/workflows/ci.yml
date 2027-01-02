@@ -112,6 +112,50 @@ jobs:
           curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080/readyz
       - name: The end-to-end test passes against the cluster, through both replicas
         run: examples/orders/e2e.py --url http://127.0.0.1:8080 --token "$TOKEN" --api http://demo-api:9100 --api-direct http://127.0.0.1:9100
+      # What an operator does on the day of a release, and on the day a release has to be taken back:
+      # the last released chart with its image on a database of its own, then this chart with the image
+      # built above over it, then back. The end-to-end test runs at each of the three, by the version
+      # that serves, and it reads the whole audit log for its signatures. After the way back the
+      # released version serves a database that this version has created its tables and records in.
+      - name: The released version is installed, upgraded to this one and rolled back
+        run: |
+          set -euo pipefail
+          was="$(git ls-remote --tags origin 'v*' | sed 's|.*refs/tags/v||' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+          echo "The released version is $was"
+          git fetch -q --depth 1 origin "refs/tags/v$was:refs/tags/v$was"
+          mkdir -p "$RUNNER_TEMP/was" && git archive "v$was" deploy/helm examples | tar -x -C "$RUNNER_TEMP/was"
+          released="ghcr.io/itguruhaseeb/kronborg:$was"
+          docker pull -q "$released" && kind load docker-image "$released"
+          e2e() { "$1/examples/orders/e2e.py" --url http://127.0.0.1:8080 --token "$TOKEN" --api http://demo-api:9100 --api-direct http://127.0.0.1:9100; }
+          serves() {
+            kubectl set image deployment/demo-api "demo-api=$1" && kubectl rollout status deployment/demo-api --timeout=180s
+            kubectl rollout status deployment -l app.kubernetes.io/name=kronborg --timeout=180s
+            runs="$(kubectl get deployment -l app.kubernetes.io/name=kronborg -o jsonpath='{.items[0].spec.template.spec.containers[0].image}')"
+            [ "$runs" = "$1" ] || { echo "The gateway runs $runs, not $1"; return 1; }
+            curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080/readyz
+          }
+
+          echo "::group::The released version, on a database with nothing in it"
+          helm uninstall kronborg --wait
+          kubectl exec deploy/postgres -- psql -U kronborg -d postgres -v ON_ERROR_STOP=1 \
+            -c 'DROP DATABASE kronborg WITH (FORCE)' -c 'CREATE DATABASE kronborg'
+          helm install kronborg "$RUNNER_TEMP/was/deploy/helm/kronborg" -f "$RUNNER_TEMP/was/deploy/helm/ci/values.yaml" \
+            --set image.repository=ghcr.io/itguruhaseeb/kronborg --set image.tag="$was" --wait --timeout 180s
+          serves "$released"
+          e2e "$RUNNER_TEMP/was"
+          echo "::endgroup::"
+
+          echo "::group::Upgraded to this version"
+          helm upgrade kronborg deploy/helm/kronborg -f deploy/helm/ci/values.yaml --wait --timeout 180s
+          serves kronborg:ci
+          e2e .
+          echo "::endgroup::"
+
+          echo "::group::Rolled back to the released version"
+          helm rollback kronborg 1 --wait --timeout 180s
+          serves "$released"
+          e2e "$RUNNER_TEMP/was"
+          echo "::endgroup::"
       - name: What the cluster says, when that failed
         if: failure()
         run: |
