@@ -74,8 +74,11 @@ async function own() {
     if (put >= 300) return { pages, why: `token exchange could not be set on ${slug} (${put}: ${said.error ?? ""})` };
     const now = (await api(`/services/${service.id}`)) ?? {};
     const revision = now.revision ?? service.revision;
-    if (slug === "dark-check-shared" && !now.tokens_sent_to?.same_machine)
-      return { pages, why: "the gateway did not find that localhost and 127.0.0.1 are one machine, so the warning about it is not measured" };
+    if (slug === "dark-check-shared" && !now.tokens_sent_to?.same_machine) {
+      // That is what the gateway is there to find, so it is a fault and not something to leave out quietly.
+      problems.push("the gateway did not find that localhost and 127.0.0.1 are one machine: the warning about a token address was neither measured nor approved");
+      return { pages, why: "the warning about a token address that leads to the API's machine" };
+    }
     pages.push([what, `services/${service.id}`], ...(revision ? [[`the review of ${what}`, `revisions/${revision}`]] : []));
     if (slug === "dark-check-shared" && revision) toApprove = { slug, revision };
   }
