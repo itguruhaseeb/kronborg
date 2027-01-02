@@ -835,7 +835,8 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
             } else {
                 ""
             };
-            l.change("base_url", When::AtOnce, false, format!("prompts go to {:?} in place of {:?}{kept}{role}", f.base_url, g.base_url));
+            // Prompts are the most sensitive thing the gateway carries: another place for them is marked.
+            l.change("base_url", When::AtOnce, true, format!("prompts go to {:?} in place of {:?}{kept}{role}", f.base_url, g.base_url));
         }
         let (had, has): (BTreeSet<&String>, BTreeSet<&String>) = (g.models.iter().collect(), f.models.iter().collect());
         if had != has {

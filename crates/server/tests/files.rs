@@ -674,9 +674,18 @@ async fn models_go_to_an_empty_gateway_with_a_credential_read_where_the_command_
     // Another host: the stored credential is for the old one, so the plan says that it is sent again, and it is.
     edit(dir.path(), "model-providers/oa.yaml", "127.0.0.1:1/v1", "localhost:1/v1");
     let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
-    assert_eq!(lines(&plan), ["change model-providers/oa base_url AtOnce", "change model-providers/oa secret AtOnce"], "{}", plan.text());
+    assert_eq!(
+        lines(&plan),
+        ["change model-providers/oa base_url WIDENS AtOnce", "change model-providers/oa secret AtOnce"],
+        "{}",
+        plan.text()
+    );
     assert!(plan.text().contains("is not sent to the new one") && plan.text().contains("stored again for the host"), "{}", plan.text());
-    files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
+    // Prompts would go elsewhere: refused without the flag, with the provider as it was.
+    let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
+    assert!(did.refused.expect("refused").contains("model-providers/oa base_url"));
+    assert_eq!(b.api("GET", "/model-providers/oa", Value::Null).await.ok()["base_url"], json!(format!("http://{}/v1", common::NOWHERE)));
+    files::apply(&mut at, dir.path(), files::Allow { widening: true, ..allow() }, None).await.unwrap();
     let provider = b.api("GET", "/model-providers/oa", Value::Null).await.ok();
     assert_eq!((&provider["credential"]["usable"], &provider["credential"]["host"]), (&json!(true), &json!("http://localhost:1")));
 
