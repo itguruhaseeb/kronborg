@@ -221,6 +221,10 @@ pub struct Watch {
     /// other sign-in addresses than the ones the service is set to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignInMoved>,
+    /// A change of where people sign in that one person stored on a service with a live revision,
+    /// while it waits for another person. Nothing of it is in effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_change: Option<SignInChange>,
     /// What a later version keeps here. A replica of this version beside one of a later version
     /// writes it back as it found it.
     #[serde(flatten)]
@@ -250,6 +254,30 @@ pub struct SignInMoved {
     /// A reviewer decided that the addresses the service is set to stay. New sign-ins go on there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_by: Option<String>,
+}
+
+/// Another sign-in setting for a service with a live revision, stored by one person and not in
+/// effect. People type their password at the address it names, so with two-person review a second
+/// person looks at it first. Until then the service keeps the setting and the client secret it has.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignInChange {
+    /// The setting as it would be.
+    pub identity: UpstreamIdentity,
+    /// The host that its client secret is bound to.
+    pub origin: String,
+    /// The client secret that comes with it, sealed as a service's stored secret is. Never shown.
+    pub sealed: String,
+    pub by: String,
+    pub at: String,
+    /// Names exactly this change, so that a decision is about it and no other.
+    pub mark: String,
+}
+
+impl SignInChange {
+    /// What the API shows of it: everything but the secret.
+    pub fn shown(&self) -> serde_json::Value {
+        serde_json::json!({ "identity": self.identity, "by": self.by, "at": self.at, "mark": self.mark })
+    }
 }
 
 /// The last change of a service's credential.

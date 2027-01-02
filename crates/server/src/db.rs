@@ -22,6 +22,20 @@ pub struct CredentialWrite<'a> {
     pub by: &'a str,
     /// Change nothing if the service has a live revision at the moment of the write.
     pub unless_live: bool,
+    /// What becomes of a sign-in change that waits for a second person.
+    pub waiting: Waiting<'a>,
+}
+
+/// What a write of a credential does with a sign-in change that waits on the service.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Waiting<'a> {
+    /// It stays: this write does not touch the setting it would replace.
+    Stays,
+    /// It goes: this write replaces the setting, so the change was about one that is no more.
+    Goes,
+    /// This write is the change with this mark, approved. Nothing is written unless exactly that
+    /// change still waits, and it is taken away in the same step.
+    Is(&'a str),
 }
 
 /// What came of an approval.
@@ -637,6 +651,16 @@ impl Db {
                 Some(b) => serde_json::from_str(b).context("a stored document cannot be read")?,
                 None => Watch::default(),
             };
+            match w.waiting {
+                Waiting::Stays => {}
+                Waiting::Goes => watch.sign_in_change = None,
+                Waiting::Is(mark) => {
+                    if watch.sign_in_change.take().is_none_or(|c| c.mark != mark) {
+                        tx.rollback().await?;
+                        return Ok(false);
+                    }
+                }
+            }
             watch.credential = Some(CredentialChange { by: w.by.to_string(), at, stored: w.secret.is_some() });
             let noted = match &before {
                 Some(b) => {

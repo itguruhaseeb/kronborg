@@ -3,7 +3,7 @@
 use crate::audit::{self, Event};
 use crate::auth::{self, Operator};
 use crate::crypto::{new_token, token_hash};
-use crate::db::{Table, is_unique_violation};
+use crate::db::{Table, Waiting, is_unique_violation};
 use crate::domain::*;
 use crate::egress::origin;
 use crate::registry;
@@ -132,6 +132,8 @@ pub fn router() -> Router<App> {
         .route("/services/{id}/check", post(check_now))
         .route("/services/{id}/keep-live", post(keep_live))
         .route("/services/{id}/keep-sign-in", post(keep_sign_in))
+        .route("/services/{id}/approve-sign-in", post(approve_sign_in))
+        .route("/services/{id}/reject-sign-in", post(reject_sign_in))
         .route("/revisions", get(list_revisions))
         .route("/revisions/{id}", get(get_revision).patch(patch_revision))
         .route("/revisions/{id}/approve", post(approve))
@@ -392,6 +394,7 @@ fn with_watch(s: &Service, watch: &Watch) -> Value {
         ("drift", json!(watch.drift)),
         ("kept_over", json!(watch.kept_over)),
         ("sign_in_moved", json!(watch.sign_in)),
+        ("sign_in_change", json!(watch.sign_in_change.as_ref().map(SignInChange::shown))),
     ];
     for (key, value) in shown {
         if !value.is_null() {
@@ -431,7 +434,7 @@ async fn find_service(app: &App, id: &str) -> Result<Service, ApiError> {
     all.into_iter().find(|s| s.slug == id).ok_or_else(|| missing("service"))
 }
 
-async fn get_service(State(app): State<App>, _op: Operator, Path(id): Path<String>) -> Api {
+async fn get_service(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api {
     let s = find_service(&app, &id).await?;
     let revisions = app.db.revisions(&s.id).await?;
     let watch = registry::current(&app, &s, &revisions).await?;
@@ -449,6 +452,10 @@ async fn get_service(State(app): State<App>, _op: Operator, Path(id): Path<Strin
     // An upstream MCP server where people sign in: whether the account that lists its tools is connected.
     if let Some(reading) = crate::connections::reading_account(&app, &s).await? {
         v["reading_account"] = reading;
+    }
+    // With two-person review whoever stored a change of the sign-in setting is not the one to approve it.
+    if let Some(c) = &watch.sign_in_change {
+        v["sign_in_change"]["stored_by_you"] = json!(crate::auth::same_person(&c.by, &op.label));
     }
     v["revisions"] = revisions
         .iter()
@@ -950,7 +957,7 @@ async fn create_signed_in(
             true
         })
         .await?;
-    write_credential(app, op, &svc.id, &svc.auth, Some(&identity), Some((&base, secret)), false).await?;
+    write_credential(app, op, &svc.id, &svc.auth, Some(&identity), Some((&base, secret)), FIRST).await?;
     app.refresh().await?;
     // The secret itself is never logged.
     log(app, op, "service.create", &svc.slug, json!({ "tools": 0, "base_url": base, "identity": identity })).await?;
@@ -970,7 +977,7 @@ async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog,
         })
         .await?;
     if svc.auth != UpstreamAuth::None {
-        write_credential(app, op, &svc.id, &svc.auth, None, Some((&base, &secret)), false).await?;
+        write_credential(app, op, &svc.id, &svc.auth, None, Some((&base, &secret)), FIRST).await?;
     }
     let r = registry::submit(app, &svc, catalog, base, "upload", &op.label, "", vec![]).await?;
     log(app, op, "service.create", &svc.slug, json!({ "tools": r.catalog.tools.len(), "base_url": r.base_url, "catalog": r.catalog_hash }))
@@ -982,8 +989,8 @@ async fn finish_create(app: &App, op: &Operator, svc: Service, catalog: Catalog,
 /// as one change. `secret` is the base URL that the secret is for and the secret, or `None` to
 /// remove what is stored.
 ///
-/// With `unless_live`, nothing changes if the service has a live revision at the moment of the
-/// write, and the answer is `false`.
+/// `how` is first whether nothing changes if the service has a live revision at the moment of the
+/// write, in which case the answer is `false`, and then what becomes of a sign-in change that waits.
 async fn write_credential(
     app: &App,
     op: &Operator,
@@ -991,19 +998,25 @@ async fn write_credential(
     auth: &UpstreamAuth,
     identity: Option<&UpstreamIdentity>,
     secret: Option<(&str, &str)>,
-    unless_live: bool,
+    how: (bool, Waiting<'_>),
 ) -> Result<bool, ApiError> {
-    let sealed = match secret {
-        Some((base, secret)) => {
-            let bound = origin(base).ok_or_else(|| bad("The base URL is not valid."))?;
-            let sealed = app.keys.seal(&secret_context(service_id, &bound), secret.as_bytes());
-            Some((bound, sealed))
-        }
-        None => None,
-    };
+    let sealed = secret.map(|(base, secret)| sealed_for(app, service_id, base, secret)).transpose()?;
     let secret = sealed.as_ref().map(|(o, s)| (o.as_str(), s.as_str()));
-    let change = crate::db::CredentialWrite { secret, auth, identity, by: &op.label, unless_live };
+    let (unless_live, waiting) = how;
+    let change = crate::db::CredentialWrite { secret, auth, identity, by: &op.label, unless_live, waiting };
     Ok(app.db.change_credential(service_id, &change).await?)
+}
+
+/// How the credential of a service that was just made is written: whatever its revisions are, and
+/// nothing waits on it yet.
+const FIRST: (bool, Waiting<'static>) = (false, Waiting::Stays);
+
+/// A service's secret as it is stored: the host that it is bound to, and the secret sealed for
+/// this service and that host.
+fn sealed_for(app: &App, service_id: &str, base: &str, secret: &str) -> Result<(String, String), ApiError> {
+    let bound = origin(base).ok_or_else(|| bad("The base URL is not valid."))?;
+    let sealed = app.keys.seal(&secret_context(service_id, &bound), secret.as_bytes());
+    Ok((bound, sealed))
 }
 
 /// The service's credential as it is at this moment: what a reviewer is shown, and what the hash
@@ -1174,13 +1187,18 @@ struct SetCredential {
     secret: String,
     /// Bind to this revision's host instead of the live one.
     revision: Option<String>,
+    /// For an upstream MCP server whose sign-in addresses the gateway reads: the mark of the
+    /// addresses that whoever stores this was shown, as at registration. Where the server names
+    /// others at this moment, nothing is stored.
+    #[serde(default)]
+    sign_in_mark: String,
 }
 
 /// The credential decides what the approved tools can do at the API, as much as their definition
 /// does. So where a second person has to approve a definition, a publisher does not change the
 /// credential under tools that are already in use. That holds for a first credential too: it gives
 /// the tools authority that they did not have when they were reviewed.
-async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<SetCredential>) -> Api {
+async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<SetCredential>) -> Api<Response> {
     need(&op, Role::Publisher)?;
     let mut s = find_service(&app, &id).await?;
     check_auth(&app, &b.auth)?;
@@ -1196,7 +1214,7 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         (None, Some(set)) if set.for_mcp() => set.resource.to_string(),
         (None, _) => return Err(missing("revision")),
     };
-    let identity = check_identity(&app, &s, &b.auth, b.identity, &apis, &address, "").await?;
+    let identity = check_identity(&app, &s, &b.auth, b.identity, &apis, &address, &b.sign_in_mark).await?;
     // With token exchange the stored secret is the client secret, and `auth` says nothing is sent to the API with it.
     let keeps_secret = b.auth != UpstreamAuth::None || identity.is_some();
     if keeps_secret && b.secret.is_empty() {
@@ -1210,17 +1228,28 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
     let connects_otherwise = crate::connections::settings(s.identity.as_ref()).is_some() && json!(s.identity) != json!(identity);
     let leaving = if connects_otherwise { Some(crate::connections::leaving(&app, &s).await) } else { None };
     let live = revisions.iter().any(|r| r.status == Status::Live);
+    // People type their password where this setting sends them. So another sign-in setting is
+    // not for one person to put under tools that are in use: with two-person review it waits for
+    // a second person, whoever stores it. A new client secret alone is no other setting.
+    let signs_in_otherwise = crate::connections::settings(identity.as_ref()).is_some() && json!(s.identity) != json!(identity);
+    let admin = op.has(Role::Admin);
     // Asked again in the transaction that writes, so that an approval at the same moment cannot
     // slip between this question and the change.
-    let unless_live = app.config.two_person_review && !op.has(Role::Admin);
+    let unless_live = app.config.two_person_review && (!admin || signs_in_otherwise);
+    // A change that waited was about the setting as it was. It goes where this one replaces that.
+    let waiting = if json!(s.identity) != json!(identity) { Waiting::Goes } else { Waiting::Stays };
     let changed = if unless_live && live {
         false
     } else {
         // The secret, how it is sent and who changed it are one change. A reviewer never reads a
         // credential of which only a part is written yet.
         let secret = keeps_secret.then_some((address.as_str(), b.secret.as_str()));
-        write_credential(&app, &op, &s.id, &b.auth, identity.as_ref(), secret, unless_live).await?
+        write_credential(&app, &op, &s.id, &b.auth, identity.as_ref(), secret, (unless_live, waiting)).await?
     };
+    if !changed && admin && signs_in_otherwise {
+        let identity = identity.expect("a sign-in setting");
+        return propose_sign_in(&app, &op, &s, identity, &address, &b.secret).await;
+    }
     if !changed {
         let detail = json!({ "auth": b.auth, "identity": identity, "origin": origin(&address), "reason": "live_credential" });
         let e = Event {
@@ -1240,16 +1269,7 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         ));
     }
     s.auth = b.auth;
-    // What a check found about the sign-in addresses was about the addresses the setting held. It
-    // goes when they change, and stays when they do not: a new client secret alone lifts no hold,
-    // and undoes no reviewer's decision to keep the addresses.
-    let read_ones = |i: Option<&UpstreamIdentity>| {
-        crate::connections::settings(i).filter(|set| set.for_mcp() && !set.found_at.is_empty()).map(|set| set.addresses_mark())
-    };
-    let before_and_after = (read_ones(s.identity.as_ref()), read_ones(identity.as_ref()));
-    if before_and_after.0.is_none() || before_and_after.0 != before_and_after.1 {
-        app.db.modify_watch(&s.id, |w| w.sign_in.take().is_some()).await?;
-    }
+    forget_moved(&app, &s.id, s.identity.as_ref(), identity.as_ref()).await?;
     // The change told the other replicas already. This one loads it before it answers.
     app.refresh().await?;
     // The connections that were read before the change end here, and everybody connects again.
@@ -1266,11 +1286,139 @@ async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<Str
         detail["identity"] = json!(identity);
         detail["identity_before"] = json!(s.identity);
     }
+    // Without two-person review one person alone changed where people sign in under tools that are in use.
+    if live && signs_in_otherwise {
+        detail["decided_by_one_person"] = json!(true);
+    }
     // On a live service nobody reviews this change, so the record of the change is where it is said.
     if let Some(same) = same_machine(&app, identity.as_ref(), &address).await {
         detail["token_address_same_machine"] = same;
     }
     log(&app, &op, "service.credential", &s.slug, detail).await?;
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+/// What a check found about the sign-in addresses was about the addresses the setting held. It
+/// goes when they change, and stays when they do not: a new client secret alone lifts no hold,
+/// and undoes no reviewer's decision to keep the addresses.
+async fn forget_moved(
+    app: &App,
+    service_id: &str,
+    before: Option<&UpstreamIdentity>,
+    after: Option<&UpstreamIdentity>,
+) -> Result<(), ApiError> {
+    let read_ones = |i: Option<&UpstreamIdentity>| {
+        crate::connections::settings(i).filter(|set| set.for_mcp() && !set.found_at.is_empty()).map(|set| set.addresses_mark())
+    };
+    let (before, after) = (read_ones(before), read_ones(after));
+    if before.is_none() || before != after {
+        app.db.modify_watch(service_id, |w| w.sign_in.take().is_some()).await?;
+    }
+    Ok(())
+}
+
+/// Stores another sign-in setting beside the one a service has, for a second person to decide.
+///
+/// Nothing of it is in effect: the service keeps its setting and its client secret, so the
+/// accounts that people connected go on and are renewed where they were. Nobody new is signed in
+/// meanwhile, at the old address or the new one. A change that waited already is replaced.
+async fn propose_sign_in(app: &App, op: &Operator, s: &Service, identity: UpstreamIdentity, address: &str, secret: &str) -> Api<Response> {
+    let (bound, sealed) = sealed_for(app, &s.id, address, secret)?;
+    let at = now();
+    // The mark names the setting, who stored it and when: a second change is never taken for the first.
+    let mark = token_hash(&json!([identity, op.label, at]).to_string())[..16].to_string();
+    let change = SignInChange { identity, origin: bound, sealed, by: op.label.clone(), at, mark };
+    let mut replaced = None;
+    let put = |w: &mut Watch| {
+        replaced = w.sign_in_change.replace(change.clone()).map(|c| c.mark);
+        true
+    };
+    app.db.modify_watch(&s.id, put).await?;
+    app.commit().await?;
+    let mut detail = json!({ "identity": change.identity, "identity_before": s.identity, "origin": change.origin, "mark": change.mark,
+        "replaces": replaced });
+    if let Some(same) = same_machine(app, Some(&change.identity), address).await {
+        detail["token_address_same_machine"] = same;
+    }
+    log(app, op, "sign_in.proposed", &s.slug, detail).await?;
+    // Accepted, and not done: nothing of it is in effect.
+    Ok((StatusCode::ACCEPTED, Json(json!({ "ok": true, "waits": true, "sign_in_change": change.shown() }))).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecideSignIn {
+    /// The `sign_in_change.mark` that the decision is about.
+    mark: String,
+    #[serde(default)]
+    note: String,
+}
+
+const NO_SUCH_CHANGE: &str = "There is no such change of the sign-in setting to decide about. Somebody may have decided, or stored another one; load the service again.";
+
+/// A second person puts a waiting change of the sign-in setting in effect.
+///
+/// From then on people sign in where it says. The accounts that were connected under the setting
+/// before end, as with every change of it, and each person connects again.
+async fn approve_sign_in(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<DecideSignIn>) -> Api {
+    need(&op, Role::Reviewer)?;
+    let s = find_service(&app, &id).await?;
+    let Some(c) = app.db.watch(&s.id).await?.sign_in_change.filter(|c| c.mark == b.mark) else {
+        return Err(conflict(NO_SUCH_CHANGE));
+    };
+    if app.config.two_person_review && crate::auth::same_person(&c.by, &op.label) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Two-person review is on, so someone other than the person who stored this change has to approve it. \
+             People type their password at the address it names."
+                .into(),
+        ));
+    }
+    // Read while the setting that the accounts were connected under is still stored.
+    let leaving =
+        if crate::connections::settings(s.identity.as_ref()).is_some() { Some(crate::connections::leaving(&app, &s).await) } else { None };
+    // Whoever stored it stays the one who set the credential: they may not approve a revision that runs with it.
+    let write = crate::db::CredentialWrite {
+        secret: Some((&c.origin, &c.sealed)),
+        auth: &UpstreamAuth::None,
+        identity: Some(&c.identity),
+        by: &c.by,
+        unless_live: false,
+        waiting: Waiting::Is(&c.mark),
+    };
+    if !app.db.change_credential(&s.id, &write).await? {
+        return Err(conflict(NO_SUCH_CHANGE));
+    }
+    forget_moved(&app, &s.id, s.identity.as_ref(), Some(&c.identity)).await?;
+    app.refresh().await?;
+    if let Some(leaving) = leaving {
+        const WHY: &str = "the way this service connects accounts was changed";
+        leaving.end(&app, &op.label, WHY).await;
+        crate::connections::end_all(&app, &s.id, &op.label, WHY).await;
+    }
+    let detail = json!({ "identity": c.identity, "identity_before": s.identity, "origin": c.origin, "mark": c.mark,
+        "stored_by": c.by, "stored_at": c.at, "note": b.note });
+    log(&app, &op, "sign_in.approved", &s.slug, detail).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// A reviewer turns a waiting change of the sign-in setting down. Whoever stored it is an
+/// administrator and so may take it back this way. The service keeps the setting it has, and
+/// people are signed in there again.
+async fn reject_sign_in(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<DecideSignIn>) -> Api {
+    need(&op, Role::Reviewer)?;
+    let s = find_service(&app, &id).await?;
+    let mut gone = None;
+    let drop = |w: &mut Watch| {
+        gone = w.sign_in_change.take_if(|c| c.mark == b.mark);
+        gone.is_some()
+    };
+    app.db.modify_watch(&s.id, drop).await?;
+    let Some(c) = gone else { return Err(conflict(NO_SUCH_CHANGE)) };
+    app.commit().await?;
+    let detail =
+        json!({ "identity": c.identity, "kept": s.identity, "mark": c.mark, "stored_by": c.by, "stored_at": c.at, "note": b.note });
+    log(&app, &op, "sign_in.rejected", &s.slug, detail).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
