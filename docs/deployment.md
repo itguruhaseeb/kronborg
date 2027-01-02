@@ -129,6 +129,7 @@ Useful alerts:
 - `kronborg_pending_revisions > 0` for a day: a change waits for review.
 - `kronborg_approvals_waiting > 0` for longer than an approver should take: calls wait in the [approvals inbox](governance.md#approvals-inbox). A rise in `kronborg_approval_notices_total` with `outcome="failed"` or `outcome="refused"` says that the notices about them do not arrive.
 - `kronborg_pauses > 0` for longer than you expect: an agent or a person is still paused, or all agent traffic is still stopped.
+- `kronborg_audit_retention_passes_total{result="finished"}` not rising for two hours on a replica where a limit on the age of audit records is set: the hourly pass does not come to its end there. Each finished pass also writes the log line "a pass over audit records past their time is finished", with how many records it removed.
 - `kronborg_audit_removals_total{result="refused"} > 0`: an old audit record does not verify, so its chain is [not being shortened](governance.md#how-long-records-are-kept). Run **Verify the chains**.
 - A rise in `kronborg_auth_failures_total`, or in `kronborg_tool_calls_total` with `outcome="denied"` or `outcome="paused"`.
 

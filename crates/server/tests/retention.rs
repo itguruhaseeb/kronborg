@@ -290,6 +290,8 @@ async fn a_part_that_does_not_verify_is_not_removed_and_is_reported() {
     let metrics = g.http.get(format!("{}/metrics", g.url)).bearer_auth(ADMIN).send().await.unwrap().text().await.unwrap();
     assert!(metrics.contains("kronborg_audit_removals_total{result=\"refused\"} 1"), "{metrics}");
     assert!(!metrics.contains("result=\"removed\""), "{metrics}");
+    // The pass came to its end, and says so, although it removed nothing.
+    assert!(metrics.contains("kronborg_audit_retention_passes_total{result=\"finished\"} 1"), "{metrics}");
 
     // A record with a time that makes it look old, among young ones: the time is signed too.
     let h = start().await;
