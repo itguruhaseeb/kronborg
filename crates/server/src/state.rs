@@ -193,6 +193,19 @@ pub fn clashes(server: &Server, services: &ToolNames) -> Vec<Clash> {
     claims.into_iter().filter(|(_, c)| c.len() > 1).map(|(name, c)| Clash { name, tools: c.into_iter().collect() }).collect()
 }
 
+/// The name each tool has on `server`, by its service's id and its own name.
+pub fn names_on(server: &Server, services: &ToolNames) -> BTreeMap<(String, String), String> {
+    let mut out = BTreeMap::new();
+    for m in &server.members {
+        let Some((slug, tools)) = services.get(&m.service_id) else { continue };
+        for t in tools.iter().filter(|t| takes(m, t)) {
+            let name = if server.prefix_names { exposed_name(slug, t) } else { t.clone() };
+            out.insert((m.service_id.clone(), t.clone()), name);
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 pub struct Snapshot {
     pub epoch: i64,

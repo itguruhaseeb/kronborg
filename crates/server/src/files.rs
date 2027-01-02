@@ -206,6 +206,10 @@ pub struct Setup {
     pub agents: BTreeMap<String, AgentFile>,
     pub providers: BTreeMap<String, ProviderFile>,
     pub routes: BTreeMap<String, RouteFile>,
+    /// The rules on arguments, by server. For a gateway: the set in effect.
+    pub rules: BTreeMap<String, RulesFile>,
+    /// For a gateway: the hash of the set of rules that waits for a person's decision, by server. Never in a file.
+    pub rule_waits: BTreeMap<String, String>,
     /// For a gateway: the providers whose stored credential is for another host than the provider
     /// has now, so that nothing is sent with it. Never in a file.
     pub unusable: BTreeSet<String>,
@@ -216,6 +220,16 @@ pub struct Setup {
     /// For a directory: the hash of the tools in each definition that lies beside the files, by
     /// service, computed as the gateway computes it.
     pub definitions: BTreeMap<String, String>,
+}
+
+/// The rules on the arguments of one server's calls. In effect only once a person approved them at the gateway.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesFile {
+    /// The server's slug, which is also the file's name.
+    pub server: String,
+    #[serde(default)]
+    pub rules: Vec<crate::policies::Rule>,
 }
 
 /// What of a service waits for a person's decision.
@@ -427,6 +441,23 @@ impl Gateway {
                 redact,
                 rate_per_minute: server.rate_per_minute,
             };
+            // The set in effect is what the files hold. A set that waits is a person's to decide, and only its hash is kept.
+            let rules = self.get(&format!("/servers/{}/policies", server.slug)).await?;
+            let live: Vec<crate::policies::Rule> = list(&rules["live"]["rules"])
+                .into_iter()
+                .map(|mut r| {
+                    if let Some(o) = r.as_object_mut() {
+                        o.remove("notes");
+                    }
+                    serde_json::from_value(r).context("a rule on arguments this version cannot read")
+                })
+                .collect::<anyhow::Result<_>>()?;
+            if !live.is_empty() {
+                out.rules.insert(server.slug.clone(), RulesFile { server: server.slug.clone(), rules: live });
+            }
+            if let Some(hash) = rules["waiting"]["hash"].as_str() {
+                out.rule_waits.insert(server.slug.clone(), hash.to_string());
+            }
             out.servers.insert(server.slug, file);
         }
         Ok(out)
@@ -464,15 +495,18 @@ impl Setup {
         for (slug, r) in &self.routes {
             out.insert(format!("model-routes/{slug}.yaml"), yaml(r)?);
         }
+        for (slug, r) in &self.rules {
+            out.insert(format!("rules/{slug}.yaml"), yaml(r)?);
+        }
         Ok(out)
     }
 
     /// Writes the setup into a directory, and removes the files there that it no longer has.
-    /// Only `.yaml` files under `services`, `servers`, `agents`, `model-providers` and `model-routes`
-    /// are ever removed.
+    /// Only `.yaml` files under `services`, `servers`, `agents`, `model-providers`, `model-routes` and
+    /// `rules` are ever removed.
     pub fn write(&self, dir: &Path) -> anyhow::Result<Vec<String>> {
         let files = self.files()?;
-        for kind in ["services", "servers", "agents", "model-providers", "model-routes"] {
+        for kind in ["services", "servers", "agents", "model-providers", "model-routes", "rules"] {
             let at = dir.join(kind);
             std::fs::create_dir_all(&at).with_context(|| format!("cannot create {}", at.display()))?;
             for entry in std::fs::read_dir(&at)? {
@@ -531,6 +565,8 @@ impl Setup {
             agents: each(dir, "agents", |a: &AgentFile| &a.slug)?,
             providers: each(dir, "model-providers", |p: &ProviderFile| &p.slug)?,
             routes: each(dir, "model-routes", |r: &RouteFile| &r.slug)?,
+            rules: each(dir, "rules", |r: &RulesFile| &r.server)?,
+            rule_waits: BTreeMap::new(),
             unusable: BTreeSet::new(),
             provider_waits: BTreeSet::new(),
             waits: BTreeMap::new(),
@@ -630,6 +666,14 @@ impl Plan {
             out.push_str(&format!("\n{changes} change{}, {wide} of them let more through.\n", if changes == 1 { "" } else { "s" }));
         }
         out
+    }
+}
+
+fn count(rules: usize) -> String {
+    match rules {
+        0 => "no rule".into(),
+        1 => "1 rule".into(),
+        n => format!("{n} rules"),
     }
 }
 
@@ -1027,6 +1071,66 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         }
     }
 
+    // Rules on arguments. Whatever the files say becomes a set that waits: only a person at the gateway puts one in effect.
+    let none = vec![];
+    for slug in files.rules.keys().chain(gateway.rules.keys().filter(|s| !files.rules.contains_key(*s))) {
+        let object = format!("rules/{slug}");
+        let (wanted, live) = (files.rules.get(slug).map(|f| &f.rules), gateway.rules.get(slug).map_or(&none, |g| &g.rules));
+        let waits = gateway.rule_waits.get(slug);
+        let (in_files, at_gateway) = (files.servers.get(slug), gateway.servers.get(slug));
+        let line =
+            |when, text: String| Line { object: object.clone(), action: "change", field: String::new(), when, widening: false, text };
+        let Some(wanted) = wanted else {
+            // The gateway has rules in effect and the files have none for this server.
+            if in_files.is_none() && at_gateway.is_some() && prune {
+                continue; // The server goes, and its rules with it.
+            }
+            if !prune {
+                out.push(line(
+                    When::Note,
+                    format!("the gateway has {} in effect and the files have no rules for this server. They stay", count(live.len())),
+                ));
+            } else if waits.is_some_and(|w| *w == crate::policies::hash(&[])) {
+                out.push(line(When::Note, "a set without rules already waits for a person at the gateway, so nothing more is sent".into()));
+            } else {
+                let text = format!(
+                    "the gateway has {} in effect and the files have none. A set without rules is proposed; the rules stay in effect until a person approves it",
+                    count(live.len())
+                );
+                out.push(line(When::Waits, text));
+            }
+            continue;
+        };
+        if in_files.is_none() && at_gateway.is_none() {
+            out.push(line(When::Note, "neither the files nor the gateway have a server with this slug. Apply stops at this".into()));
+            continue;
+        }
+        if wanted == live {
+            if waits.is_some() {
+                out.push(line(
+                    When::Note,
+                    "the files have the rules in effect. Another set waits for a person at the gateway, and the files say nothing about it"
+                        .into(),
+                ));
+            }
+            continue;
+        }
+        if waits.is_some_and(|w| *w == crate::policies::hash(wanted)) {
+            out.push(line(When::Note, "these rules already wait for a person at the gateway, so nothing more is sent".into()));
+            continue;
+        }
+        let mut text = format!(
+            "{} in place of {}. They are proposed as a set that waits, and are counted against calls without holding any; {} until a person approves the set at the gateway",
+            count(wanted.len()),
+            count(live.len()),
+            if live.is_empty() { "no rule is in effect".to_string() } else { "the rules there now stay in effect".to_string() }
+        );
+        if waits.is_some() {
+            text.push_str(". The set that waits there now is replaced");
+        }
+        out.push(line(When::Waits, text));
+    }
+
     // What the gateway has and the files do not. Listed, and removed only where that was asked for.
     // Servers go first: a service that a server still offers cannot be removed.
     let (when, what) = if prune { (When::AtOnce, "It is removed") } else { (When::Note, "It stays") };
@@ -1206,6 +1310,19 @@ pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Val
         }
     }
 
+    // Rules are proposed last, and only at a server that takes a proposal: one that exists then and is switched on.
+    let proposals: Vec<&str> = todo.iter().filter_map(|l| l.object.strip_prefix("rules/")).collect();
+    for slug in files.rules.keys() {
+        let enabled = match (files.servers.get(slug), has.servers.get(slug)) {
+            (Some(f), _) => f.enabled,
+            (None, Some(g)) => g.enabled,
+            (None, None) => bail!("rules/{slug}: neither the files nor the gateway have a server `{slug}`"),
+        };
+        if !enabled && proposals.contains(&slug.as_str()) {
+            bail!("rules/{slug}: the server `{slug}` is switched off, and a switched-off server takes no proposal of rules");
+        }
+    }
+
     g.run = Some(run.clone());
     let mut done = vec![];
     use reqwest::Method;
@@ -1378,6 +1495,15 @@ pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Val
         };
         g.send(method, &path, Some(body)).await.with_context(|| format!("{object}, after: {done:?}"))?;
         done.push(format!("{object}: {word}"));
+    }
+    // Never an approval: the set waits at the gateway for a person who may decide on it.
+    for slug in proposals {
+        let object = format!("rules/{slug}");
+        let rules = files.rules.get(slug).map(|f| f.rules.clone()).unwrap_or_default();
+        g.send(Method::PUT, &format!("/servers/{slug}/policies"), Some(json!({ "rules": rules })))
+            .await
+            .with_context(|| format!("{object}, after: {done:?}"))?;
+        done.push(format!("{object}: proposed, waits for a person"));
     }
     for l in todo.iter().filter(|l| l.action == "remove") {
         let path = match l.object.split_once('/') {

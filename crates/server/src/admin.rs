@@ -2258,6 +2258,18 @@ async fn put_server(State(app): State<App>, op: Operator, Path(id): Path<String>
         s.undo_keep_mib = old.undo_keep_mib;
     }
     check_server(&app, &s, Some(&old)).await?;
+    let renamed = crate::policies::renamed(&app.db, &old, &s).await?;
+    if !renamed.is_empty() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "This change gives tools of this server other names, and rules on arguments name them by the names they have now: {}. \
+                 A rule that names no tool holds nothing. Change the set of rules first, so that it no longer names these tools, \
+                 have it approved, and make this change then.",
+                renamed.join(", ")
+            ),
+        ));
+    }
     app.db.put(Table::Servers, &s.id, &s.slug, &s).await?;
     // A server that stops keeping arguments for undo has none the moment it says so.
     if old.keep_for_undo && !s.keep_for_undo {

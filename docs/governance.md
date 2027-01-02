@@ -263,6 +263,10 @@ rules:
 
 **When a tool changes.** A revision that changes or takes away the input of a tool that a rule is about shows the rule on its review page. If the revision goes live and a rule names an argument the tool no longer has, every call of that tool waits for a person until the rules are changed, and the server's page says so beside the rule. A rule about a tool that is no longer on the server holds nothing, which the page says too.
 
+**When tools get other names.** A rule names a tool by its name on the server, and a rule whose tool is called otherwise holds nothing. A change of the server that gives tools other names while they stay, which is what turning the service's name in front of tool names on or off does, is therefore refused while a rule names one of them by the name it has now, in the set in effect or in the one that waits. The refusal lists the rules and the names. Change the set first so that it no longer names these tools (`*` and a condition on `tool` holds under either name), have it approved, and make the change then.
+
+**In files.** With [config as code](config-as-code.md), a server's rules are the file `rules/<server>.yaml`. `kronborg apply` proposes what the file says as a set that waits, and never approves one.
+
 **Cost.** Measured on a 4-core cloud machine, 50 rules add 0.07 ms to a call at the median and 0.2 ms at the 99th of 100 (`cargo test --release -p kronborg --lib fifty_rules -- --nocapture`).
 
 **Limits.** At most 100 rules in a set, and 2,000 bytes in a condition. Rules are per server: there is no rule for all servers or for one agent. A condition sees the arguments and the tool's name, not the caller, the time or earlier calls. The gateway of 0.3 and earlier does not know rules: while replicas of both versions run, a call through an older one is not held by a rule.

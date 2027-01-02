@@ -786,3 +786,73 @@ async fn under_two_person_review_a_providers_new_address_is_applied_as_a_change_
     assert_eq!((lines(&plan), plan.exit_code()), (vec![], 0), "{}", plan.text());
     assert!(!json!(g.audit("limit=1000").await).to_string().contains(env!("CARGO_MANIFEST_DIR")));
 }
+
+/// Rules on arguments are in the files, and the files never put one in effect: apply proposes a set
+/// that waits at the gateway, and only a person there approves it.
+#[tokio::test]
+async fn rules_on_arguments_are_in_the_files_and_apply_proposes_them_and_never_approves() {
+    let g = start().await;
+    let (_, key) = g.ready(json!({ "confirm_by": "inbox", "approval_wait_seconds": 0, "confirm_at": null })).await;
+    let mut at = files::Gateway::new(&g.url, ADMIN);
+    let dir = tempfile::tempdir().unwrap();
+    let written = files::export(&at, dir.path()).await.unwrap();
+    assert!(!written.iter().any(|f| f.starts_with("rules/")), "{written:?}");
+    let policies = async || g.api("GET", "/servers/ops/policies", Value::Null).await.ok();
+    let refund = async || g.call(&key, "shop_refundOrder", json!({ "id": 1003, "body": { "reason": "r" } })).await;
+    let held = |r: &Value| r["structuredContent"]["status"] == "waiting_for_approval";
+    let rules = |p: &Plan| p.lines.iter().filter(|l| l.object.starts_with("rules/")).map(|l| (l.when, l.text.clone())).collect::<Vec<_>>();
+
+    // A changed rules file: the plan says that it waits for a person, and it is no widening.
+    let file = "server: ops\nrules:\n- id: every-refund\n  sentence: A person looks at every refund\n  tools: [shop_refundOrder]\n  when: 'true'\n  effect: ask\n";
+    std::fs::write(dir.path().join("rules/ops.yaml"), file).unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!(lines(&plan), ["change rules/ops  Waits"]);
+    assert!(plan.exit_code() == 2 && plan.text().contains("waits for a person"), "{}", plan.text());
+
+    // Apply leaves a set that waits, by the token's holder, and nothing in effect: the call goes through.
+    let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
+    assert_eq!(did.done, ["rules/ops: proposed, waits for a person"], "{did:?}");
+    let p = policies().await;
+    assert!(p["live"].is_null() && p["waiting"]["rules"][0]["id"] == "every-refund", "{p}");
+    let r = refund().await;
+    assert!(!held(&r) && r["isError"] == json!(false), "{r}");
+    let proposed = g.audit("limit=20").await.into_iter().find(|r| r["action"] == "policy.proposed").expect("the proposal is recorded");
+    assert_eq!(proposed["detail"]["apply"], json!(did.run), "{proposed}");
+    assert!(!g.audit("limit=50").await.iter().any(|r| r["action"] == "policy.approved"));
+
+    // What already waits is said and not sent again.
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert!(plan.exit_code() == 0 && matches!(rules(&plan).as_slice(), [(When::Note, t)] if t.contains("already wait")), "{}", plan.text());
+    let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
+    assert!(did.done.is_empty() && did.refused.is_none(), "{did:?}");
+
+    // A person approves it at the gateway. Then it holds, the plan has nothing to say, and an export gives the rules.
+    g.api("POST", "/servers/ops/policies/approve", json!({ "hash": p["waiting"]["hash"] })).await.ok();
+    assert!(held(&refund().await));
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert!(plan.lines.iter().all(|l| l.when == When::Note) && rules(&plan).is_empty(), "{}", plan.text());
+    let other = tempfile::tempdir().unwrap();
+    files::export(&at, other.path()).await.unwrap();
+    let exported = read(other.path(), "rules/ops.yaml");
+    assert!(exported.contains("server: ops") && exported.contains("id: every-refund") && exported.contains("effect: ask"), "{exported}");
+    assert_eq!(files::plan_for(&at, other.path(), allow()).await.unwrap().exit_code(), 0);
+
+    // Without the file the rules stay. With --prune a set without rules is proposed, and the rules hold until a person approves it.
+    std::fs::remove_file(dir.path().join("rules/ops.yaml")).unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert!(plan.exit_code() == 0 && matches!(rules(&plan).as_slice(), [(When::Note, t)] if t.contains("They stay")), "{}", plan.text());
+    let prune = files::Allow { prune: true, ..allow() };
+    let did = files::apply(&mut at, dir.path(), prune, None).await.unwrap();
+    assert_eq!(did.done, ["rules/ops: proposed, waits for a person"], "{did:?}");
+    let p = policies().await;
+    assert!(p["live"]["rules"][0]["id"] == "every-refund" && p["waiting"]["rules"] == json!([]), "{p}");
+    assert!(held(&refund().await));
+    assert_eq!(files::plan_for(&at, dir.path(), prune).await.unwrap().exit_code(), 0);
+
+    // Rules for a server that nobody has stop the run before its first change.
+    std::fs::write(dir.path().join("rules/nowhere.yaml"), file.replace("server: ops", "server: nowhere")).unwrap();
+    let before = changes(&g).await;
+    let e = files::apply(&mut at, dir.path(), prune, None).await.expect_err("no such server").to_string();
+    assert!(e.contains("rules/nowhere"), "{e}");
+    assert_eq!(changes(&g).await, before);
+}

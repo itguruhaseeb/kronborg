@@ -519,6 +519,31 @@ async fn modify<E>(db: &Db, server_id: &str, mut change: impl FnMut(&mut Stored)
 }
 
 /// Forgets what is stored for a server that is removed.
+/// The rules of a server that name a tool by a name the change of the server would take from it,
+/// while the tool stays under another name. Such a rule would hold nothing from then on, and no
+/// reviewer would have seen that. As `rule (tool)`, for the set in effect and the one that waits.
+pub async fn renamed(db: &Db, before: &Server, after: &Server) -> anyhow::Result<Vec<String>> {
+    let stored = one(db, &before.id).await?;
+    let sets: Vec<&Set> = stored.live.iter().chain(stored.waiting.iter()).collect();
+    if sets.iter().all(|s| s.rules.is_empty()) {
+        return Ok(vec![]);
+    }
+    let services = crate::state::tool_names(db, None).await?;
+    let (was, will) = (crate::state::names_on(before, &services), crate::state::names_on(after, &services));
+    // A name that another tool takes over is still a name the reviewer did not read the rule for.
+    let lost: BTreeSet<&String> =
+        was.iter().filter(|(tool, name)| will.get(*tool).is_some_and(|new| new != *name)).map(|(_, name)| name).collect();
+    let mut out = BTreeSet::new();
+    for set in sets {
+        for r in &set.rules {
+            for t in r.tools.iter().filter(|t| lost.contains(t)) {
+                out.insert(format!("{} ({t})", r.id));
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
 pub async fn forget(db: &Db, server_id: &str) -> anyhow::Result<()> {
     sqlx::query("DELETE FROM policies WHERE server_id = $1").bind(server_id).execute(&db.pool).await?;
     sqlx::query("DELETE FROM policy_shadow WHERE server_id = $1").bind(server_id).execute(&db.pool).await?;

@@ -572,3 +572,48 @@ async fn a_rule_holds_the_preview_form_of_a_call_too() {
     let r = refund(&g, &key, preview).await;
     assert!(waits(&r), "{r}");
 }
+
+/// Names without the service in front are other names, and a rule names a tool by its name. A rule
+/// whose tool is called otherwise would hold nothing, and nobody would have decided that.
+#[tokio::test]
+async fn a_server_change_that_renames_tools_is_refused_while_a_rule_names_them() {
+    let g = start().await;
+    let (_, key) = shop(&g, json!({})).await;
+    in_effect(&g, json!([over_100()])).await;
+    let server = async || g.api("GET", "/servers", Value::Null).await.ok()[0].clone();
+    let plain = async || {
+        let mut s = server().await;
+        s["prefix_names"] = json!(false);
+        g.api("PUT", "/servers/ops", s).await
+    };
+    let over = json!({ "id": 1003, "body": { "reason": "r", "amount": 500 } });
+
+    // The set in effect names the tool: the change is refused with the rule and the name, and nothing changed.
+    let r = plain().await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("refunds-over-100 (shop_refundOrder)"), "{}", r.body);
+    assert!(g.tools(&key).await.contains(&TOOL.to_string()));
+    assert!(waits(&refund(&g, &key, over.clone()).await));
+    // A change that renames nothing is made as before.
+    let mut named = server().await;
+    named["name"] = json!("Operations");
+    g.api("PUT", "/servers/ops", named).await.ok();
+
+    // A set that names no tool by its name is in effect, and the old rule waits: still refused, for the set that waits.
+    let any = json!({ "id": "every-refund", "sentence": SENTENCE, "tools": ["*"], "effect": "ask",
+                      "when": "tool == 'shop_refundOrder' || tool == 'refundOrder'" });
+    in_effect(&g, json!([any])).await;
+    let waiting = propose(&g, json!([over_100()])).await;
+    let r = plain().await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap().contains("refunds-over-100 (shop_refundOrder)"), "{}", r.body);
+
+    // After the set was changed the change works, and the rule that names no tool holds the renamed one.
+    g.api("POST", "/servers/ops/policies/reject", json!({ "hash": waiting })).await.ok();
+    plain().await.ok();
+    let tools = g.tools(&key).await;
+    assert!(tools.contains(&"refundOrder".to_string()) && !tools.contains(&TOOL.to_string()), "{tools:?}");
+    let before = received(&g);
+    let r = g.call(&key, "refundOrder", over).await;
+    assert!(waits(&r) && received(&g) == before, "{r}");
+}
