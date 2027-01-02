@@ -222,10 +222,10 @@ pub struct Watch {
     /// other sign-in addresses than the ones the service is set to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignInMoved>,
-    /// A change of where people sign in that one person stored on a service with a live revision,
-    /// while it waits for another person. Nothing of it is in effect.
+    /// Another way for the service's calls to reach its API that one person stored on a service
+    /// with a live revision, while it waits for another person. Nothing of it is in effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sign_in_change: Option<SignInChange>,
+    pub credential_change: Option<CredentialWaits>,
     /// For an upstream MCP server where people sign in: an account that somebody signed in to as
     /// the reading account and has not confirmed yet. Nothing is read with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,7 +269,7 @@ pub struct SignInMoved {
 /// two-person review a second person looks at it first. Until then the service keeps the setting
 /// and the secret it has.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SignInChange {
+pub struct CredentialWaits {
     /// How one shared credential would be sent. `none` beside a setting for each caller's own
     /// identity, and where calls would go out without a credential.
     #[serde(default)]
@@ -294,7 +294,7 @@ pub struct SignInChange {
     pub against: String,
 }
 
-impl SignInChange {
+impl CredentialWaits {
     /// What the API shows of it: everything but the secret.
     pub fn shown(&self) -> serde_json::Value {
         let mut v = serde_json::json!({ "auth": self.auth, "origin": self.origin, "by": self.by, "at": self.at, "mark": self.mark });

@@ -282,10 +282,12 @@ impl Gateway {
                 (None, Some(id)) => text(&self.get(&format!("/revisions/{id}")).await?["base_url"]),
                 (None, None) => String::new(),
             };
-            if !pending.is_null() || !s["sign_in_change"].is_null() {
+            if !pending.is_null() || !s["credential_change"].is_null() {
                 let catalog = pending["catalog"].as_str().map(String::from);
-                out.waits
-                    .insert(slug.clone(), Waits { revision: pending["number"].as_u64(), catalog, sign_in: !s["sign_in_change"].is_null() });
+                out.waits.insert(
+                    slug.clone(),
+                    Waits { revision: pending["number"].as_u64(), catalog, sign_in: !s["credential_change"].is_null() },
+                );
             }
             // The hash of the reviewed tools is on the revision, not in the list.
             let reviewed = match live["id"].as_str() {

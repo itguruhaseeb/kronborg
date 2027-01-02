@@ -218,7 +218,7 @@ export interface Service {
    * credential or none, another host, or another setting for each caller's own identity. Nothing of it is in effect until a
    * second person approved it.
    */
-  sign_in_change?: {
+  credential_change?: {
     /** How one shared credential would be sent. `none` beside `identity`, and where calls would go out without a credential. */
     auth: Auth;
     /** The setting for each caller's own identity as it would be. Absent for one shared credential, and for none. */
