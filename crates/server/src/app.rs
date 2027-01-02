@@ -116,6 +116,7 @@ pub fn router(app: App) -> Router {
     let for_browsers = Router::new()
         .route("/mcp/{slug}", axum::routing::post(mcp::handle).fallback(mcp::method_not_allowed).layer(DefaultBodyLimit::max(limit)))
         .route("/.well-known/oauth-protected-resource/mcp/{slug}", get(mcp::protected_resource).fallback(mcp::method_not_allowed))
+        .route("/.well-known/oauth-protected-resource", get(mcp::protected_resource_of_gateway).fallback(mcp::method_not_allowed))
         .layer(axum::middleware::from_fn_with_state(app.clone(), mcp::cors));
     // Model routes read their body themselves, up to a limit of their own, and answer in the provider's error format.
     let models = Router::new()
