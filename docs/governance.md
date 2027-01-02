@@ -340,7 +340,7 @@ Unless you say otherwise the gateway keeps every record, and the table grows. Wi
 - **What holds it back.** Some records are still read. Removal stops before the records of a call that an approver can still [take back](#undo), of a request that still waits in the [inbox](#approvals-inbox), and of the issue of an agent's key from before 0.2, which does not itself say who issued it: two-person review reads that from the log. Once the undo's time is over, the request is decided or the key is replaced, they go with the rest.
 - **What goes with the records.** [Runs](#runs), who approved a call and what was undone are read from the log. A run older than the limit is gone from the console too.
 - **If you need them longer.** Nothing is exported before it is removed. The process log carries every record, so keep that log for as long as you need the records. How long that is for you is not something this document can say.
-- **What it does not change.** Someone who can write to the database can still cut off the end of the newest chains: what a replica wrote after the last start of another one. And every replica has to run a version that knows checkpoints. An earlier one reports the removed records as missing.
+- **What it does not change.** Someone who can write to the database can still cut off the end of the newest chains: what a replica wrote after the last start of another one. And every replica has to run a version that knows checkpoints. An earlier one reports the removed records as missing or gone.
 
 ## The Overview
 
