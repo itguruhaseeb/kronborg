@@ -927,12 +927,19 @@ async fn the_token_address_comes_from_the_issuer_where_none_is_set() {
 
     // The issuer later publishes the API's own address. A replica that reads that sends no caller's token there.
     idp.published.lock().unwrap()["token_endpoint"] = format!("{base}/token").into();
-    let (_app, second) = g.second(&["--oidc-issuers", &idp.url]).await;
+    let (two, second) = g.second(&["--oidc-issuers", &idp.url]).await;
     let bob = person(&idp, &g, "bob", json!({}));
     let r = g.rpc_to(&second, &bob, "tools/call", json!({ "name": "who_whoami", "arguments": {} })).await.ok()["result"].clone();
     assert_eq!(r["isError"], true, "{r}");
     assert!(text(&r).contains("its token address is the address of its own API"), "{r}");
-    assert_eq!(g.audit("kind=call").await[0]["outcome"], "misconfigured");
+    // The replica that took the call writes its record a moment after it answers.
+    flush(&two).await;
+    let last = g.audit("kind=call").await[0].clone();
+    assert_eq!(
+        (last["outcome"].as_str(), last["actor"].as_str().map(|a| a.ends_with("bob"))),
+        (Some("misconfigured"), Some(true)),
+        "{last}"
+    );
     assert_eq!(seen.exchanges.lock().unwrap().len(), 1, "a caller's token was sent to the API's own address");
     assert_eq!(seen.api.lock().unwrap().len(), 1);
 
@@ -951,13 +958,15 @@ async fn the_token_address_comes_from_the_issuer_where_none_is_set() {
     // Later still the issuer publishes an address that is not encrypted, outside the opened networks.
     // The rules of the setting are asked again when a call is made, so no caller's token is sent there.
     idp.published.lock().unwrap()["token_endpoint"] = "http://203.0.113.9:9/token".into();
-    let (_app, fourth) = g.second(&["--oidc-issuers", &idp.url]).await;
+    let (four, fourth) = g.second(&["--oidc-issuers", &idp.url]).await;
     let asked = std::time::Instant::now();
     let r = g.rpc_to(&fourth, &bob, "tools/call", json!({ "name": "who_whoami", "arguments": {} })).await.ok()["result"].clone();
     assert_eq!(r["isError"], true, "{r}");
     assert!(text(&r).contains("its token address cannot be used"), "{r}");
     assert!(asked.elapsed() < std::time::Duration::from_secs(5), "the address was tried before it was refused");
-    assert_eq!(g.audit("kind=call").await[0]["outcome"], "misconfigured");
+    flush(&four).await;
+    let calls = g.audit("kind=call").await;
+    assert_eq!((calls[0]["outcome"].as_str(), calls[1]["outcome"].as_str()), (Some("misconfigured"), Some("misconfigured")), "{calls:?}");
     assert_eq!(seen.exchanges.lock().unwrap().len(), 1);
     assert_eq!(seen.api.lock().unwrap().len(), 1);
 }
