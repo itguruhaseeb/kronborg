@@ -117,6 +117,26 @@ pub async fn protected_resource(State(app): State<App>, Path(slug): Path<String>
     respond(StatusCode::OK, body)
 }
 
+/// The same for the gateway as a whole, at the address without a path. A client that is given no
+/// pointer and finds nothing at the address with the endpoint's path looks here last. The resource
+/// it names is the gateway's public address, which every MCP endpoint takes as a token's audience,
+/// so a token obtained for it works at each of them. It names no endpoint, because there can be several.
+pub async fn protected_resource_of_gateway(State(app): State<App>) -> Response {
+    let issuers: Vec<&str> = app.config.issuers().collect();
+    if issuers.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut body = json!({
+        "resource": app.config.public_url(),
+        "authorization_servers": issuers,
+        "bearer_methods_supported": ["header"],
+    });
+    if !app.config.oidc_scope.is_empty() {
+        body["scopes_supported"] = json!([app.config.oidc_scope]);
+    }
+    respond(StatusCode::OK, body)
+}
+
 pub async fn method_not_allowed() -> Response {
     (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
 }
