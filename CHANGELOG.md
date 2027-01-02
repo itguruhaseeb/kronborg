@@ -2,8 +2,15 @@
 
 This project follows [semantic versioning](https://semver.org). Before 1.0, a minor version can contain breaking changes, which are listed here.
 
-## Unreleased
+## 0.2.2, 2027-01-02
 
+Fixes to 0.2.1, two of them in masking. Nothing is new. We recommend it to everyone who runs 0.2.1.
+
+Upgrading from 0.2.1 needs nothing to be run, and no table is new or changed. While replicas of both versions serve, a result is masked by the rule of the replica that answers.
+
+What 0.2.1 had not shown still holds, and is listed under 0.2.1 below.
+
+- Changed: the rule for payment card numbers in text reads a stretch of digits group by group, where it read the stretch from its beginning only. Whatever 0.2.1 masked is masked by 0.2.2. More about this is added to this file on `main` once the version is out.
 - Fixed: when an upstream MCP server stopped taking the gateway's credential, for instance because a stored token ran out, the agent was told "The upstream MCP server returned an error: unknown error". It is now told that the server answered 401 and no longer accepts the credential that the gateway holds, that an operator has to store a new one, and that calling again will not help until then. The record of such a call has the outcome `misconfigured`. A 403 without words of the server's own says that the gateway's account there is not allowed to do this, and an error that names no reason says which HTTP status came with it.
 - Fixed: digits inside a UUID were read as a payment card number where they happened to pass a card number's check digit, which about one UUID in ten thousand does. A result that named such an identifier, a user's id for instance, came back with its first three groups masked as `[redacted:financial]`. A UUID is now left as it is by the card number rule. The same digits anywhere else are masked as before.
 - Fixed: a line of a table that is switched off, revoked or expired was dimmed as a whole, which took its small text, its links and its marks below the contrast text needs, in light and in dark (2.6 to 1 where 4.5 is needed). It now steps back by its colour and stays readable.

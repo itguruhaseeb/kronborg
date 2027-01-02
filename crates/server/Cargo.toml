@@ -13,7 +13,7 @@ name = "kronborg"
 path = "src/main.rs"
 
 [dependencies]
-kronborg-compiler = { path = "../compiler", version = "0.2.1" }
+kronborg-compiler = { path = "../compiler", version = "0.2.2" }
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true

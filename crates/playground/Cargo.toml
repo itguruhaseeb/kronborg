@@ -13,6 +13,6 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-kronborg-compiler = { path = "../compiler", version = "0.2.1" }
+kronborg-compiler = { path = "../compiler", version = "0.2.2" }
 regex.workspace = true
 serde_json.workspace = true
