@@ -43,6 +43,10 @@ pub async fn pass(app: &App, now: i64) {
     match done.await {
         Ok(None) => {}
         Ok(Some((removed, before))) => {
+            // Said also when nothing was old enough to go: that a limit is set and that nothing is
+            // removed look the same from outside until a pass says it ran.
+            app.metrics.audit_retention_passes.with_label_values(&["finished"]).inc();
+            tracing::info!(removed = removed.records, left_whole = removed.refused.len(), before = %before, "a pass over audit records past their time is finished");
             if removed.records > 0 {
                 app.metrics.audit_removals.with_label_values(&["removed"]).inc_by(removed.records as u64);
                 tracing::info!(records = removed.records, before = %before, "audit records past their time were removed");
@@ -52,6 +56,9 @@ pub async fn pass(app: &App, now: i64) {
                 tracing::error!(chain = %chain, problem = %why, "the oldest part of an audit chain does not verify, so nothing of it was removed");
             }
         }
-        Err(e) => tracing::warn!(error = %e, "could not remove audit records past their time"),
+        Err(e) => {
+            app.metrics.audit_retention_passes.with_label_values(&["failed"]).inc();
+            tracing::warn!(error = %e, "could not remove audit records past their time");
+        }
     }
 }
