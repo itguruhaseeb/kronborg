@@ -515,3 +515,196 @@ async fn a_definition_beside_the_files_is_the_source_and_a_change_of_it_becomes_
     let e = files::plan_for(&at, dir.path(), allow()).await.expect_err("no definition").to_string();
     assert!(e.contains("books.definition") && e.contains("cannot be used"), "{e}");
 }
+
+/// A gateway with an agent, a model provider with a credential, a route and a budget.
+async fn with_models(g: &common::Gateway) -> String {
+    let (agent, _) = g.consumer("bot").await;
+    let provider = json!({ "slug": "oa", "name": "Models here", "format": "openai", "base_url": format!("http://{}/v1", common::NOWHERE),
+        "models": ["small", "large"], "prices": { "small": { "input": 0.5, "output": 1.5 } }, "secret": "sk-a-credential-that-stays-here" });
+    g.api("POST", "/model-providers", provider).await.ok();
+    let route = json!({ "slug": "llm", "name": "Models", "providers": ["oa"],
+        "access": [{ "subject": format!("agent:{agent}"), "models": ["small"] }] });
+    g.api("POST", "/model-routes", route).await.ok();
+    g.api("PUT", "/agents/bot/budget", json!({ "daily_tokens": 100_000, "daily_cost": 2.5 })).await.ok();
+    agent
+}
+
+#[tokio::test]
+async fn model_providers_routes_and_budgets_are_in_the_files_and_a_wider_one_is_marked() {
+    let g = start().await;
+    let agent = with_models(&g).await;
+    let mut at = files::Gateway::new(&g.url, ADMIN);
+    let dir = tempfile::tempdir().unwrap();
+    let written = files::export(&at, dir.path()).await.unwrap();
+    assert_eq!(written, ["agents/bot.yaml", "model-providers/oa.yaml", "model-routes/llm.yaml"]);
+    let all: String = written.iter().map(|f| read(dir.path(), f)).collect();
+    // The credential is a reference, and the route names its provider and its agent by slug.
+    assert!(!all.contains("sk-a-credential") && !all.contains(&agent) && !all.contains("mpr_"), "{all}");
+    for part in ["secret: env:OA_SECRET", "subject: agent:bot", "- oa", "daily_tokens: 100000", "daily_cost: 2.5", "input: 0.5"] {
+        assert!(all.contains(part), "no `{part}` in:\n{all}");
+    }
+    assert_eq!(Setup::read(dir.path()).unwrap(), at.setup().await.unwrap());
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!((lines(&plan), plan.exit_code()), (vec![], 0), "{}", plan.text());
+    // The credential's line says that it is not read, and why.
+    assert!(plan.text().contains("env:OA_SECRET is not read and nothing is sent"), "{}", plan.text());
+
+    // Less is not marked: a lower budget, a model taken away, a subject with fewer models.
+    edit(dir.path(), "agents/bot.yaml", "daily_tokens: 100000", "daily_tokens: 500");
+    edit(dir.path(), "model-providers/oa.yaml", "- large\n", "");
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!(
+        (lines(&plan), plan.exit_code()),
+        (vec!["change agents/bot model_budget.daily_tokens AtOnce".to_string(), "change model-providers/oa models AtOnce".to_string()], 2),
+        "{}",
+        plan.text()
+    );
+    // More is: a higher budget or none, a model more, a subject more, more models for a subject, a route turned on.
+    edit(dir.path(), "agents/bot.yaml", "daily_tokens: 500", "daily_tokens: 0");
+    edit(dir.path(), "agents/bot.yaml", "daily_cost: 2.5", "daily_cost: 3");
+    edit(dir.path(), "model-providers/oa.yaml", "- small\n", "- small\n- huge\n");
+    edit(dir.path(), "model-routes/llm.yaml", "  models:\n  - small\n", "- subject: authenticated\n  models:\n  - small\n");
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!(
+        lines(&plan),
+        [
+            "change agents/bot model_budget.daily_tokens WIDENS AtOnce",
+            "change agents/bot model_budget.daily_cost WIDENS AtOnce",
+            "change model-providers/oa models WIDENS AtOnce",
+            "change model-routes/llm access WIDENS AtOnce",
+            "change model-routes/llm access WIDENS AtOnce",
+        ],
+        "{}",
+        plan.text()
+    );
+    assert_eq!(plan.exit_code(), 3);
+    assert!(plan.text().contains("these models may be used from now on: huge"), "{}", plan.text());
+    // A route that is turned on is a way in again; one that is turned off is not.
+    g.api(
+        "PUT",
+        "/model-routes/llm",
+        json!({ "slug": "llm", "name": "Models", "enabled": false, "providers": ["oa"],
+        "access": [{ "subject": format!("agent:{agent}"), "models": ["small"] }] }),
+    )
+    .await
+    .ok();
+    let on = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert!(lines(&on).contains(&"change model-routes/llm enabled WIDENS AtOnce".to_string()), "{}", on.text());
+    edit(dir.path(), "model-routes/llm.yaml", "enabled: true", "enabled: false");
+    g.api(
+        "PUT",
+        "/model-routes/llm",
+        json!({ "slug": "llm", "name": "Models", "enabled": true, "providers": ["oa"],
+        "access": [{ "subject": format!("agent:{agent}"), "models": ["small"] }] }),
+    )
+    .await
+    .ok();
+    let off = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert!(lines(&off).contains(&"change model-routes/llm enabled AtOnce".to_string()), "{}", off.text());
+    edit(dir.path(), "model-routes/llm.yaml", "enabled: false", "enabled: true");
+
+    // Apply refuses them without the flag and names them, and nothing is changed.
+    let before = at.setup().await.unwrap();
+    let did = files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
+    let why = did.refused.expect("refused");
+    assert!(why.contains("--allow-widening") && why.contains("model-routes/llm access") && why.contains("agents/bot"), "{why}");
+    assert_eq!(at.setup().await.unwrap(), before);
+    // With it they are made, each with a record that names the run, and the credential is not touched.
+    let stored = g.api("GET", "/model-providers/oa", Value::Null).await.ok()["credential"]["at"].clone();
+    let did = files::apply(&mut at, dir.path(), files::Allow { widening: true, ..allow() }, None).await.unwrap();
+    assert_eq!(did.refused, None);
+    let run = did.run.clone();
+    let mine: Vec<String> = changes(&g).await.into_iter().filter(|c| c.ends_with(&run)).collect();
+    let mut kinds: Vec<&str> = mine.iter().map(|c| c.split(' ').next().unwrap()).collect();
+    kinds.sort();
+    assert_eq!(kinds, ["agent.budget", "model_provider.update", "model_route.update"], "{mine:?}");
+    let provider = g.api("GET", "/model-providers/oa", Value::Null).await.ok();
+    assert_eq!((&provider["credential"]["at"], &provider["models"]), (&stored, &json!(["small", "huge"])));
+    let route = g.api("GET", "/model-routes/llm", Value::Null).await.ok();
+    assert_eq!(
+        route["access"],
+        json!([{ "subject": format!("agent:{agent}"), "models": [] }, { "subject": "authenticated", "models": ["small"] }])
+    );
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!((lines(&plan), plan.exit_code()), (vec![], 0), "{}", plan.text());
+}
+
+#[tokio::test]
+async fn models_go_to_an_empty_gateway_with_a_credential_read_where_the_command_runs() {
+    let (a, b) = (start().await, start().await);
+    with_models(&a).await;
+    let dir = tempfile::tempdir().unwrap();
+    files::export(&files::Gateway::new(&a.url, ADMIN), dir.path()).await.unwrap();
+
+    // A credential that is named and not there stops the run before the first change.
+    let mut at = files::Gateway::new(&b.url, ADMIN);
+    let e = files::apply(&mut at, dir.path(), files::Allow { widening: true, ..allow() }, None).await.expect_err("no variable");
+    assert!(format!("{e:#}").contains("OA_SECRET"), "{e:#}");
+    assert_eq!(changes(&b).await, Vec::<String>::new());
+
+    edit(dir.path(), "model-providers/oa.yaml", "env:OA_SECRET", "env:CARGO_MANIFEST_DIR");
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!(
+        lines(&plan),
+        ["add agents/bot  AtOnce", "add model-providers/oa  AtOnce", "add model-routes/llm  WIDENS AtOnce"],
+        "{}",
+        plan.text()
+    );
+    assert!(plan.text().contains("Its credential is read from env:CARGO_MANIFEST_DIR and stored"), "{}", plan.text());
+    let did = files::apply(&mut at, dir.path(), files::Allow { widening: true, ..allow() }, None).await.unwrap();
+    assert_eq!(did.refused, None);
+
+    // The second gateway has all of it under its own ids, with the credential stored and the budget set.
+    let provider = b.api("GET", "/model-providers/oa", Value::Null).await.ok();
+    assert_eq!((&provider["credential"]["stored"], &provider["credential"]["usable"]), (&json!(true), &json!(true)));
+    let agent = b.api("GET", "/agents", Value::Null).await.ok()[0]["id"].clone();
+    let route = b.api("GET", "/model-routes/llm", Value::Null).await.ok();
+    assert_eq!(
+        (&route["providers"][0], &route["access"][0]["subject"]),
+        (&provider["id"], &json!(format!("agent:{}", agent.as_str().unwrap())))
+    );
+    assert_eq!(b.api("GET", "/agents/bot/budget", Value::Null).await.ok()["budget"], json!({ "daily_tokens": 100_000, "daily_cost": 2.5 }));
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!((lines(&plan), plan.exit_code()), (vec![], 0), "{}", plan.text());
+    // No value of the credential is in what the run said or in a record.
+    let secret = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let records = serde_json::to_string(&b.audit("limit=1000").await).unwrap();
+    assert!(!records.contains(&secret) && !format!("{did:?}").contains(&secret));
+
+    // Another host: the stored credential is for the old one, so the plan says that it is sent again, and it is.
+    edit(dir.path(), "model-providers/oa.yaml", "127.0.0.1:1/v1", "localhost:1/v1");
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!(lines(&plan), ["change model-providers/oa base_url AtOnce", "change model-providers/oa secret AtOnce"], "{}", plan.text());
+    assert!(plan.text().contains("is not sent to the new one") && plan.text().contains("stored again for the host"), "{}", plan.text());
+    files::apply(&mut at, dir.path(), allow(), None).await.unwrap();
+    let provider = b.api("GET", "/model-providers/oa", Value::Null).await.ok();
+    assert_eq!((&provider["credential"]["usable"], &provider["credential"]["host"]), (&json!(true), &json!("http://localhost:1")));
+
+    // What the files no longer have goes only when told twice, the route before the provider it uses.
+    std::fs::remove_file(dir.path().join("model-routes/llm.yaml")).unwrap();
+    std::fs::remove_file(dir.path().join("model-providers/oa.yaml")).unwrap();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!(lines(&plan), ["remove model-routes/llm  Note", "remove model-providers/oa  Note"]);
+    let did = files::apply(&mut at, dir.path(), files::Allow { prune: true, ..allow() }, None).await.unwrap();
+    assert!(did.refused.expect("refused").contains("--allow-remove"));
+    let did = files::apply(&mut at, dir.path(), files::Allow { prune: true, remove: true, ..allow() }, None).await.unwrap();
+    assert_eq!(did.refused, None);
+    assert_eq!(b.api("GET", "/model-providers", Value::Null).await.ok(), json!([]));
+    assert_eq!(b.api("GET", "/model-routes", Value::Null).await.ok(), json!([]));
+}
+
+#[tokio::test]
+async fn a_token_without_the_admin_role_is_told_by_the_plan_and_refused_by_the_gateway() {
+    let g = start().await;
+    with_models(&g).await;
+    let dir = tempfile::tempdir().unwrap();
+    files::export(&files::Gateway::new(&g.url, ADMIN), dir.path()).await.unwrap();
+    edit(dir.path(), "model-providers/oa.yaml", "- small\n", "- small\n- huge\n");
+    let reviewer = g.operator("rita", &["reviewer"]).await;
+    let mut at = files::Gateway::new(&g.url, &reviewer);
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert!(plan.text().contains("needs the admin role, which this token does not have"), "{}", plan.text());
+    let e = files::apply(&mut at, dir.path(), files::Allow { widening: true, ..allow() }, None).await.expect_err("refused");
+    assert!(format!("{e:#}").contains("403"), "{e:#}");
+    assert_eq!(g.api("GET", "/model-providers/oa", Value::Null).await.ok()["models"], json!(["small", "large"]));
+}

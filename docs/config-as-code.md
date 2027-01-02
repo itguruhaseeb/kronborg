@@ -22,14 +22,16 @@ setup/
   services/shop.yaml          # name, owner, where its definition comes from, where calls go, how they sign in
   services/books.definition   # a definition that was uploaded, kept beside its file (see below)
   servers/ops.yaml            # its services, who may call and up to which risk, confirmation, undo, limits
-  agents/support-copilot.yaml # name, owner, purpose, daily limit
+  agents/support-copilot.yaml # name, owner, purpose, daily limit of calls, a day's budget for models
+  model-providers/openai.yaml # name, kind, address, the models that may be used, their prices
+  model-routes/chat.yaml      # its providers in the order they are tried, who may use which models
 ```
 
-A server names its services by slug, and a rule names an agent as `agent:<slug>`: an id of one gateway means nothing at another.
+A server names its services by slug, a model route its providers, and a rule names an agent as `agent:<slug>`: an id of one gateway means nothing at another.
 
 Never in a file, and never written by export:
 
-- **The value of a secret.** A service's file names where its secret is read from when the files are applied, as `secret: env:SHOP_API_KEY`. Export proposes a name; change it to the variable your pipeline sets.
+- **The value of a secret.** A service's file names where its secret is read from when the files are applied, as `secret: env:SHOP_API_KEY`. A model provider's file names its credential the same way. Export proposes a name; change it to the variable your pipeline sets.
 - **An agent's keys and operators' tokens.** An agent that apply adds has no key until somebody issues one.
 - **Approvals, and what a reviewer decided about a revision:** the risk they set for a tool, what they accepted, what they declared for a vendor's tool. These are decisions of people at one gateway.
 - **Stops and pauses, people's connections, sessions, names kept for display, and the audit log.**
@@ -55,10 +57,10 @@ Where a service's definition is read from an address, the file names the address
 ```
 
 - **When.** `at once` is in effect when apply has run. `waits for a person` is not: a definition, another address for the calls, and under two-person review another way for callers to be seen by the API become something a person has to approve. `note` changes nothing and is there to be read.
-- **`WIDENS`** marks a change that lets more through than before: a rule for one more subject, a higher risk or more tools in a rule, a rule that skips confirmation, confirmation from a higher risk on, or no longer by an approver alone, a higher or lifted rate limit or daily limit, fewer kinds of data masked, a server turned on, a service added to a server or more of its tools offered, an agent enabled again, quarantine on drift turned off.
-- **Secrets.** For each secret the files name, the plan says whether this run sends it: when the service is added, when how its calls sign in changes, or with `--set-secrets`. The gateway does not know where its secret came from, so a new value under the same name is sent only with `--set-secrets`. No value is ever printed or compared.
+- **`WIDENS`** marks a change that lets more through than before: a rule for one more subject, a higher risk or more tools in a rule, a rule that skips confirmation, confirmation from a higher risk on, or no longer by an approver alone, a higher or lifted rate limit or daily limit, fewer kinds of data masked, a server turned on, a service added to a server or more of its tools offered, an agent enabled again, quarantine on drift turned off. For models: one more model at a provider, one more provider in a route, one more subject in a route or more models for one, a route turned on, a higher or lifted budget.
+- **Secrets.** For each secret the files name, the plan says whether this run sends it: when the service is added, when how its calls sign in changes, or with `--set-secrets`. The gateway does not know where its secret came from, so a new value under the same name is sent only with `--set-secrets`. A model provider's credential is sent when the provider is added or when its address moves to another host, because the gateway keeps a credential for the host it was stored for and sends it nowhere else. No value is ever printed or compared.
 - **What already waits** is said and not sent a second time: while a revision of a service waits for a reviewer, plan notes it and apply sends no other.
-- **Your token.** Where two-person review is on and the token is not an administrator's, the plan says that the gateway will refuse a change of how a live service's calls sign in.
+- **Your token.** Where two-person review is on and the token is not an administrator's, the plan says that the gateway will refuse a change of how a live service's calls sign in. Model providers and routes are an administrator's to change, with or without two-person review, and the plan says so to any other token.
 
 For a pipeline: `--json` prints the plan as JSON, and the exit code is 0 when there is nothing to do, 2 for changes, 3 when one of them lets more through, and 1 on an error. A file that cannot be read whole, with a key this version does not know or a value that does not exist, is an error that names the file; nothing is guessed.
 
@@ -86,7 +88,8 @@ A change that lets more through then needs a person to add `--allow-widening` to
 
 ## Limits
 
-- Model providers, model routes and rate limits are not in the files yet.
+- Another address for a model provider is in effect at once and is not marked, as when it is changed by hand: prompts go there from then on. Read such a line before you apply.
+- Model providers and routes were applied to a gateway in tests. No prompt was sent to a real provider through a route made this way.
 - Plan compares what the files can hold. What a reviewer decided about a revision at one gateway is not carried to another: a service applied to a second gateway waits there for its own review.
 - A setting for callers' own identity (`identity`) is written and sent as the API takes it. It has been run with an API key in a header only.
 - Two runs at the same time are not kept apart by the gateway. A saved plan protects one run against a change made before it starts, not against one made while it runs.

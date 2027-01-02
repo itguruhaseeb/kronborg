@@ -2,11 +2,13 @@
 //! would change. Both are clients of the gateway's own API with an operator token, and neither
 //! changes anything.
 //!
-//! What is in a file is what a person configures: services, servers and agents, named by slug.
+//! What is in a file is what a person configures: services, servers, agents, model providers and
+//! model routes, named by slug.
 //! What is never in a file: a secret's value, an agent's key, an operator's token, an approval, a
 //! reviewer's decisions about a revision, a stop, a person's connection, a session, a name, a record.
 
 use crate::domain::{ConfirmBy, Mode, ServiceKind, ServiceSettings, UpstreamAuth};
+use crate::models::{Format, Price};
 use anyhow::{Context, bail};
 use kronborg_compiler::Risk;
 use serde::{Deserialize, Serialize};
@@ -120,6 +122,76 @@ pub struct AgentFile {
     /// Calls per UTC day across all servers. 0 is unlimited.
     #[serde(default)]
     pub daily_quota: u64,
+    /// What the agent may use of models in a UTC day, across all routes.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub model_budget: BudgetFile,
+}
+
+/// A day's budget for models. 0 is no limit of that kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetFile {
+    /// Input and output tokens.
+    #[serde(default)]
+    pub daily_tokens: u64,
+    /// US dollars, by the prices the providers' files give.
+    #[serde(default)]
+    pub daily_cost: f64,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A model provider as a file holds it. Its credential is a reference, never a value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderFile {
+    pub slug: String,
+    pub name: String,
+    pub format: Format,
+    pub base_url: String,
+    /// The models that may be used through the gateway, by their exact names.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// US dollars for a million tokens, by model.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prices: BTreeMap<String, Price>,
+    #[serde(default = "yes")]
+    pub usage_in_stream: bool,
+    /// Where the credential is read from where the command runs, such as `env:OPENAI_API_KEY`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub secret: String,
+}
+
+/// Who may use which models of a route. An agent is named `agent:<slug>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRuleFile {
+    pub subject: String,
+    /// Patterns over model names. Empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+}
+
+/// A model route as a file holds it. Its providers are named by slug, in the order they are tried.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteFile {
+    pub slug: String,
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub access: Vec<ModelRuleFile>,
+    #[serde(default = "default_output")]
+    pub default_max_output: u64,
+}
+
+fn default_output() -> u64 {
+    4096
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -132,6 +204,11 @@ pub struct Setup {
     pub services: BTreeMap<String, ServiceFile>,
     pub servers: BTreeMap<String, ServerFile>,
     pub agents: BTreeMap<String, AgentFile>,
+    pub providers: BTreeMap<String, ProviderFile>,
+    pub routes: BTreeMap<String, RouteFile>,
+    /// For a gateway: the providers whose stored credential is for another host than the provider
+    /// has now, so that nothing is sent with it. Never in a file.
+    pub unusable: BTreeSet<String>,
     /// What already waits for a person at a gateway, by service. Never in a file.
     pub waits: BTreeMap<String, Waits>,
     /// For a directory: the hash of the tools in each definition that lies beside the files, by
@@ -238,9 +315,67 @@ impl Gateway {
                 purpose: text(&a["purpose"]),
                 disabled: a["disabled"].as_bool().unwrap_or(false),
                 daily_quota: a["daily_quota"].as_u64().unwrap_or(0),
+                model_budget: BudgetFile::default(),
                 slug: slug.clone(),
             };
             out.agents.insert(slug, file);
+        }
+        let (providers, routes, budgets) =
+            (self.get("/model-providers").await?, self.get("/model-routes").await?, self.get("/model-budgets").await?);
+        for a in list(&budgets["agents"]) {
+            if let Some(file) = out.agents.get_mut(a["slug"].as_str().unwrap_or_default()) {
+                let b = &a["budget"];
+                file.model_budget = BudgetFile {
+                    daily_tokens: b["daily_tokens"].as_u64().unwrap_or(0),
+                    daily_cost: b["daily_cost"].as_f64().unwrap_or(0.0),
+                };
+            }
+        }
+        let mut provider_slug = BTreeMap::new();
+        for p in list(&providers) {
+            let slug = text(&p["slug"]);
+            provider_slug.insert(text(&p["id"]), slug.clone());
+            if p["credential"]["stored"] == true && p["credential"]["usable"] == false {
+                out.unusable.insert(slug.clone());
+            }
+            let file = ProviderFile {
+                name: text(&p["name"]),
+                format: serde_json::from_value(p["format"].clone()).context("a model provider this version cannot read")?,
+                base_url: text(&p["base_url"]),
+                models: serde_json::from_value(p["models"].clone()).unwrap_or_default(),
+                prices: serde_json::from_value(p["prices"].clone()).unwrap_or_default(),
+                usage_in_stream: p["usage_in_stream"].as_bool().unwrap_or(true),
+                // A proposal: the gateway does not know where its credential came from.
+                secret: if p["credential"]["stored"] == true { format!("env:{}", env_name(&slug)) } else { String::new() },
+                slug: slug.clone(),
+            };
+            out.providers.insert(slug, file);
+        }
+        for r in list(&routes) {
+            let slug = text(&r["slug"]);
+            let access = list(&r["access"])
+                .iter()
+                .map(|rule| {
+                    let subject = text(&rule["subject"]);
+                    let subject = match subject.strip_prefix("agent:").and_then(|id| agent_slug.get(id)) {
+                        Some(slug) => format!("agent:{slug}"),
+                        None => subject,
+                    };
+                    ModelRuleFile { subject, models: serde_json::from_value(rule["models"].clone()).unwrap_or_default() }
+                })
+                .collect();
+            let file = RouteFile {
+                name: text(&r["name"]),
+                enabled: r["enabled"].as_bool().unwrap_or(true),
+                providers: list(&r["providers"])
+                    .iter()
+                    .map(|id| provider_slug.get(&text(id)).cloned().unwrap_or_else(|| text(id)))
+                    .collect(),
+                access,
+                default_max_output: r["default_max_output"].as_u64().unwrap_or_else(default_output),
+                slug: slug.clone(),
+            };
+            out.routes.insert(slug, file);
         }
         for s in list(&servers) {
             let server: crate::domain::Server = serde_json::from_value(s).context("a server this version cannot read")?;
@@ -316,14 +451,21 @@ impl Setup {
         for (slug, a) in &self.agents {
             out.insert(format!("agents/{slug}.yaml"), yaml(a)?);
         }
+        for (slug, p) in &self.providers {
+            out.insert(format!("model-providers/{slug}.yaml"), yaml(p)?);
+        }
+        for (slug, r) in &self.routes {
+            out.insert(format!("model-routes/{slug}.yaml"), yaml(r)?);
+        }
         Ok(out)
     }
 
     /// Writes the setup into a directory, and removes the files there that it no longer has.
-    /// Only `.yaml` files under `services`, `servers` and `agents` are ever removed.
+    /// Only `.yaml` files under `services`, `servers`, `agents`, `model-providers` and `model-routes`
+    /// are ever removed.
     pub fn write(&self, dir: &Path) -> anyhow::Result<Vec<String>> {
         let files = self.files()?;
-        for kind in ["services", "servers", "agents"] {
+        for kind in ["services", "servers", "agents", "model-providers", "model-routes"] {
             let at = dir.join(kind);
             std::fs::create_dir_all(&at).with_context(|| format!("cannot create {}", at.display()))?;
             for entry in std::fs::read_dir(&at)? {
@@ -380,6 +522,9 @@ impl Setup {
             services,
             servers: each(dir, "servers", |s: &ServerFile| &s.slug)?,
             agents: each(dir, "agents", |a: &AgentFile| &a.slug)?,
+            providers: each(dir, "model-providers", |p: &ProviderFile| &p.slug)?,
+            routes: each(dir, "model-routes", |r: &RouteFile| &r.slug)?,
+            unusable: BTreeSet::new(),
             waits: BTreeMap::new(),
             definitions,
         })
@@ -496,6 +641,20 @@ fn more_globs(before: &[String], after: &[String]) -> bool {
         (true, _) => false,
         (false, true) => true,
         (false, false) => after.iter().any(|g| !before.contains(g)),
+    }
+}
+
+/// The host part of an address, as far as a comparison of two needs it.
+fn host(url: &str) -> String {
+    reqwest::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| url.to_string())
+}
+
+/// A day's budget for models, in the two kinds it has.
+fn budget(l: &mut Lines, g: &BudgetFile, f: &BudgetFile) {
+    let micro = |d: f64| (d * 1_000_000.0).round() as u64;
+    l.plain("model_budget.daily_tokens", &g.daily_tokens, &f.daily_tokens, higher(g.daily_tokens, f.daily_tokens));
+    if micro(g.daily_cost) != micro(f.daily_cost) {
+        l.plain("model_budget.daily_cost", &g.daily_cost, &f.daily_cost, higher(micro(g.daily_cost), micro(f.daily_cost)));
     }
 }
 
@@ -650,6 +809,116 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         l.plain("purpose", &g.purpose, &f.purpose, false);
         l.plain("disabled", &g.disabled, &f.disabled, g.disabled && !f.disabled);
         l.plain("daily_quota", &g.daily_quota, &f.daily_quota, higher(g.daily_quota, f.daily_quota));
+        budget(&mut l, &g.model_budget, &f.model_budget);
+    }
+
+    // Models. All of it is for the admin role, as by hand.
+    let role = if review.admin { "" } else { ". This needs the admin role, which this token does not have: the gateway will refuse it" };
+    for (slug, f) in &files.providers {
+        let object = format!("model-providers/{slug}");
+        let Some(g) = gateway.providers.get(slug) else {
+            let secret = match f.secret.as_str() {
+                "" => String::new(),
+                from => format!(". Its credential is read from {from} and stored"),
+            };
+            let text = format!("a new model provider. Nobody reaches it until a route names it{secret}{role}");
+            out.push(whole(object, "add", When::AtOnce, false, &text));
+            continue;
+        };
+        let mut l = Lines { object, out: &mut out };
+        l.plain("name", &g.name, &f.name, false);
+        l.plain("format", &g.format, &f.format, false);
+        let moved = host(&f.base_url) != host(&g.base_url);
+        if f.base_url != g.base_url {
+            let kept = if moved && !g.secret.is_empty() {
+                ". The stored credential is for the old host and is not sent to the new one"
+            } else {
+                ""
+            };
+            l.change("base_url", When::AtOnce, false, format!("prompts go to {:?} in place of {:?}{kept}{role}", f.base_url, g.base_url));
+        }
+        let (had, has): (BTreeSet<&String>, BTreeSet<&String>) = (g.models.iter().collect(), f.models.iter().collect());
+        if had != has {
+            let new: Vec<&str> = has.difference(&had).map(|m| m.as_str()).collect();
+            let text = match new.is_empty() {
+                true => "fewer models may be used".to_string(),
+                false => format!("these models may be used from now on: {}", new.join(", ")),
+            };
+            l.change("models", When::AtOnce, !new.is_empty(), format!("{text}{role}"));
+        } else if g.models != f.models {
+            l.change("models", When::AtOnce, false, format!("the same models in another order{role}"));
+        }
+        l.plain("prices", &g.prices, &f.prices, false);
+        l.plain("usage_in_stream", &g.usage_in_stream, &f.usage_in_stream, false);
+        // For each credential the files name, whether this run sends it.
+        let stale = gateway.unusable.contains(slug);
+        match (g.secret.is_empty(), f.secret.is_empty()) {
+            (true, false) => l.change(
+                "secret",
+                When::AtOnce,
+                false,
+                format!("a credential is stored, read from {}. Its value is never shown{role}", f.secret),
+            ),
+            (false, true) => l.change("secret", When::AtOnce, false, format!("the stored credential is removed{role}")),
+            (true, true) => {}
+            (false, false) if moved || stale => {
+                let text = format!("stored again for the host the provider has now, read from {}{role}", f.secret);
+                l.change("secret", When::AtOnce, false, text)
+            }
+            (false, false) if allow.set_secrets => {
+                l.change("secret", When::AtOnce, false, format!("stored again, read from {}, because of --set-secrets{role}", f.secret))
+            }
+            (false, false) => {
+                let text = format!(
+                    "{} is not read and nothing is sent: a credential is sent when a provider is added, when its host changes, or with --set-secrets",
+                    f.secret
+                );
+                l.change("secret", When::Note, false, text);
+            }
+        }
+    }
+    for (slug, f) in &files.routes {
+        let object = format!("model-routes/{slug}");
+        let Some(g) = gateway.routes.get(slug) else {
+            // A new way to models. Whether anybody gets through is in its rules.
+            let open = f.enabled && !f.access.is_empty() && !f.providers.is_empty();
+            out.push(whole(
+                object,
+                "add",
+                When::AtOnce,
+                open,
+                &format!("a new model route, with the providers and rules the file names{role}"),
+            ));
+            continue;
+        };
+        let mut l = Lines { object, out: &mut out };
+        l.plain("name", &g.name, &f.name, false);
+        l.plain("enabled", &g.enabled, &f.enabled, f.enabled && !g.enabled);
+        if f.providers != g.providers {
+            let new: Vec<&str> = f.providers.iter().filter(|p| !g.providers.contains(p)).map(|p| p.as_str()).collect();
+            let text = match new.is_empty() {
+                true => format!("{:?} in place of {:?}", f.providers, g.providers),
+                false => format!("{:?} in place of {:?}: the models of {} can be reached", f.providers, g.providers, new.join(", ")),
+            };
+            l.change("providers", When::AtOnce, !new.is_empty(), text);
+        }
+        let by = |rules: &[ModelRuleFile]| -> BTreeMap<String, Vec<String>> {
+            rules.iter().map(|r| (r.subject.clone(), r.models.clone())).collect()
+        };
+        let (was, now) = (by(&g.access), by(&f.access));
+        for (subject, models) in &now {
+            match was.get(subject) {
+                None => l.change("access", When::AtOnce, true, format!("{subject} may use models of this route")),
+                Some(before) if before != models => {
+                    l.change("access", When::AtOnce, more_globs(before, models), format!("{subject}: other models"))
+                }
+                Some(_) => {}
+            }
+        }
+        for subject in was.keys().filter(|s| !now.contains_key(*s)) {
+            l.change("access", When::AtOnce, false, format!("{subject} may no longer use this route"));
+        }
+        l.plain("default_max_output", &g.default_max_output, &f.default_max_output, false);
     }
 
     for (slug, f) in &files.servers {
@@ -741,6 +1010,13 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
     }
     for slug in gateway.services.keys().filter(|s| !files.services.contains_key(*s)) {
         out.push(gone("services", "service", slug));
+    }
+    // Routes before the providers they use.
+    for slug in gateway.routes.keys().filter(|s| !files.routes.contains_key(*s)) {
+        out.push(gone("model-routes", "model route", slug));
+    }
+    for slug in gateway.providers.keys().filter(|s| !files.providers.contains_key(*s)) {
+        out.push(gone("model-providers", "model provider", slug));
     }
     for slug in gateway.agents.keys().filter(|s| !files.agents.contains_key(*s)) {
         out.push(gone("agents", "agent", slug));
@@ -885,6 +1161,17 @@ pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Val
             secrets.insert(format!("{slug} definition"), spec);
         }
     }
+    for (slug, f) in &files.providers {
+        let object = format!("model-providers/{slug}");
+        if (adds(&object) || fields(&object).contains("secret")) && !f.secret.is_empty() {
+            secrets.insert(format!("{slug} provider"), secret(&f.secret, &object)?);
+        }
+    }
+    for (slug, f) in &files.routes {
+        if let Some(p) = f.providers.iter().find(|p| !files.providers.contains_key(*p) && !has.providers.contains_key(*p)) {
+            bail!("model-routes/{slug}: neither the files nor the gateway have a model provider `{p}`");
+        }
+    }
     for (slug, f) in &files.servers {
         if let Some(m) = f.services.iter().find(|m| !files.services.contains_key(&m.service) && !has.services.contains_key(&m.service)) {
             bail!("servers/{slug}: neither the files nor the gateway have a service `{}`", m.service);
@@ -900,9 +1187,41 @@ pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Val
         if adds(&object) {
             g.send(Method::POST, "/consumers", Some(body)).await.with_context(|| format!("{object}, after: {done:?}"))?;
             done.push(format!("{object}: added, without a key"));
-        } else if !fields(&object).is_empty() {
+        } else if fields(&object).iter().any(|x| !x.starts_with("model_budget.")) {
             g.send(Method::PUT, &format!("/consumers/{slug}"), Some(body)).await.with_context(|| format!("{object}, after: {done:?}"))?;
             done.push(format!("{object}: changed"));
+        }
+        if (adds(&object) && f.model_budget != BudgetFile::default()) || fields(&object).iter().any(|x| x.starts_with("model_budget.")) {
+            let body = json!({ "daily_tokens": f.model_budget.daily_tokens, "daily_cost": f.model_budget.daily_cost });
+            g.send(Method::PUT, &format!("/agents/{slug}/budget"), Some(body))
+                .await
+                .with_context(|| format!("{object}, after: {done:?}"))?;
+            done.push(format!("{object}: its budget for models was set"));
+        }
+    }
+    for (slug, f) in &files.providers {
+        let object = format!("model-providers/{slug}");
+        let after = |done: &Vec<String>| format!("{object}, after: {done:?}");
+        let mut body = json!({ "slug": f.slug, "name": f.name, "format": f.format, "base_url": f.base_url, "models": f.models,
+            "prices": f.prices, "usage_in_stream": f.usage_in_stream });
+        let credential = secrets.get(&format!("{slug} provider"));
+        let changed = fields(&object);
+        if adds(&object) {
+            if let Some(secret) = credential {
+                body["secret"] = secret.clone().into();
+            }
+            g.send(Method::POST, "/model-providers", Some(body)).await.with_context(|| after(&done))?;
+            done.push(format!("{object}: added"));
+            continue;
+        }
+        if changed.iter().any(|x| *x != "secret") {
+            g.send(Method::PUT, &format!("/model-providers/{slug}"), Some(body)).await.with_context(|| after(&done))?;
+            done.push(format!("{object}: changed"));
+        }
+        if changed.contains("secret") {
+            let body = json!({ "secret": credential.cloned().unwrap_or_default() });
+            g.send(Method::PUT, &format!("/model-providers/{slug}/credential"), Some(body)).await.with_context(|| after(&done))?;
+            done.push(format!("{object}: its credential was {}", if credential.is_some() { "stored" } else { "removed" }));
         }
     }
     for (slug, f) in &files.services {
@@ -965,6 +1284,32 @@ pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Val
         list.as_array().map(|l| l.iter().map(|x| (text(&x["slug"]), text(&x["id"]))).collect()).unwrap_or_default()
     };
     let (service_id, agent_id) = (ids(g.get("/services").await?), ids(g.get("/agents").await?));
+    for (slug, f) in &files.routes {
+        let object = format!("model-routes/{slug}");
+        if !adds(&object) && fields(&object).is_empty() {
+            continue;
+        }
+        let access: Vec<Value> = f
+            .access
+            .iter()
+            .map(|r| {
+                let subject = match r.subject.strip_prefix("agent:").and_then(|slug| agent_id.get(slug)) {
+                    Some(id) => format!("agent:{id}"),
+                    None => r.subject.clone(),
+                };
+                json!({ "subject": subject, "models": r.models })
+            })
+            .collect();
+        let body = json!({ "slug": f.slug, "name": f.name, "enabled": f.enabled, "providers": f.providers, "access": access,
+            "default_max_output": f.default_max_output });
+        let (method, path, word) = if adds(&object) {
+            (Method::POST, "/model-routes".to_string(), "added")
+        } else {
+            (Method::PUT, format!("/model-routes/{slug}"), "changed")
+        };
+        g.send(method, &path, Some(body)).await.with_context(|| format!("{object}, after: {done:?}"))?;
+        done.push(format!("{object}: {word}"));
+    }
     for (slug, f) in &files.servers {
         let object = format!("servers/{slug}");
         if !adds(&object) && fields(&object).is_empty() {
