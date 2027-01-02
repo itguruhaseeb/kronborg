@@ -33,6 +33,15 @@ pub struct Gateway {
     _dir: tempfile::TempDir,
 }
 
+/// A host and port on this machine where nothing listens, and where nothing comes to listen
+/// while the tests run.
+///
+/// A test must not get such an address by binding a listener to any free port and closing it: the
+/// system may give that port to the next listener that asks for any free port, which can be the
+/// stand-in of a test that runs at the same time. That test then receives what was sent to nobody.
+/// Port 1 is outside the range that free ports are taken from.
+pub const NOWHERE: &str = "127.0.0.1:1";
+
 pub async fn serve(router: axum::Router) -> String {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();

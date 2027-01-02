@@ -49,9 +49,8 @@ async fn issuer(named_as_itself: bool) -> String {
 }
 
 /// An address on this machine where nothing listens.
-async fn closed() -> String {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    format!("http://{}", l.local_addr().unwrap())
+fn closed() -> String {
+    format!("http://{}", common::NOWHERE)
 }
 
 #[tokio::test]
@@ -166,7 +165,7 @@ async fn a_blocked_private_address_is_found_with_the_line_that_allows_it() {
 
 #[tokio::test]
 async fn a_service_that_does_not_answer_is_found() {
-    let nothing = closed().await;
+    let nothing = closed();
     let r = doctor(&["--egress-allow", "127.0.0.0/8", "--service", &nothing, "--service", "ftp://files.example.com/x"]).await;
     let found = problems(&r, "Service");
     assert_eq!(found.len(), 2, "{}", r.text());
@@ -209,7 +208,7 @@ async fn a_service_that_does_not_answer_is_found() {
 
 #[tokio::test]
 async fn an_issuer_that_cannot_be_used_is_found() {
-    let gone = closed().await;
+    let gone = closed();
     let r = doctor(&["--egress-allow", "127.0.0.0/8", "--oidc-issuers", &format!("{gone}/realms/main")]).await;
     let f = the(&r, "OIDC issuer", Status::Problem);
     assert!(f.subject.ends_with("/realms/main"), "{}", f.subject);
@@ -275,7 +274,7 @@ async fn settings_that_do_not_fit_are_found() {
 
 #[tokio::test]
 async fn a_database_that_cannot_be_opened_is_found_and_its_password_is_not_printed() {
-    let gone = closed().await.replace("http://", "");
+    let gone = closed().replace("http://", "");
     let url = format!("postgres://kronborg:p%40ss-w0rd-Zq@{gone}/kronborg?sslmode=disable");
     let r = doctor(&["--database-url", &url, "--master-key", KEY]).await;
     let f = the(&r, "Database", Status::Problem);
