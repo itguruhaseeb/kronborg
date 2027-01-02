@@ -19,6 +19,17 @@ interface Provider {
   prices: Record<string, Price>;
   usage_in_stream: boolean;
   credential: { stored: boolean; host: string | null; by: string | null; at: string | null; usable: boolean };
+  /** Another address, kind or credential that waits for a second person. */
+  credential_change?: {
+    base_url: string;
+    format: Format;
+    credential: "new" | "removed" | "kept";
+    by: string;
+    at: string;
+    mark: string;
+    lapsed: boolean;
+    stored_by_you?: boolean;
+  } | null;
   routes: string[];
   breaker: string;
 }
@@ -411,6 +422,81 @@ function BudgetForm({ row, onClose, onDone }: { row: BudgetRow; onClose: () => v
   );
 }
 
+/** What waits for a second person at a provider, beside what the provider has, and the decision. */
+function ProviderChange({ p, me, reload }: { p: Provider; me: Me; reload: () => Promise<unknown> }) {
+  const act = useAction();
+  const c = p.credential_change;
+  if (!c) return null;
+  const decide = (what: "approve" | "reject") =>
+    act.run(async () => {
+      await api("POST", `/model-providers/${p.id}/${what}-credential-change`, { mark: c.mark, note: "" });
+      await reload();
+    });
+  const may = me.roles.includes("admin") || me.roles.includes("reviewer");
+  const own = !!c.stored_by_you && me.two_person_review;
+  const kind = (f: Format) => (f === "openai" ? "OpenAI-compatible" : "Anthropic");
+  const key = c.credential === "new" ? "a new key, stored with this change and not shown" : c.credential === "removed" ? "no key" : "the key it has, if it is for the same host";
+  return (
+    <div className="notice hold" role="status">
+      <p>
+        <strong>
+          {c.lapsed ? `A change of ${p.name} can no longer be put in effect.` : `Where the prompts of ${p.name} go waits for a second person.`}
+        </strong>{" "}
+        {c.stored_by_you ? "You" : <bdi>{named(c.by)}</bdi>} stored it on {when(c.at)}.{" "}
+        {c.lapsed
+          ? "The provider has another address or credential now than when it was stored. Take it away, and store it again if it is still wanted."
+          : `Nothing of it is in effect: ${p.routes.length === 1 ? "the route" : "the routes"} ${p.routes.join(", ")} ${p.routes.length === 1 ? "sends" : "send"} prompts where they did until it is decided.`}
+      </p>
+      <dl className="held">
+        <div>
+          <dt>Address</dt>
+          <dd>
+            <span>Held here</span> <span className="mono">{p.base_url}</span>
+          </dd>
+          <dd>
+            <span>Would be</span> <span className="mono">{c.base_url}</span>
+          </dd>
+        </div>
+        {c.format !== p.format && (
+          <div>
+            <dt>Speaks</dt>
+            <dd>
+              <span>Held here</span> {kind(p.format)}
+            </dd>
+            <dd>
+              <span>Would be</span> {kind(c.format)}
+            </dd>
+          </div>
+        )}
+        <div>
+          <dt>Key</dt>
+          <dd>
+            <span>Held here</span> {p.credential.stored ? (p.credential.usable ? "a key for this address" : "a key for another address, sent nowhere") : "no key"}
+          </dd>
+          <dd>
+            <span>Would be</span> {key}
+          </dd>
+        </div>
+      </dl>
+      {!c.lapsed && <p>Approved, every prompt and answer that comes through this provider passes through the address it names, with the key it names.</p>}
+      <Problem text={act.error} />
+      {may && (
+        <div className="actions">
+          {!c.lapsed && (
+            <button type="button" className="primary" disabled={act.busy || own} onClick={() => void decide("approve")}>
+              Approve
+            </button>
+          )}
+          <button type="button" disabled={act.busy} onClick={() => void decide("reject")}>
+            {c.lapsed || c.stored_by_you ? "Take it away" : "Turn it down"}
+          </button>
+          {own && !c.lapsed && <small>Two-person review is on: someone other than you approves it.</small>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function CredentialState({ p }: { p: Provider }) {
   const c = p.credential;
   if (!c.stored) return <Badge tone="warn">no key stored</Badge>;
@@ -581,6 +667,9 @@ export function Models({ me, view }: { me: Me; view: "routes" | "providers" }) {
 
       {!none && view === "providers" && providers.data && (
         <Panel title="Providers" note={<>Agents reach them through <a href="#/models/routes">routes</a>, never directly.</>}>
+          {providers.data.map((p) => (
+            <ProviderChange key={p.id} p={p} me={me} reload={reload} />
+          ))}
           <div className="scroll">
             <table>
               <thead>

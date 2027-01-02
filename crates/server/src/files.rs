@@ -209,6 +209,8 @@ pub struct Setup {
     /// For a gateway: the providers whose stored credential is for another host than the provider
     /// has now, so that nothing is sent with it. Never in a file.
     pub unusable: BTreeSet<String>,
+    /// For a gateway: the providers at which a change of where prompts go waits for a second person. Never in a file.
+    pub provider_waits: BTreeSet<String>,
     /// What already waits for a person at a gateway, by service. Never in a file.
     pub waits: BTreeMap<String, Waits>,
     /// For a directory: the hash of the tools in each definition that lies beside the files, by
@@ -337,6 +339,9 @@ impl Gateway {
             provider_slug.insert(text(&p["id"]), slug.clone());
             if p["credential"]["stored"] == true && p["credential"]["usable"] == false {
                 out.unusable.insert(slug.clone());
+            }
+            if p["credential_change"].is_object() {
+                out.provider_waits.insert(slug.clone());
             }
             let file = ProviderFile {
                 name: text(&p["name"]),
@@ -525,6 +530,7 @@ impl Setup {
             providers: each(dir, "model-providers", |p: &ProviderFile| &p.slug)?,
             routes: each(dir, "model-routes", |r: &RouteFile| &r.slug)?,
             unusable: BTreeSet::new(),
+            provider_waits: BTreeSet::new(),
             waits: BTreeMap::new(),
             definitions,
         })
@@ -829,7 +835,14 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         };
         let mut l = Lines { object, out: &mut out };
         l.plain("name", &g.name, &f.name, false);
-        l.plain("format", &g.format, &f.format, false);
+        // Where the prompts of a route that exists go is not one person's to change under two-person
+        // review: another address, another kind of provider, a first credential or none at all wait.
+        let held = review.on && gateway.routes.values().any(|r| r.providers.contains(slug));
+        let place = if held { When::Waits } else { When::AtOnce };
+        if f.format != g.format {
+            let text = format!("{:?} becomes {:?}{role}", g.format.as_str(), f.format.as_str());
+            l.change("format", place, false, text);
+        }
         let moved = host(&f.base_url) != host(&g.base_url);
         if f.base_url != g.base_url {
             let kept = if moved && !g.secret.is_empty() {
@@ -838,7 +851,7 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
                 ""
             };
             // Prompts are the most sensitive thing the gateway carries: another place for them is marked.
-            l.change("base_url", When::AtOnce, true, format!("prompts go to {:?} in place of {:?}{kept}{role}", f.base_url, g.base_url));
+            l.change("base_url", place, true, format!("prompts go to {:?} in place of {:?}{kept}{role}", f.base_url, g.base_url));
         }
         let (had, has): (BTreeSet<&String>, BTreeSet<&String>) = (g.models.iter().collect(), f.models.iter().collect());
         if had != has {
@@ -856,17 +869,17 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
         // For each credential the files name, whether this run sends it.
         let stale = gateway.unusable.contains(slug);
         match (g.secret.is_empty(), f.secret.is_empty()) {
-            (true, false) => l.change(
-                "secret",
-                When::AtOnce,
-                false,
-                format!("a credential is stored, read from {}. Its value is never shown{role}", f.secret),
-            ),
-            (false, true) => l.change("secret", When::AtOnce, false, format!("the stored credential is removed{role}")),
+            (true, false) => {
+                l.change("secret", place, false, format!("a credential is stored, read from {}. Its value is never shown{role}", f.secret))
+            }
+            // One that is sent nowhere is taken away without a second person.
+            (false, true) => {
+                l.change("secret", if stale { When::AtOnce } else { place }, false, format!("the stored credential is removed{role}"))
+            }
             (true, true) => {}
             (false, false) if moved || stale => {
                 let text = format!("stored again for the host the provider has now, read from {}{role}", f.secret);
-                l.change("secret", When::AtOnce, false, text)
+                l.change("secret", place, false, text)
             }
             (false, false) if allow.set_secrets => {
                 l.change("secret", When::AtOnce, false, format!("stored again, read from {}, because of --set-secrets{role}", f.secret))
@@ -1000,6 +1013,16 @@ pub fn plan(files: &Setup, gateway: &Setup, review: Review, allow: Allow) -> Pla
             _ => continue,
         };
         (l.when, l.widening, l.text) = (When::Note, false, format!("{}. {already}, so nothing more is sent until that is decided", l.text));
+    }
+    for l in out.iter_mut().filter(|l| l.action == "change" && l.when == When::Waits) {
+        let waits = l.object.strip_prefix("model-providers/").is_some_and(|slug| gateway.provider_waits.contains(slug));
+        if waits && ["base_url", "format", "secret"].contains(&l.field.as_str()) {
+            let text = format!(
+                "{}. A change of where its prompts go already waits for a second person, so nothing more is sent until that is decided",
+                l.text
+            );
+            (l.when, l.widening, l.text) = (When::Note, false, text);
+        }
     }
 
     // What the gateway has and the files do not. Listed, and removed only where that was asked for.
@@ -1218,13 +1241,21 @@ pub async fn apply(g: &mut Gateway, dir: &Path, allow: Allow, saved: Option<&Val
             continue;
         }
         if changed.iter().any(|x| *x != "secret") {
-            g.send(Method::PUT, &format!("/model-providers/{slug}"), Some(body)).await.with_context(|| after(&done))?;
-            done.push(format!("{object}: changed"));
+            let (status, _) = g.send(Method::PUT, &format!("/model-providers/{slug}"), Some(body)).await.with_context(|| after(&done))?;
+            done.push(match status {
+                202 => format!("{object}: changed. Where its prompts go waits for a second person"),
+                _ => format!("{object}: changed"),
+            });
         }
         if changed.contains("secret") {
             let body = json!({ "secret": credential.cloned().unwrap_or_default() });
-            g.send(Method::PUT, &format!("/model-providers/{slug}/credential"), Some(body)).await.with_context(|| after(&done))?;
-            done.push(format!("{object}: its credential was {}", if credential.is_some() { "stored" } else { "removed" }));
+            let (status, _) =
+                g.send(Method::PUT, &format!("/model-providers/{slug}/credential"), Some(body)).await.with_context(|| after(&done))?;
+            let what = if credential.is_some() { "stored" } else { "removed" };
+            done.push(match status {
+                202 => format!("{object}: its credential waits for a second person, to be {what}"),
+                _ => format!("{object}: its credential was {what}"),
+            });
         }
     }
     for (slug, f) in &files.services {

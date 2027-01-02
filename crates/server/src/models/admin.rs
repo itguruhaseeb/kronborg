@@ -1,7 +1,7 @@
 //! The management API of the model gateway, under `/api`: providers, routes, budgets and usage.
 
 use super::store::{self, Docs};
-use super::{Budget, Format, ModelRule, Price, Provider, Route, secret_context};
+use super::{Budget, Format, ModelRule, Price, Provider, ProviderWaits, Route, secret_context};
 use crate::audit::{AuditUnavailable, Event};
 use crate::auth::{self, Operator};
 use crate::db::{Table, is_unique_violation};
@@ -11,7 +11,7 @@ use crate::state::App;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -66,6 +66,8 @@ pub fn router() -> Router<App> {
         .route("/model-providers", get(list_providers).post(create_provider))
         .route("/model-providers/{id}", get(get_provider).put(put_provider).delete(delete_provider))
         .route("/model-providers/{id}/credential", put(set_credential))
+        .route("/model-providers/{id}/approve-credential-change", post(approve_change))
+        .route("/model-providers/{id}/reject-credential-change", post(reject_change))
         .route("/model-routes", get(list_routes).post(create_route))
         .route("/model-routes/{id}", get(get_route).put(put_route).delete(delete_route))
         .route("/model-budgets", get(list_budgets))
@@ -79,7 +81,7 @@ pub fn router() -> Router<App> {
 /// is stored, for which host, by whom and when.
 fn provider_view(app: &App, p: &Provider, routes: &[Route]) -> Value {
     let mut v = json!(p);
-    for k in ["sealed", "credential_origin", "credential_by", "credential_at"] {
+    for k in ["sealed", "credential_origin", "credential_by", "credential_at", "credential_change"] {
         v.as_object_mut().expect("a provider is an object").shift_remove(k);
     }
     let bound = origin(&p.base_url);
@@ -88,6 +90,9 @@ fn provider_view(app: &App, p: &Provider, routes: &[Route]) -> Value {
         // Stored for another host than the one the provider has now: nothing is sent until it is stored again.
         "usable": p.sealed.is_none() || p.credential_origin == bound,
     });
+    if let Some(c) = &p.credential_change {
+        v["credential_change"] = c.shown(p);
+    }
     v["routes"] = routes.iter().filter(|r| r.providers.contains(&p.id)).map(|r| r.slug.clone()).collect();
     let live = app.models.snap();
     let breaker = live.routes.values().flat_map(|r| r.providers.iter()).find(|l| l.provider.id == p.id).map(|l| l.breaker.state());
@@ -99,15 +104,23 @@ async fn find_provider(app: &App, id: &str) -> Result<Provider, Fail> {
     store::providers(&app.db).await?.into_iter().find(|p| p.id == id || p.slug == id).ok_or_else(|| missing("model provider"))
 }
 
-async fn list_providers(State(app): State<App>, _op: Operator) -> Api {
+/// Adds, for the one who asks, whether the change that waits is their own.
+fn yours(mut v: Value, p: &Provider, op: &Operator) -> Value {
+    if let Some(c) = &p.credential_change {
+        v["credential_change"]["stored_by_you"] = json!(auth::same_person(&c.by, &op.label));
+    }
+    v
+}
+
+async fn list_providers(State(app): State<App>, op: Operator) -> Api {
     let routes = store::routes(&app.db).await?;
-    let out: Vec<Value> = store::providers(&app.db).await?.iter().map(|p| provider_view(&app, p, &routes)).collect();
+    let out: Vec<Value> = store::providers(&app.db).await?.iter().map(|p| yours(provider_view(&app, p, &routes), p, &op)).collect();
     Ok(Json(json!(out)))
 }
 
-async fn get_provider(State(app): State<App>, _op: Operator, Path(id): Path<String>) -> Api {
+async fn get_provider(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api {
     let p = find_provider(&app, &id).await?;
-    Ok(Json(provider_view(&app, &p, &store::routes(&app.db).await?)))
+    Ok(Json(yours(provider_view(&app, &p, &store::routes(&app.db).await?), &p, &op)))
 }
 
 #[derive(Deserialize)]
@@ -180,21 +193,131 @@ impl ProviderInput {
             credential_origin: None,
             credential_by: None,
             credential_at: None,
+            credential_change: None,
             created_at: String::new(),
         };
         Ok((p, self.secret.filter(|s| !s.is_empty())))
     }
 }
 
-/// Seals a credential for the host the provider has now. It is of no use for any other.
-fn seal(app: &App, op: &Operator, p: &mut Provider, secret: &str) -> Result<(), Fail> {
+/// Seals a credential for the host of an address. It is of no use for any other. Gives it with that host.
+fn sealed_for(app: &App, id: &str, base_url: &str, secret: &str) -> Result<(String, String), Fail> {
     if secret.len() > 8192 || HeaderValue::from_str(secret).is_err() {
         return Err(bad("The credential must be one line of at most 8192 characters."));
     }
-    let bound = origin(&p.base_url).ok_or_else(|| bad("The base URL has no host to bind the credential to."))?;
-    p.sealed = Some(app.keys.seal(&secret_context(&p.id, &bound), secret.as_bytes()));
+    let bound = origin(base_url).ok_or_else(|| bad("The base URL has no host to bind the credential to."))?;
+    Ok((app.keys.seal(&secret_context(id, &bound), secret.as_bytes()), bound))
+}
+
+/// Seals a credential for the host the provider has now.
+fn seal(app: &App, op: &Operator, p: &mut Provider, secret: &str) -> Result<(), Fail> {
+    let (sealed, bound) = sealed_for(app, &p.id, &p.base_url, secret)?;
+    p.sealed = Some(sealed);
     (p.credential_origin, p.credential_by, p.credential_at) = (Some(bound), Some(op.label.clone()), Some(now()));
     Ok(())
+}
+
+/// With two-person review, where the prompts of a route that exists go is not one person's to change.
+async fn held(app: &App, p: &Provider) -> Result<bool, Fail> {
+    Ok(app.config.two_person_review && store::routes(&app.db).await?.iter().any(|r| r.providers.contains(&p.id)))
+}
+
+/// What a record keeps of a change that waits or waited: where prompts would go, never the credential.
+fn change_record(c: &ProviderWaits, p: &Provider, note: &str) -> Value {
+    json!({ "base_url": c.base_url, "format": c.format, "credential": c.shown(p)["credential"], "base_url_before": p.base_url,
+            "format_before": p.format, "mark": c.mark, "stored_by": c.by, "stored_at": c.at, "note": note })
+}
+
+const LAPSED: &str = "the provider no longer has what this change was stored against";
+
+fn ended_record(c: &ProviderWaits, before: &Provider) -> Value {
+    let mut detail = change_record(c, before, "");
+    detail["reason"] = LAPSED.into();
+    detail
+}
+
+const NO_SUCH_CHANGE: &str = "No such change waits for this provider. It was decided, replaced or taken away. Load the provider again.";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decide {
+    /// The `credential_change.mark` that the decision is about.
+    mark: String,
+    #[serde(default)]
+    note: String,
+}
+
+/// A second person puts a waiting change in effect. Over another setting than the one it was
+/// stored against it is taken away instead, with a record, and nobody can approve it.
+async fn approve_change(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<Decide>) -> Api {
+    if !op.has(Role::Reviewer) && !op.has(Role::Admin) {
+        return Err(Fail(StatusCode::FORBIDDEN, "This needs the reviewer or the admin role.".into()));
+    }
+    let old = find_provider(&app, &id).await?;
+    let Some(c) = old.credential_change.clone().filter(|c| c.mark == b.mark) else {
+        return Err(Fail(StatusCode::CONFLICT, NO_SUCH_CHANGE.into()));
+    };
+    if c.against == old.setting() && app.config.two_person_review && auth::same_person(&c.by, &op.label) {
+        return Err(Fail(
+            StatusCode::FORBIDDEN,
+            "Two-person review is on, so someone other than the person who stored this change has to approve it. Every prompt of the routes that use this provider would go where it says.".into(),
+        ));
+    }
+    // Asked again where it is written: a provider that was changed in this moment is noticed there.
+    let mut lapsed = false;
+    let changed = store::modify(&app.db, Docs::Providers, &old.id, |p: &mut Provider| {
+        if p.credential_change.as_ref().is_none_or(|w| w.mark != c.mark) {
+            return Err(Fail(StatusCode::CONFLICT, NO_SUCH_CHANGE.into()));
+        }
+        lapsed = c.against != p.setting();
+        p.credential_change = None;
+        if lapsed {
+            return Ok(());
+        }
+        (p.base_url, p.format) = (c.base_url.clone(), c.format);
+        if let Some(sealed) = &c.sealed {
+            p.sealed = Some(sealed.clone());
+            // Whoever stored it stays the one who set the credential.
+            (p.credential_origin, p.credential_by, p.credential_at) = (origin(&c.base_url), Some(c.by.clone()), Some(now()));
+        } else if c.removes {
+            p.sealed = None;
+            (p.credential_origin, p.credential_by, p.credential_at) = (None, Some(c.by.clone()), Some(now()));
+        }
+        Ok(())
+    })
+    .await?;
+    let p = changed.ok_or_else(|| missing("model provider"))??;
+    app.commit().await?;
+    if lapsed {
+        let mut detail = change_record(&c, &old, &b.note);
+        detail["reason"] = LAPSED.into();
+        log(&app, &op, "model_provider.credential.ended", &p.slug, detail).await?;
+        return Err(Fail(
+            StatusCode::CONFLICT,
+            "This change was stored against an address or a credential that the provider no longer has, so nobody can approve it. It was taken away. Store it again if it is still wanted.".into(),
+        ));
+    }
+    log(&app, &op, "model_provider.credential.approved", &p.slug, change_record(&c, &old, &b.note)).await?;
+    Ok(Json(yours(provider_view(&app, &p, &store::routes(&app.db).await?), &p, &op)))
+}
+
+/// A waiting change is turned down, or taken back by whoever stored it. The provider keeps what it has.
+async fn reject_change(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<Decide>) -> Api {
+    if !op.has(Role::Reviewer) && !op.has(Role::Admin) {
+        return Err(Fail(StatusCode::FORBIDDEN, "This needs the reviewer or the admin role.".into()));
+    }
+    let old = find_provider(&app, &id).await?;
+    let mut gone = None;
+    let changed = store::modify(&app.db, Docs::Providers, &old.id, |p: &mut Provider| {
+        gone = p.credential_change.take_if(|c| c.mark == b.mark);
+        Ok::<_, Fail>(())
+    })
+    .await?;
+    let p = changed.ok_or_else(|| missing("model provider"))??;
+    let Some(c) = gone else { return Err(Fail(StatusCode::CONFLICT, NO_SUCH_CHANGE.into())) };
+    app.commit().await?;
+    log(&app, &op, "model_provider.credential.rejected", &p.slug, change_record(&c, &old, &b.note)).await?;
+    Ok(Json(yours(provider_view(&app, &p, &store::routes(&app.db).await?), &p, &op)))
 }
 
 /// What the audit log keeps of a provider: everything but the credential.
@@ -216,14 +339,20 @@ async fn create_provider(State(app): State<App>, op: Operator, Json(b): Json<Pro
     Ok((StatusCode::CREATED, Json(provider_view(&app, &p, &[]))).into_response())
 }
 
-async fn put_provider(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<ProviderInput>) -> Api {
+async fn put_provider(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<ProviderInput>) -> Api<Response> {
     admin(&op)?;
     let old = find_provider(&app, &id).await?;
     let (new, secret) = b.checked(&app)?;
     if secret.is_some() {
         return Err(bad("Store a credential with PUT /api/model-providers/<id>/credential."));
     }
+    let review = held(&app, &old).await?;
+    let (mut proposed, mut ended): (Option<ProviderWaits>, Option<ProviderWaits>) = (None, None);
     let changed = store::modify(&app.db, Docs::Providers, &old.id, |p: &mut Provider| {
+        let other = new.base_url != p.base_url || new.format != p.format;
+        let waiting = p.credential_change.take();
+        let (base_url, format) = (p.base_url.clone(), p.format);
+        let against = p.setting();
         // The credential stays as it is. If the host changed, it is for the old one, and is not used.
         *p = Provider {
             id: p.id.clone(),
@@ -234,13 +363,57 @@ async fn put_provider(State(app): State<App>, op: Operator, Path(id): Path<Strin
             credential_at: p.credential_at.take(),
             ..new.clone()
         };
+        (proposed, ended) = (None, None);
+        if review && other {
+            // Where prompts go stays as it is until a second person has looked. The rest is in effect.
+            (p.base_url, p.format) = (base_url, format);
+            p.credential_change = Some(match waiting {
+                // Asked for a second time: the change that waits, with the credential stored for it, stays.
+                Some(w) if w.base_url == new.base_url && w.format == new.format && w.against == against => w,
+                _ => {
+                    let w = ProviderWaits {
+                        base_url: new.base_url.clone(),
+                        format: new.format,
+                        sealed: None,
+                        removes: false,
+                        by: op.label.clone(),
+                        at: now(),
+                        mark: new_id("pcc"),
+                        against,
+                    };
+                    proposed = Some(w.clone());
+                    w
+                }
+            });
+        } else if !other {
+            // A change that waits is about the address, and that is as it was.
+            p.credential_change = waiting;
+        } else {
+            // One person's to change here, and what waited was stored beside the address that is now replaced.
+            ended = waiting;
+        }
         Ok::<_, Fail>(())
     })
     .await?;
     let p = changed.ok_or_else(|| missing("model provider"))??;
     app.commit().await?;
-    log(&app, &op, "model_provider.update", &p.slug, provider_record(&p)).await?;
-    Ok(Json(provider_view(&app, &p, &store::routes(&app.db).await?)))
+    if provider_record(&p) != provider_record(&old) {
+        log(&app, &op, "model_provider.update", &p.slug, provider_record(&p)).await?;
+    }
+    if let Some(c) = &proposed {
+        log(&app, &op, "model_provider.credential.proposed", &p.slug, change_record(c, &p, "")).await?;
+    }
+    if let Some(c) = &ended {
+        log(&app, &op, "model_provider.credential.ended", &p.slug, ended_record(c, &old)).await?;
+    }
+    // What was asked about the address is not in effect: it waits.
+    let waits = p.base_url != new.base_url || p.format != new.format;
+    let mut v = yours(provider_view(&app, &p, &store::routes(&app.db).await?), &p, &op);
+    if waits {
+        v["waits"] = json!(true);
+        return Ok((StatusCode::ACCEPTED, Json(v)).into_response());
+    }
+    Ok(Json(v).into_response())
 }
 
 #[derive(Deserialize)]
@@ -250,23 +423,62 @@ struct SetCredential {
     secret: String,
 }
 
-async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<SetCredential>) -> Api {
+async fn set_credential(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<SetCredential>) -> Api<Response> {
     admin(&op)?;
     let old = find_provider(&app, &id).await?;
+    let review = held(&app, &old).await?;
+    let (mut proposed, mut ended): (Option<ProviderWaits>, Option<ProviderWaits>) = (None, None);
     let changed = store::modify(&app.db, Docs::Providers, &old.id, |p: &mut Provider| {
-        if b.secret.is_empty() {
-            p.sealed = None;
-            (p.credential_origin, p.credential_by, p.credential_at) = (None, Some(op.label.clone()), Some(now()));
-            Ok(())
-        } else {
-            seal(&app, &op, p, &b.secret)
+        (proposed, ended) = (None, None);
+        let against = p.setting();
+        // A change of the address that waits: the credential is for where prompts would go, and waits with it.
+        let moving =
+            p.credential_change.as_ref().filter(|w| w.against == against && (w.base_url != p.base_url || w.format != p.format)).cloned();
+        // A new secret for the same host is no other setting: a leaked one is replaced without waiting.
+        // Nor is taking away one that is sent nowhere.
+        if !review || (moving.is_none() && p.credential_usable() != b.secret.is_empty()) {
+            if b.secret.is_empty() {
+                p.sealed = None;
+                (p.credential_origin, p.credential_by, p.credential_at) = (None, Some(op.label.clone()), Some(now()));
+            } else {
+                seal(&app, &op, p, &b.secret)?;
+            }
+            // What waited was stored beside another state of the credential.
+            if p.setting() != against {
+                ended = p.credential_change.take();
+            }
+            return Ok::<(), Fail>(());
         }
+        let (base_url, format) = moving.map_or((p.base_url.clone(), p.format), |w| (w.base_url, w.format));
+        let sealed = if b.secret.is_empty() { None } else { Some(sealed_for(&app, &p.id, &base_url, &b.secret)?.0) };
+        let w = ProviderWaits {
+            base_url,
+            format,
+            removes: sealed.is_none(),
+            sealed,
+            by: op.label.clone(),
+            at: now(),
+            mark: new_id("pcc"),
+            against,
+        };
+        proposed = Some(w.clone());
+        p.credential_change = Some(w);
+        Ok(())
     })
     .await?;
     let p = changed.ok_or_else(|| missing("model provider"))??;
     app.commit().await?;
+    let mut v = yours(provider_view(&app, &p, &store::routes(&app.db).await?), &p, &op);
+    if let Some(c) = &proposed {
+        log(&app, &op, "model_provider.credential.proposed", &p.slug, change_record(c, &p, "")).await?;
+        v["waits"] = json!(true);
+        return Ok((StatusCode::ACCEPTED, Json(v)).into_response());
+    }
     log(&app, &op, "model_provider.credential", &p.slug, json!({ "stored": p.sealed.is_some(), "host": p.credential_origin })).await?;
-    Ok(Json(provider_view(&app, &p, &store::routes(&app.db).await?)))
+    if let Some(c) = &ended {
+        log(&app, &op, "model_provider.credential.ended", &p.slug, ended_record(c, &old)).await?;
+    }
+    Ok(Json(v).into_response())
 }
 
 async fn delete_provider(State(app): State<App>, op: Operator, Path(id): Path<String>) -> Api<StatusCode> {

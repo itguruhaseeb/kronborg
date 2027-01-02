@@ -1417,3 +1417,127 @@ async fn a_body_that_names_a_field_twice_is_refused_and_never_sent() {
     assert_eq!(r.status(), 200);
     assert_eq!(m.seen(), 1);
 }
+
+#[tokio::test]
+async fn under_two_person_review_where_prompts_go_waits_for_a_second_person() {
+    let m = start_models(&["--two-person-review"]).await;
+    let other = Mock::default();
+    let there = serve(mock_models::router(other.clone())).await;
+    let provider = |base: &str, models: Value| json!({ "slug": "oa", "name": "Mock OpenAI", "format": "openai", "base_url": format!("{base}/mock/openai/v1"), "models": models });
+    let get = || async { m.g.api("GET", "/model-providers/oa", Value::Null).await.ok() };
+
+    // Another address, by an administrator: it waits, the rest of the request is in effect, and prompts go where they went.
+    let r = m.g.api("PUT", "/model-providers/oa", provider(&there, json!(["mock-small"]))).await;
+    assert_eq!((r.status, &r.body["waits"]), (202, &json!(true)), "{}", r.body);
+    let p = get().await;
+    let change = p["credential_change"].clone();
+    assert_eq!((&p["base_url"], &p["models"]), (&json!(format!("{}/mock/openai/v1", m.mock_url)), &json!(["mock-small"])));
+    assert_eq!(
+        (&change["base_url"], &change["credential"], &change["stored_by_you"], &change["lapsed"]),
+        (&json!(format!("{there}/mock/openai/v1")), &json!("kept"), &json!(true), &json!(false)),
+        "{p}"
+    );
+    assert_eq!(m.openai(&chat("hello")).await.status, 200);
+    assert_eq!((m.seen(), other.with(|d| d.seen.len())), (1, 0));
+    // The same request again leaves the change that waits as it is.
+    assert_eq!(m.g.api("PUT", "/model-providers/oa", provider(&there, json!(["mock-small"]))).await.status, 202);
+    assert_eq!(get().await["credential_change"]["mark"], change["mark"]);
+
+    // A credential stored now is for where prompts would go, and waits with the address.
+    let r = m.g.api("PUT", "/model-providers/oa/credential", json!({ "secret": "sk-for-the-new-place-5678" })).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let p = get().await;
+    let mark = p["credential_change"]["mark"].as_str().unwrap().to_string();
+    assert_eq!((&p["credential_change"]["credential"], &p["credential"]["host"]), (&json!("new"), &json!(m.mock_url)), "{p}");
+    assert!(!p.to_string().contains("sk-for-the-new-place"), "{p}");
+
+    // Whoever stored it cannot approve it, a role without review cannot, and a decision names the change.
+    let decide = |mark: &str| json!({ "mark": mark, "note": "looked at the address" });
+    assert_eq!(m.g.api("POST", "/model-providers/oa/approve-credential-change", decide(&mark)).await.status, 403);
+    let publisher = m.g.operator("pia", &["publisher"]).await;
+    assert_eq!(m.g.api_as(&publisher, "POST", "/model-providers/oa/approve-credential-change", decide(&mark)).await.status, 403);
+    let second = m.g.operator("rita", &["reviewer"]).await;
+    let old = change["mark"].as_str().unwrap();
+    assert_eq!(m.g.api_as(&second, "POST", "/model-providers/oa/approve-credential-change", decide(old)).await.status, 409);
+    assert_eq!((m.openai(&chat("hello")).await.status, other.with(|d| d.seen.len())), (200, 0));
+
+    // A second person puts it in effect: prompts go to the new place with the credential stored for it.
+    m.g.api_as(&second, "POST", "/model-providers/oa/approve-credential-change", decide(&mark)).await.ok();
+    let p = get().await;
+    assert_eq!(
+        (&p["base_url"], &p["credential"]["usable"], &p["credential_change"]),
+        (&json!(format!("{there}/mock/openai/v1")), &json!(true), &Value::Null),
+        "{p}"
+    );
+    m.openai(&chat("hello")).await;
+    let seen = other.with(|d| d.seen.clone());
+    assert_eq!((seen.len(), seen[0].header("authorization")), (1, Some("Bearer sk-for-the-new-place-5678")));
+    assert_eq!(m.g.api_as(&second, "POST", "/model-providers/oa/approve-credential-change", decide(&mark)).await.status, 409);
+
+    // A new secret for the same host is no other setting, and does not wait.
+    let r = m.g.api("PUT", "/model-providers/oa/credential", json!({ "secret": KEY })).await;
+    assert_eq!((r.status, &r.body["credential_change"]), (200, &Value::Null), "{}", r.body);
+    // No credential at all is another one. Turned down, the provider keeps what it has.
+    let r = m.g.api("PUT", "/model-providers/oa/credential", json!({ "secret": "" })).await;
+    assert_eq!((r.status, &r.body["credential_change"]["credential"]), (202, &json!("removed")), "{}", r.body);
+    let mark = r.body["credential_change"]["mark"].as_str().unwrap().to_string();
+    m.g.api_as(&second, "POST", "/model-providers/oa/reject-credential-change", decide(&mark)).await.ok();
+    let p = get().await;
+    assert_eq!((&p["credential"]["stored"], &p["credential_change"]), (&json!(true), &Value::Null), "{p}");
+    // Another kind of provider waits like another address.
+    let mut as_anthropic = provider(&there, json!(["mock-small"]));
+    as_anthropic["format"] = "anthropic".into();
+    assert_eq!(m.g.api("PUT", "/model-providers/oa", as_anthropic).await.status, 202);
+    assert_eq!(get().await["format"], "openai");
+
+    // A provider that no route uses carries nobody's prompts: its address is changed at once.
+    let unused =
+        json!({ "slug": "x", "name": "X", "format": "openai", "base_url": format!("{}/mock/openai/v1", m.mock_url), "models": [] });
+    m.g.api("POST", "/model-providers", unused.clone()).await.ok();
+    let mut moved = unused;
+    moved["base_url"] = format!("{there}/mock/openai/v1").into();
+    assert_eq!(m.g.api("PUT", "/model-providers/x", moved).await.status, 200);
+
+    // Once no route uses the provider, its credential is one person's again. What waited was stored beside
+    // another state of it, so it ends with a record and cannot be approved afterwards.
+    let waiting = get().await["credential_change"]["mark"].as_str().unwrap().to_string();
+    assert_eq!(m.g.api("DELETE", "/model-routes/llm", Value::Null).await.status, 204);
+    let r = m.g.api("PUT", "/model-providers/oa/credential", json!({ "secret": "" })).await;
+    assert_eq!((r.status, &r.body["credential_change"]), (200, &Value::Null), "{}", r.body);
+    assert_eq!(m.g.api_as(&second, "POST", "/model-providers/oa/approve-credential-change", decide(&waiting)).await.status, 409);
+    let ended: Vec<Value> =
+        m.g.audit("limit=1000").await.into_iter().filter(|r| r["action"] == "model_provider.credential.ended").collect();
+    assert_eq!((ended.len(), &ended[0]["detail"]["mark"]), (1, &json!(waiting)), "{ended:?}");
+
+    // The records name who stored, who decided and where prompts would go, and hold no credential.
+    let records = m.g.audit("limit=1000").await;
+    let of = |action: &str| records.iter().filter(|r| r["action"] == action).count();
+    assert_eq!(
+        (of("model_provider.credential.proposed"), of("model_provider.credential.approved"), of("model_provider.credential.rejected")),
+        (4, 1, 1)
+    );
+    let approved = records.iter().find(|r| r["action"] == "model_provider.credential.approved").unwrap();
+    assert_eq!(
+        (&approved["actor"], &approved["detail"]["stored_by"], &approved["detail"]["credential"]),
+        (&json!("operator:rita"), &json!("operator:bootstrap"), &json!("new")),
+        "{approved}"
+    );
+    let all = json!(records).to_string();
+    assert!(!all.contains("sk-for-the-new-place") && !all.contains(KEY), "a credential is in a record");
+}
+
+#[tokio::test]
+async fn without_two_person_review_an_administrator_moves_a_provider_alone() {
+    let m = start_models(&[]).await;
+    let other = Mock::default();
+    let there = serve(mock_models::router(other.clone())).await;
+    let moved = json!({ "slug": "oa", "name": "Mock OpenAI", "format": "openai", "base_url": format!("{there}/mock/openai/v1"), "models": ["mock-small"] });
+    let r = m.g.api("PUT", "/model-providers/oa", moved).await;
+    assert_eq!(
+        (r.status, &r.body["credential_change"], &r.body["base_url"]),
+        (200, &Value::Null, &json!(format!("{there}/mock/openai/v1"))),
+        "{}",
+        r.body
+    );
+    assert_eq!(m.g.api("PUT", "/model-providers/oa/credential", json!({ "secret": "" })).await.status, 200);
+}

@@ -43,6 +43,8 @@ The key is stored with `PUT /api/model-providers/{id}/credential` or in the cons
 
 Providers, routes and budgets are changed by an administrator. Every operator can read them, without the key.
 
+**Where prompts go, under two-person review.** Prompts and answers are the most sensitive thing the gateway carries. With [two-person review](governance.md#reviews) on, for a provider that a route uses, another address, another kind of provider, a first key or no key at all is not one administrator's to put in effect. The request is answered `202` with `"waits": true`, the provider keeps the address and the key it has, and the providers page shows what it holds beside what it would hold. A key stored while another address waits is sealed for that address and waits with it, so a second person decides once. Someone else with the `reviewer` or the `admin` role approves it (`POST /api/model-providers/{id}/approve-credential-change` with the change's `mark`) or turns it down (`.../reject-credential-change`); whoever stored it gets 403 on approving and may take it back. A new key for the same host does not wait: a leaked key is replaced at once. A provider that no route uses carries nobody's prompts and is changed at once. A change that was stored beside an address or key the provider no longer has cannot be approved and is taken away with a record. The records are `model_provider.credential.proposed`, `.approved`, `.rejected` and `.ended`; none holds a key.
+
 ## Routes
 
 ![The page of model routes: one route with who may call which model, and each agent's usage and budget for today](images/models.png)

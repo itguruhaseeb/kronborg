@@ -90,8 +90,60 @@ pub struct Provider {
     pub credential_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_at: Option<String>,
+    /// Another address, another kind of provider or another state of its credential that waits
+    /// for a second person. Until then the provider keeps what it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_change: Option<ProviderWaits>,
     #[serde(default)]
     pub created_at: String,
+}
+
+/// Where a provider's prompts would go and with which credential, stored by one person and waiting
+/// for another. Prompts are the most sensitive thing the gateway carries, so with two-person review
+/// nobody alone sends those of a route that is in use to another place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderWaits {
+    pub base_url: String,
+    pub format: Format,
+    /// The credential that comes with it, sealed for the host of `base_url`. Never shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
+    /// The provider would hold no credential.
+    #[serde(default)]
+    pub removes: bool,
+    pub by: String,
+    pub at: String,
+    /// Names exactly this change, so that a decision is about it and no other.
+    pub mark: String,
+    /// What the provider had when this was stored, as `Provider::setting` names it. A decision is
+    /// about the change beside that, so over anything else it fits nothing.
+    pub against: String,
+}
+
+impl ProviderWaits {
+    /// What the API shows of it: everything but the credential.
+    pub fn shown(&self, p: &Provider) -> serde_json::Value {
+        let credential = match (&self.sealed, self.removes) {
+            (Some(_), _) => "new",
+            (None, true) => "removed",
+            (None, false) => "kept",
+        };
+        serde_json::json!({ "base_url": self.base_url, "format": self.format, "credential": credential, "by": self.by, "at": self.at,
+            "mark": self.mark, "lapsed": self.against != p.setting() })
+    }
+}
+
+impl Provider {
+    /// Whether the stored credential is for the host the provider has now. One for another host is sent nowhere.
+    pub fn credential_usable(&self) -> bool {
+        self.sealed.is_some() && self.credential_origin == crate::egress::origin(&self.base_url)
+    }
+
+    /// Where prompts go, how they are spoken, and whether a credential goes with them. A new
+    /// secret for the same host is no other setting.
+    pub fn setting(&self) -> String {
+        format!("{}|{}|{}", self.format.as_str(), self.base_url, if self.credential_usable() { "credential" } else { "none" })
+    }
 }
 
 /// Who may use which models of a route.

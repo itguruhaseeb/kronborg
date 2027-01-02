@@ -731,3 +731,58 @@ async fn a_token_without_the_admin_role_is_told_by_the_plan_and_refused_by_the_g
     assert!(format!("{e:#}").contains("403"), "{e:#}");
     assert_eq!(g.api("GET", "/model-providers/oa", Value::Null).await.ok()["models"], json!(["small", "large"]));
 }
+
+#[tokio::test]
+async fn under_two_person_review_a_providers_new_address_is_applied_as_a_change_that_waits() {
+    let g = common::start_with(&["--two-person-review"]).await;
+    with_models(&g).await;
+    let mut at = files::Gateway::new(&g.url, ADMIN);
+    let dir = tempfile::tempdir().unwrap();
+    files::export(&at, dir.path()).await.unwrap();
+    edit(dir.path(), "model-providers/oa.yaml", "127.0.0.1:1/v1", "localhost:1/v1");
+    edit(dir.path(), "model-providers/oa.yaml", "env:OA_SECRET", "env:CARGO_MANIFEST_DIR");
+    edit(dir.path(), "model-providers/oa.yaml", "name: Models here", "name: Models there");
+
+    // The plan says before that both wait, and marks the address.
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!(
+        lines(&plan),
+        [
+            "change model-providers/oa name AtOnce",
+            "change model-providers/oa base_url WIDENS Waits",
+            "change model-providers/oa secret Waits"
+        ],
+        "{}",
+        plan.text()
+    );
+    let did = files::apply(&mut at, dir.path(), files::Allow { widening: true, ..allow() }, None).await.unwrap();
+    assert_eq!(
+        did.done,
+        [
+            "model-providers/oa: changed. Where its prompts go waits for a second person",
+            "model-providers/oa: its credential waits for a second person, to be stored"
+        ]
+    );
+    // The name is in effect; prompts go where they went, and one change waits with the new credential in it.
+    let p = g.api("GET", "/model-providers/oa", Value::Null).await.ok();
+    assert_eq!(
+        (&p["name"], &p["base_url"], &p["credential_change"]["credential"]),
+        (&json!("Models there"), &json!(format!("http://{}/v1", common::NOWHERE)), &json!("new")),
+        "{p}"
+    );
+    let mark = p["credential_change"]["mark"].clone();
+
+    // While it waits, the plan notes it and a second run sends nothing, so the change and its credential stay as stored.
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!((lines(&plan), plan.exit_code()), (vec!["change model-providers/oa base_url Note".to_string()], 0), "{}", plan.text());
+    assert!(plan.text().contains("already waits for a second person"), "{}", plan.text());
+    assert!(files::apply(&mut at, dir.path(), allow(), None).await.unwrap().done.is_empty());
+    assert_eq!(g.api("GET", "/model-providers/oa", Value::Null).await.ok()["credential_change"]["mark"], mark);
+
+    // Apply never approves. Once a second person has, the gateway has what the files say.
+    let second = g.operator("rita", &["reviewer"]).await;
+    g.api_as(&second, "POST", "/model-providers/oa/approve-credential-change", json!({ "mark": mark })).await.ok();
+    let plan = files::plan_for(&at, dir.path(), allow()).await.unwrap();
+    assert_eq!((lines(&plan), plan.exit_code()), (vec![], 0), "{}", plan.text());
+    assert!(!json!(g.audit("limit=1000").await).to_string().contains(env!("CARGO_MANIFEST_DIR")));
+}

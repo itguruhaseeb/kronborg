@@ -88,7 +88,7 @@ A change that lets more through then needs a person to add `--allow-widening` to
 
 ## Limits
 
-- Another address for a model provider is marked and needs `--allow-widening`, but it is in effect at once when applied, as when it is changed by hand: no second person is asked yet.
+- Another address for a model provider is marked and needs `--allow-widening`. Under two-person review, for a provider that a route uses, it then waits for a second person like a service's credential setting, and so do another kind of provider, a first credential and none at all; plan says so. Without two-person review it is in effect at once.
 - Model providers and routes were applied to a gateway in tests. No prompt was sent to a real provider through a route made this way.
 - Plan compares what the files can hold. What a reviewer decided about a revision at one gateway is not carried to another: a service applied to a second gateway waits there for its own review.
 - A setting for callers' own identity (`identity`) is written and sent as the API takes it. It has been run with an API key in a header only.
