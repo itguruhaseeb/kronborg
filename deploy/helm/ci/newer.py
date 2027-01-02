@@ -192,7 +192,7 @@ def make():
     revision = api("GET", f"/revisions/{now.get('revision') or third['revision']}")
     api("POST", f"/revisions/{revision['id']}/approve", {"content_hash": revision["content_hash"], "note": "CI: for the way back"}, token=second)
     status, answer = api("PUT", f"/services/{third['id']}/credential", {"identity": sign_in("openid profile email"), "secret": "only-for-this-example-connect"}, expect=None)
-    waits = (api("GET", f"/services/{third['id']}").get("sign_in_change") or {})
+    waits = (api("GET", f"/services/{third['id']}").get("credential_change") or {})
     check("a change waits on a third service too, and does not say that its setting is gone",
           status == 202 and waits.get("mark") and not waits.get("lapsed"), f"{status} {str(answer)[:300]} {str(waits)[:300]}")
     with open(os.open(args.state, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
@@ -265,18 +265,18 @@ def again():
     # The third service was written by the released version in between, which dropped the setting the change was stored beside.
     lapsed = state["lapsed"]
     shown = api("GET", f"/services/{lapsed['service']}")
-    change = shown.get("sign_in_change") or {}
+    change = shown.get("credential_change") or {}
     check("the released version's write is there, and the service has lost the sign-in setting that only this version knows",
           shown.get("owner") == "CI, through the release" and not shown.get("identity"), str(shown)[:600])
     check("the change that waited says that the setting it was stored beside is gone", change.get("lapsed") is True and change.get("mark") == lapsed["mark"], str(change)[:400])
-    approve = f"/services/{lapsed['service']}/approve-sign-in"
+    approve = f"/services/{lapsed['service']}/approve-credential-change"
     status, answer = api("POST", approve, {"mark": lapsed["mark"], "note": "CI: after the release wrote the service"}, expect=None, token=second)
     check("the second person is refused with 409 when they approve it, and told why",
           status == 409 and "a setting that the service no longer has" in str(answer), f"{status} {str(answer)[:400]}")
     shown = api("GET", f"/services/{lapsed['service']}")
-    check("the change is taken away, and the service has no sign-in setting", not shown.get("sign_in_change") and not shown.get("identity"), str(shown)[:600])
+    check("the change is taken away, and the service has no sign-in setting", not shown.get("credential_change") and not shown.get("identity"), str(shown)[:600])
     status, answer = api("POST", approve, {"mark": lapsed["mark"], "note": "CI: once more"}, expect=None, token=second)
-    ended = [r for r in api("GET", f"/audit?q={LAPSED}&limit=500") if r.get("action") == "sign_in.ended"]
+    ended = [r for r in api("GET", f"/audit?q={LAPSED}&limit=500") if r.get("action") == "service.credential.ended"]
     check("a second attempt is refused as well, and the end of the change is on record once, with the reason",
           status == 409 and len(ended) == 1 and "no longer has the setting" in str(ended[0].get("detail")), f"{status} {str(ended)[:500]}")
     one = api("GET", "/services")
