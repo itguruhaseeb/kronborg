@@ -497,6 +497,17 @@ async fn place(
                 }
             }
         }
+        // A reviewer's declaration goes along while the texts it was made for are the same. Where
+        // the vendor changed the tool or the tool that undoes it, the new revision has none, and the
+        // reviewer is shown what was declared before.
+        let (mut declared, mut declared_before) = (BTreeMap::new(), BTreeMap::new());
+        for (name, d) in live.iter().flat_map(|l| &l.declared).filter(|(name, _)| live.is_some_and(|l| l.declaration(name).is_some())) {
+            if d.fits(&catalog, name) {
+                declared.insert(name.clone(), d.clone());
+            } else if catalog.tools.iter().any(|t| t.name == *name) {
+                declared_before.insert(name.clone(), d.clone());
+            }
+        }
         let r = Revision {
             id: new_id("rev"),
             service_id: svc.id.clone(),
@@ -507,6 +518,8 @@ async fn place(
             diff: live.map(|l| diff(&l.catalog, &catalog)),
             catalog: catalog.clone(),
             overrides,
+            declared,
+            declared_before,
             origin: source.into(),
             created_by: by.into(),
             edited_by: vec![],

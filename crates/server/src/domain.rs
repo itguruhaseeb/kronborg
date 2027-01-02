@@ -1,6 +1,7 @@
 //! What the gateway stores. Every type here is a JSON document in the database.
 
-use kronborg_compiler::{Catalog, CatalogDiff, DataClass, Risk, Severity, Tool};
+use kronborg_compiler::effect::{Class, Effect, Scope, State, Undo, UndoKind};
+use kronborg_compiler::{Binding, Catalog, CatalogDiff, DataClass, Declared, Risk, Severity, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -526,6 +527,67 @@ pub struct Override {
     pub description: Option<String>,
 }
 
+/// What a reviewer declares about a tool of an upstream MCP server: whether what it does can be
+/// undone, and with which tool of the same server. MCP has no field in which a vendor could say
+/// it, so this is the reviewer's word and is shown as that.
+///
+/// It holds for the text it was made for. `tool_hash` and `undo_hash` are the definitions of the
+/// tool and of its undo as the reviewer saw them; for any other text there is no declaration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Declaration {
+    pub class: Class,
+    /// The tool of the same service that undoes it, by its name in the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<String>,
+    /// ISO 8601 duration for which the undo stays possible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<String>,
+    pub by: String,
+    pub at: String,
+    pub tool_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_hash: Option<String>,
+}
+
+impl Declaration {
+    /// The risk that the declared class stands for, as an accepted `x-effect` of that class would.
+    pub fn risk(&self) -> Risk {
+        match self.class {
+            Class::Read => Risk::Read,
+            Class::Irreversible => Risk::Destructive,
+            _ => Risk::Write,
+        }
+    }
+
+    /// Whether it was made for these texts: the tool's, and its undo's where it names one.
+    pub fn fits(&self, catalog: &Catalog, name: &str) -> bool {
+        let has = |n: &str, hash: &str| {
+            catalog.tools.iter().any(|t| t.name == n && t.hash == hash && t.effect.is_none() && matches!(t.binding, Binding::Mcp { .. }))
+        };
+        has(name, &self.tool_hash)
+            && match (&self.undo, &self.undo_hash) {
+                (Some(u), Some(h)) => has(u, h),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    /// The part of it that the gateway's handling of effects can work with. "Can be undone" with no
+    /// tool named has none: nothing at the gateway undoes it, and the class alone is shown.
+    fn effect(&self, idempotent: bool) -> Option<Effect> {
+        let (state, undo) = match (self.class, &self.undo) {
+            (Class::Read, _) => (State::None, None),
+            (Class::Irreversible, _) => (State::Change, None),
+            (class, Some(u)) => {
+                let by = if class == Class::Reversible { UndoKind::Restore } else { UndoKind::Compensate };
+                (State::Change, Some(Undo { by, operation_id: u.clone(), within: self.within.clone(), tool: Some(u.clone()) }))
+            }
+            (_, None) => return None,
+        };
+        Some(Effect { state, idempotent, undo, external: vec![], scope: Scope::One, preview: None })
+    }
+}
+
 /// An immutable candidate for what agents see. Going live takes an explicit approval.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Revision {
@@ -539,6 +601,15 @@ pub struct Revision {
     pub catalog_hash: String,
     #[serde(default)]
     pub overrides: BTreeMap<String, Override>,
+    /// A reviewer's declarations for tools of an upstream MCP server, by tool name. They are no
+    /// part of `overrides`, which a gateway of 0.2 refuses to read with a field it does not know:
+    /// that gateway reads past this and shows the tools as it always did.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub declared: BTreeMap<String, Declaration>,
+    /// Declarations of the revision before this one that no longer hold, because the vendor changed
+    /// the text they were made for. Shown to the reviewer beside the tool, and nothing else.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub declared_before: BTreeMap<String, Declaration>,
     #[serde(default)]
     pub diff: Option<CatalogDiff>,
     /// `upload`, `edit` or `drift`.
@@ -610,8 +681,18 @@ impl CredentialSeen {
 impl Revision {
     /// Covers everything of the revision that a reviewer approves.
     pub fn content_hash(&self) -> String {
-        let v = serde_json::json!([self.base_url, self.catalog_hash, self.overrides]);
+        // A revision without a declaration has the hash it had before there were any.
+        let v = match self.declared.is_empty() {
+            true => serde_json::json!([self.base_url, self.catalog_hash, self.overrides]),
+            false => serde_json::json!([self.base_url, self.catalog_hash, self.overrides, self.declared]),
+        };
         crate::crypto::token_hash(&kronborg_compiler::canonical(&v))
+    }
+
+    /// The reviewer's declaration for a tool, where there is one and it was made for the texts in
+    /// this revision.
+    pub fn declaration(&self, name: &str) -> Option<&Declaration> {
+        self.declared.get(name).filter(|d| d.fits(&self.catalog, name))
     }
 
     /// What an approval names: the revision, and the credential its calls would carry. Approving
@@ -634,9 +715,31 @@ impl Revision {
 
     /// The tool as agents see it, with overrides applied.
     pub fn effective(&self, t: &Tool) -> Tool {
+        self.effective_while(t, &std::collections::HashSet::new())
+    }
+
+    /// The same while the source is known to say something else about the tools in `differing`: a
+    /// check found their text changed, or found them gone, and no reviewer has decided yet. A
+    /// reviewer's declaration for such a tool, or one that names such a tool as the undo, was made
+    /// for a text that the vendor no longer serves, so it does not hold in the meantime.
+    pub fn effective_while(&self, t: &Tool, differing: &std::collections::HashSet<String>) -> Tool {
         let mut t = t.clone();
         let o = self.overrides.get(&t.name);
         let mut changed = o.is_some();
+        // Only the revision says what a reviewer declared, never the stored definition.
+        t.declared = None;
+        let holds = |d: &&Declaration| !differing.contains(&t.name) && d.undo.as_ref().is_none_or(|u| !differing.contains(u));
+        if let Some(d) = self.declaration(&t.name).filter(holds) {
+            t.effect = d.effect(t.idempotent);
+            t.declared = Some(Declared { class: d.class, by: d.by.clone(), undo_hash: d.undo_hash.clone() });
+            // The declaration sets the risk as an accepted declaration of the API would, with one
+            // exception: a tool rated destructive stays that, so that "changes nothing" from a
+            // reviewer never takes the person's yes away from a tool the vendor marks destructive.
+            if t.risk != Risk::Destructive {
+                t.risk = d.risk();
+            }
+            changed = true;
+        }
         // A preview is the claim that one form of the call changes nothing, which lets that form skip
         // the confirmation. Like every claim that asks for less caution, it counts only once a
         // reviewer has accepted it, by name. Until then the tool has no preview.

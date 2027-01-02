@@ -68,6 +68,7 @@ pub fn catalog(title: &str, version: &str, tools: &[Value]) -> Catalog {
             sensitive,
             findings,
             effect: None,
+            declared: None,
             quality: 0,
             est_tokens: 0,
             hash: String::new(),

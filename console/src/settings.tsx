@@ -81,6 +81,7 @@ export function SignInSettings({ me }: { me: Me }) {
   const setting = useApi<TokenSetting>("/settings/operator-tokens");
   const [issued, setIssued] = useState<{ token: string; name: string } | null>(null);
   const sessions = useApi<OpenSession[]>("/sessions");
+  const known = useApi<{ names: Record<string, string>; kept_days: number }>("/people");
   const act = useAction();
   const s = setting.data;
   const people = [...new Set((sessions.data ?? []).map((x) => x.person))];
@@ -235,6 +236,43 @@ export function SignInSettings({ me }: { me: Me }) {
             </table>
           ) : (
             <p className="pad note">Nobody is signed in through the company's sign-in.</p>
+          )}
+        </Panel>
+      )}
+      {s?.provider && (
+        <Panel
+          title="Names kept for display"
+          note={`What your company's sign-in called each person when they last signed in. Pages show it beside the subject, and nothing is decided by it. A name goes ${known.data?.kept_days ?? 90} days after the person last signed in, or here at once. A person who signs in again is known by name again.`}
+        >
+          {Object.keys(known.data?.names ?? {}).length ? (
+            <table className="sessions">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Person</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {Object.entries(known.data?.names ?? {}).map(([p, name]) => (
+                  <tr key={p}>
+                    <td>
+                      <bdi>{name}</bdi>
+                    </td>
+                    <td className="mono">{p}</td>
+                    <td className="actions">
+                      <Confirm
+                        label="Forget the name"
+                        sure={`${p} is shown without a name from now on.`}
+                        onYes={async () => (await api("POST", "/people/forget", { person: p }), known.reload(), sessions.reload())}
+                      />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <p className="pad note">No name is kept.</p>
           )}
         </Panel>
       )}

@@ -124,6 +124,25 @@ jobs:
           curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080/readyz
       - name: The end-to-end test passes against the cluster, through both replicas
         run: examples/orders/e2e.py --url http://127.0.0.1:8080 --token "$TOKEN" --api http://demo-api:9100 --api-direct http://127.0.0.1:9100
+      - name: With a limit on the age of audit records set through the chart, nothing younger is removed
+        run: |
+          set -euo pipefail
+          pods='{range .items[*]}{.spec.containers[0].env[?(@.name=="KRONBORG_AUDIT_RETENTION_DAYS")].value}{" "}{.status.startTime}{"\n"}{end}'
+          kubectl get pods -l app.kubernetes.io/name=kronborg -o jsonpath="$pods" > "$RUNNER_TEMP/retention"
+          cat "$RUNNER_TEMP/retention"
+          [ "$(wc -l < "$RUNNER_TEMP/retention")" -ge 2 ] && ! grep -qv '^1 ' "$RUNNER_TEMP/retention" || { echo "Not every replica has the limit of one day"; exit 1; }
+          # A replica removes what is past its time two minutes after it started, and every hour from then.
+          # Three minutes after the youngest one started, each has had its turn.
+          youngest="$(cut -d' ' -f2 "$RUNNER_TEMP/retention" | sort | tail -1)"
+          left=$(( $(date -d "$youngest" +%s) + 180 - $(date +%s) ))
+          if [ "$left" -gt 0 ]; then sleep "$left"; fi
+          curl -fsS -H "authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/audit/verify > "$RUNNER_TEMP/verify.json"
+          python3 - "$RUNNER_TEMP/verify.json" <<'PY'
+          import json, sys
+          v = json.load(open(sys.argv[1]))
+          print(f"{v['records']} records in {len(v['chains'])} chains, {v['removed']} removed, verifies: {v['ok']}")
+          sys.exit(0 if v["ok"] and v["removed"] == 0 and v["records"] > 100 else 1)
+          PY
       # What an operator does on the day of a release, and on the day a release has to be taken back:
       # the last released chart with its image on a database of its own, then this chart with the image
       # built above over it, then back. The end-to-end test runs at each of the three, by the version

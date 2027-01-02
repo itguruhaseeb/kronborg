@@ -1753,8 +1753,17 @@ fn revision_view(r: &Revision, slug: &str, seen: &CredentialSeen, reader: &str) 
                         "accepted": accepted, "preview": x.preview,
                         "preview_accepted": x.preview.is_some() && accepted && o.is_some_and(|o| o.accept_preview) })
             });
+            // What a reviewer here declared for a tool whose vendor has no way to say it, what was
+            // declared for the text before this one, and whether this tool can have a declaration.
+            let mine = |d: &crate::domain::Declaration| {
+                json!({ "class": d.class, "undo": d.undo, "within": d.within, "within_spoken": d.within.as_deref().map(kronborg_compiler::effect::spoken),
+                        "by": d.by, "at": d.at })
+            };
             json!({ "name": t.name, "exposed_name": exposed_name(slug, &t.name), "enabled": r.enabled(t), "risk": e.risk,
-                    "description": e.description, "est_tokens": e.est_tokens, "declared": declared })
+                    "description": e.description, "est_tokens": e.est_tokens, "declared": declared,
+                    "reviewer_declares": matches!(t.binding, kronborg_compiler::Binding::Mcp { .. }) && t.effect.is_none(),
+                    "reviewer_declared": r.declaration(&t.name).map(mine),
+                    "reviewer_declared_before": r.declared_before.get(&t.name).filter(|_| r.declaration(&t.name).is_none()).map(mine) })
         })
         .collect();
     v
@@ -1791,7 +1800,68 @@ async fn get_revision(State(app): State<App>, op: Operator, Path(id): Path<Strin
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchRevision {
+    #[serde(default)]
     overrides: BTreeMap<String, Override>,
+    /// A reviewer's declaration for each named tool, or `null` to take it away.
+    #[serde(default)]
+    declared: BTreeMap<String, Option<Declare>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declare {
+    class: kronborg_compiler::effect::Class,
+    #[serde(default)]
+    undo: Option<String>,
+    #[serde(default)]
+    within: Option<String>,
+}
+
+/// Checks a reviewer's declaration against the revision it is made in, and binds it to the texts
+/// of the tool and of its undo as they are there.
+fn declaration(r: &Revision, name: &str, d: Declare, by: &str) -> Result<crate::domain::Declaration, ApiError> {
+    use kronborg_compiler::{Binding, effect::Class};
+    let of_vendor = |t: &&kronborg_compiler::Tool| matches!(t.binding, Binding::Mcp { .. }) && t.effect.is_none();
+    let Some(tool) = r.catalog.tools.iter().find(|t| t.name == name) else {
+        return Err(bad(format!("There is no tool named {name}.")));
+    };
+    if !of_vendor(&tool) {
+        return Err(bad(format!(
+            "A reviewer can declare this only for a tool of an upstream MCP server, which has no way to say it. \
+             {name} comes from an API definition: add x-effect to the operation there."
+        )));
+    }
+    let undoable = matches!(d.class, Class::Reversible | Class::Compensable);
+    if !undoable && (d.undo.is_some() || d.within.is_some()) {
+        return Err(bad("Only a tool that can be undone or made good can name a tool that does it, and for how long."));
+    }
+    if d.within.is_some() && d.undo.is_none() {
+        return Err(bad("For how long it can be undone counts only together with the tool that undoes it."));
+    }
+    if d.within.as_deref().is_some_and(|w| !kronborg_compiler::effect::duration(w)) {
+        return Err(bad("For how long it can be undone is written as an ISO 8601 duration, such as P7D or PT12H."));
+    }
+    let undo = match &d.undo {
+        None => None,
+        Some(u) if u == name => return Err(bad("A tool cannot be its own undo.")),
+        Some(u) => match r.catalog.tools.iter().find(|t| t.name == *u).filter(of_vendor) {
+            Some(t) => Some(t),
+            None => {
+                return Err(bad(format!(
+                    "The tool that undoes it has to be a tool of the same MCP server. There is no such tool named {u}."
+                )));
+            }
+        },
+    };
+    Ok(crate::domain::Declaration {
+        class: d.class,
+        undo: d.undo,
+        within: d.within,
+        by: by.into(),
+        at: now(),
+        tool_hash: tool.hash.clone(),
+        undo_hash: undo.map(|t| t.hash.clone()),
+    })
 }
 
 async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<String>, Json(b): Json<PatchRevision>) -> Api {
@@ -1825,6 +1895,27 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
             r.overrides.insert(name, o);
         }
     }
+    // The word on whether a vendor's tool can be undone is a reviewer's, and is shown as that.
+    if !b.declared.is_empty() {
+        need(&op, Role::Reviewer)?;
+    }
+    for (name, d) in b.declared {
+        match d {
+            // Taking one away also takes away what was shown as declared before.
+            None => {
+                r.declared.remove(&name);
+                r.declared_before.remove(&name);
+            }
+            Some(d) => {
+                let d = declaration(&r, &name, d, &op.label)?;
+                r.declared.insert(name, d);
+            }
+        }
+    }
+    // A declaration that names an undo stands on that tool's text. One that was made for another
+    // text of it does not hold, and is not kept in what gets approved.
+    let catalog = &r.catalog;
+    r.declared.retain(|name, d| d.fits(catalog, name));
     if !r.edited_by.contains(&op.label) {
         r.edited_by.push(op.label.clone());
     }
@@ -1832,7 +1923,8 @@ async fn patch_revision(State(app): State<App>, op: Operator, Path(id): Path<Str
         return Err(conflict("Someone decided on this revision a moment ago."));
     }
     let s = find_service(&app, &r.service_id).await?;
-    log(&app, &op, "revision.edit", &s.slug, json!({ "revision": r.number, "overrides": r.overrides })).await?;
+    log(&app, &op, "revision.edit", &s.slug, json!({ "revision": r.number, "overrides": r.overrides,
+        "declared": r.declared.iter().map(|(k, d)| (k.clone(), json!({ "class": d.class, "undo": d.undo, "within": d.within }))).collect::<serde_json::Map<_, _>>() })).await?;
     let seen = credential_seen(&app, &s).await?;
     let mut v = revision_view(&r, &s.slug, &seen, &op.label);
     if let Some(to) = tokens_sent_to(&app, &seen, &r.base_url).await {
@@ -2112,7 +2204,10 @@ async fn get_server(State(app): State<App>, _op: Operator, Path(id): Path<String
                 .map(|t| {
                     json!({ "name": t.name, "title": t.tool.title, "risk": t.tool.risk, "service": t.service.service.name,
                             "est_tokens": t.tool.est_tokens, "description": t.tool.description, "digest": t.digest,
-                            "effect": t.tool.effect_in_force().map(|e| json!({ "class": e.class(), "summary": e.summary() })),
+                            "effect": match &t.tool.declared {
+                                Some(d) => Some(json!({ "class": crate::approvals::effect_text(t).0, "summary": crate::approvals::effect_text(t).1, "declared_by": d.by })),
+                                None => t.tool.effect_in_force().map(|e| json!({ "class": e.class(), "summary": e.summary() })),
+                            },
                             "allowed": l.grant(&caller, &t.name, t.tool.risk).is_some() })
                 })
                 .collect::<Vec<_>>()

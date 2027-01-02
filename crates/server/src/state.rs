@@ -241,24 +241,24 @@ impl Snapshot {
         let mut by_id: HashMap<String, Arc<LiveService>> = HashMap::new();
         for s in services {
             let Some(rev) = live.remove(&s.id) else { continue };
-            let mut withheld: HashSet<String> = HashSet::new();
-            if s.settings.quarantine_on_drift {
-                // The record holds until a reviewer decides, whatever happens to revisions.
-                withheld.extend(watches.get(&s.id).and_then(|w| w.drift.as_ref()).into_iter().flat_map(|d| d.tools.iter().cloned()));
-                // A revision from a check that waits stands for a difference too. A replica that
-                // still runs 0.1.0 raises one without a record.
-                for p in pending.iter().filter(|p| p.service_id == s.id && p.origin == "drift") {
-                    let d = diff(&rev.catalog, &p.catalog);
-                    withheld.extend(d.changed.into_iter().map(|c| c.name));
-                    withheld.extend(d.removed);
-                }
+            // The tools that a check found different at the source, while no reviewer has decided.
+            // The record holds until a reviewer decides, whatever happens to revisions.
+            let mut differing: HashSet<String> =
+                watches.get(&s.id).and_then(|w| w.drift.as_ref()).into_iter().flat_map(|d| d.tools.iter().cloned()).collect();
+            // A revision from a check that waits stands for a difference too. A replica that
+            // still runs 0.1.0 raises one without a record.
+            for p in pending.iter().filter(|p| p.service_id == s.id && p.origin == "drift") {
+                let d = diff(&rev.catalog, &p.catalog);
+                differing.extend(d.changed.into_iter().map(|c| c.name));
+                differing.extend(d.removed);
             }
+            let withheld: HashSet<String> = if s.settings.quarantine_on_drift { differing.clone() } else { HashSet::new() };
             let tools = rev
                 .catalog
                 .tools
                 .iter()
                 .filter(|t| rev.enabled(t) && !withheld.contains(&t.name))
-                .map(|t| Arc::new(rev.effective(t)))
+                .map(|t| Arc::new(rev.effective_while(t, &differing)))
                 .collect();
             let mut mismatch = false;
             let secret = secrets.remove(&s.id).and_then(|(bound, sealed)| {
@@ -379,7 +379,16 @@ fn expose(name: String, tool: Arc<Tool>, service: Arc<LiveService>, undo: Option
     });
     // A declaration reaches clients only once the tool's risk agrees with it.
     if let Some(e) = tool.effect_in_force() {
-        listing["_meta"][kronborg_compiler::effect::META_KEY] = e.meta(undo.as_deref());
+        let mut meta = e.meta(undo.as_deref());
+        // A reviewer at the gateway named a class and perhaps an undo. A client is told that much and
+        // whose word it is, and nothing that only a definition could say.
+        if tool.declared.is_some() {
+            meta = json!({ "class": meta["class"], "declaredBy": "reviewer" });
+            if let Some(u) = e.meta(undo.as_deref()).get("undo") {
+                meta["undo"] = u.clone();
+            }
+        }
+        listing["_meta"][kronborg_compiler::effect::META_KEY] = meta;
     }
     let digest = kronborg_compiler::digest::stamp(&mut listing);
     let index = crate::search::Index::new(&tool);

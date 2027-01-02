@@ -71,6 +71,9 @@ pub struct Request {
     pub effect: Option<String>,
     /// What the call does and whether it can be undone, in a sentence.
     pub effect_text: String,
+    /// The reviewer whose word the effect is, for a vendor's tool: as the gateway knows them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_by: Option<String>,
     /// The tool's compiled definition and published definition, which the request is bound to.
     pub definition: String,
     pub digest: String,
@@ -141,6 +144,9 @@ fn binding(app: &App, server: &LiveServer, caller: &Caller, tool: &Exposed, args
 
 /// What the call does and whether it can be undone, for a person who has to decide about it.
 pub fn effect_text(tool: &Exposed) -> (Option<&'static str>, String) {
+    if let Some(d) = &tool.tool.declared {
+        return declared_text(tool, d);
+    }
     let Some(e) = tool.tool.effect_in_force() else {
         // What an API says about itself counts once a reviewer has accepted it.
         let text = match tool.tool.effect {
@@ -175,6 +181,44 @@ pub fn effect_text(tool: &Exposed) -> (Option<&'static str>, String) {
         _ => text.push_str(" It can act on many items at once."),
     }
     (Some(e.class().as_str()), text)
+}
+
+/// Whose word a reviewer's declaration is. Wherever one is shown, this goes with it.
+pub fn declared_by(by: &str) -> String {
+    format!("Declared by the reviewer, not by the vendor: {}.", reviewer(by))
+}
+
+/// The reviewer as the gateway knows them, without the word that says how they signed in. The
+/// gateway's own words never hold a person's name: the console puts the name beside this where one
+/// is kept for display, so that forgetting a name reaches every page at once and nothing that
+/// leaves the gateway, such as the message to an approvals channel, carries one.
+pub fn reviewer(by: &str) -> String {
+    crate::show::label(by.strip_prefix("operator:").or(by.strip_prefix("user:")).unwrap_or(by))
+}
+
+/// The same for a tool of an upstream MCP server, where a reviewer at the gateway declared it.
+/// The reviewer named a class and nothing else, so nothing else is said.
+fn declared_text(tool: &Exposed, d: &kronborg_compiler::Declared) -> (Option<&'static str>, String) {
+    let on_server = tool.listing.pointer(&format!("/_meta/{}/undo/tool", effect::META_KEY.replace('/', "~1"))).and_then(Value::as_str);
+    let undo = tool.tool.effect.as_ref().and_then(|e| e.undo.as_ref());
+    let within = undo.and_then(|u| u.within.as_deref()).map(|w| format!(" for {}", effect::spoken(w))).unwrap_or_default();
+    let (class, text) = match (d.class, on_server, tool.tool.effect.as_ref()) {
+        (Class::Read, ..) => (Class::Read, "Changes nothing.".to_string()),
+        (Class::Irreversible, ..) => (Class::Irreversible, "Cannot be undone.".to_string()),
+        (Class::Reversible, Some(with), _) => (Class::Reversible, format!("Can be undone with {with}{within}.")),
+        (Class::Compensable, Some(with), _) => (Class::Compensable, format!("Can be made good with {with}{within}, but a trace remains.")),
+        // No tool was named: it can be undone, but at the vendor and not from here.
+        (Class::Reversible, None, None) => (Class::Reversible, "Can be undone, but not through the gateway.".to_string()),
+        (Class::Compensable, None, None) => {
+            (Class::Compensable, "Can be made good, but not through the gateway, and a trace remains.".to_string())
+        }
+        // A tool was named and is not within reach on this server.
+        (_, None, Some(_)) => (
+            Class::Irreversible,
+            "The tool named as its undo is not within reach on this server, so treat it as something that cannot be undone.".to_string(),
+        ),
+    };
+    (Some(class.as_str()), format!("{text} {}", declared_by(&d.by)))
 }
 
 /// A call that may run: an approver said yes to exactly this call, and that yes is now used up.
@@ -258,6 +302,7 @@ pub async fn look(app: &App, server: &LiveServer, caller: &Caller, tool: &Expose
                 risk: tool.tool.risk,
                 effect: effect.map(String::from),
                 effect_text,
+                declared_by: tool.tool.declared.as_ref().map(|d| d.by.clone()),
                 definition: tool.tool.hash.clone(),
                 digest: tool.digest.clone(),
                 argument_names: show::page(args, &tool.tool.input_schema, &[], true).lines.into_iter().map(|l| l.name).take(500).collect(),
@@ -627,7 +672,7 @@ async fn view(app: &App, op: &Operator, row: &ApprovalRow, whole: bool) -> Resul
         "agent": agent.map(|c| json!({ "id": c.id, "slug": c.slug, "name": c.name, "owner": c.owner, "purpose": c.purpose })),
         "server": { "slug": doc.server, "name": doc.server_name }, "service": doc.service,
         "tool": doc.tool, "title": show::label(&doc.title), "risk": doc.risk,
-        "effect": { "class": doc.effect, "text": doc.effect_text },
+        "effect": { "class": doc.effect, "text": doc.effect_text, "declared_by": doc.declared_by },
         "argument_names": doc.argument_names, "arguments_digest": doc.arguments_digest,
         "decided_by": doc.decided_by, "decided_at": doc.decided_at, "note": doc.note, "by_key_issuer": doc.by_key_issuer,
         "tool_changed": status == "waiting" && tool.is_none(),

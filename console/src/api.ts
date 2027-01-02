@@ -267,6 +267,16 @@ export interface Override {
   accept_preview?: boolean;
 }
 export type EffectClass = "read" | "reversible" | "compensable" | "irreversible";
+/** What a reviewer at the gateway declared about a tool of an upstream MCP server, which cannot say it itself. */
+export interface ReviewerDeclared {
+  class: EffectClass;
+  /** The tool of the same server that undoes it, by its name in the revision. */
+  undo?: string | null;
+  within?: string | null;
+  within_spoken?: string | null;
+  by: string;
+  at: string;
+}
 /** What the API definition declares a tool does. It is published to agents only while it is in force. */
 export interface Declared {
   class: EffectClass;
@@ -313,7 +323,11 @@ export interface Revision extends Omit<RevisionRow, "tools"> {
     /** The reader made the last change of it. With two-person review they cannot approve what carries it. */
     set_by_you?: boolean;
   };
-  effective: { name: string; exposed_name: string; enabled: boolean; risk: Risk; description: string; est_tokens: number; declared?: Declared | null }[];
+  effective: { name: string; exposed_name: string; enabled: boolean; risk: Risk; description: string; est_tokens: number; declared?: Declared | null;
+    /** A reviewer can declare whether this tool can be undone: it is a tool of an upstream MCP server. */
+    reviewer_declares?: boolean; reviewer_declared?: ReviewerDeclared | null;
+    /** What was declared for the text before this one. It holds no longer. */
+    reviewer_declared_before?: ReviewerDeclared | null }[];
   previous?: Record<string, Tool>;
   previous_base_url?: string;
   service: { id: string; slug: string; name: string; kind: string; source_set_by?: string[] | null };
@@ -377,7 +391,7 @@ export type ServerView = Server & {
     description: string;
     allowed: boolean;
     digest: string;
-    effect?: { class: EffectClass; summary: string } | null;
+    effect?: { class: EffectClass; summary: string; declared_by?: string } | null;
   }[];
 };
 export interface Key {
@@ -422,7 +436,7 @@ export interface ApprovalRequest {
   tool: string;
   title: string;
   risk: Risk;
-  effect: { class: string | null; text: string };
+  effect: { class: string | null; text: string; declared_by?: string | null };
   argument_names: string[];
   decided_by: string | null;
   decided_at: string | null;

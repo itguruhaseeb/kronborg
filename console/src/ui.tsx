@@ -376,6 +376,38 @@ export function Empty({ children }: { children: ReactNode }) {
   return <div className="empty">{children}</div>;
 }
 
+/** What the company's sign-in called each person when they last signed in, by the label the gateway knows them by. */
+let names: Record<string, string> = {};
+export const people = (known: Record<string, string>) => {
+  names = known;
+};
+/**
+ * A person as a page shows them: the name they signed in with, and beside it what the page showed before.
+ * Where no name is known, that alone. The name is for reading; everything goes by the label.
+ */
+export const named = (label: string | null | undefined, shown?: string) => {
+  const was = shown ?? label ?? "";
+  const name = names[label ?? ""];
+  return name && name !== was ? `${name} (${was})` : was;
+};
+
+/**
+ * A reviewer as a page shows them: what the gateway knows them by, without the word that says how they
+ * signed in, and before it the name they signed in with where one is kept. The gateway's own sentences
+ * never hold the name, so a forgotten name is gone from every page at once.
+ */
+export const reviewer = (label: string) => {
+  const by = label.replace(/^(operator|user):/, "");
+  const name = names[label];
+  return name && name !== by ? `${name} (${by})` : by;
+};
+/** A sentence of the gateway that ends by saying whose word it is: the same with that reviewer's name. */
+export const whose = (text: string, label?: string | null) => {
+  if (!label) return text;
+  const by = label.replace(/^(operator|user):/, "");
+  return text.endsWith(`: ${by}.`) ? `${text.slice(0, text.length - by.length - 1)}${reviewer(label)}.` : text;
+};
+
 export const list = (s: string) =>
   s
     .split(/[\s,]+/)

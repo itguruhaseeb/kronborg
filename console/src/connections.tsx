@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { type Connection, type Me, type MyConnections as Mine, type MyService, type Service, api } from "./api";
-import { Badge, Confirm, Empty, Panel, Problem, useAction, useApi, when } from "./ui";
+import { Badge, Confirm, Empty, Panel, Problem, useAction, useApi, when, named } from "./ui";
 
 /**
  * What the page says when the browser comes back from an API, by the word in the address.
@@ -277,8 +277,8 @@ export function ServiceConnections({ s, me }: { s: Service; me: Me }) {
               {rows.map((c) => (
                 <tr key={c.id}>
                   <td>
-                    {c.agent ? <a href={`#/agents/${c.agent}`}>{c.owner}</a> : <bdi>{c.owner}</bdi>}
-                    {c.made_by !== c.owner && <small>connected by {c.made_by}</small>}
+                    {c.agent ? <a href={`#/agents/${c.agent}`}>{c.owner}</a> : <bdi>{named(c.owner)}</bdi>}
+                    {c.made_by !== c.owner && <small>connected by {named(c.made_by)}</small>}
                   </td>
                   <td>
                     <Account c={c} />
@@ -368,7 +368,7 @@ export function AgentConnections({ agent, slug, connections, me, query, reload }
                   </td>
                   <td>
                     {when(c.since)}
-                    <small>by {c.made_by}</small>
+                    <small>by {named(c.made_by)}</small>
                   </td>
                   <td>{c.used ? when(c.used) : "–"}</td>
                   {admin && (
