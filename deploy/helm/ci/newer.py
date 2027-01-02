@@ -24,6 +24,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -74,6 +75,15 @@ def sign_in(scope):
 def make():
     # With two-person review on, whoever made a revision cannot approve it. So a second person approves here.
     second = api("POST", "/operators", {"name": "CI: the second person", "roles": ["reviewer"]})["token"]
+    # A replica learns of a new operator from the database within about a second. Until both have, the one that
+    # has not answers 401 to the new token, so wait until several requests in a row, spread over the replicas, know it.
+    known = 0
+    for _ in range(100):
+        known = known + 1 if api("GET", "/me", expect=None, token=second)[0] == 200 else 0
+        if known == 8:
+            break
+        time.sleep(0.1)
+    check("the second person's token is known to every replica within ten seconds", known == 8)
     service = api("POST", "/services", {"slug": SLUG, "name": "Orders, each caller as themselves", "owner": "CI",
                                         "source_url": f"{args.api}/openapi.json", "auth": {"type": "header", "name": "X-Api-Key"}, "secret": "demo-key"})
     identity = {"mode": "token_exchange", "token_url": args.token_url, "client_id": "kronborg-gateway", "audience": "orders-api", "scope": "orders"}
