@@ -55,7 +55,7 @@ The gateway must trust the issuer, with `KRONBORG_OIDC_ISSUERS`. Then, on the se
 |---|---|
 | **Token URL** | Where every caller's sign-in token is sent to be exchanged: the token endpoint of the identity provider. For Keycloak, `https://<host>/realms/<realm>/protocol/openid-connect/token`. Leave it empty to use the `token_endpoint` that the issuer publishes in its metadata |
 | **Client ID**, **Client secret** | The gateway's own client. The gateway signs in with HTTP basic authentication |
-| **Audience** | Whom the new token is for, as the identity provider names your API. May be empty where the scope decides it |
+| **Audience** | Whom the new token is for, as the identity provider names your API. May be empty where the scope decides it. Client ID, audience and scope are refused if they hold a character that cannot be seen |
 | **Scope** | What the new token may do at your API. May be empty |
 | **Issuer** | Whose sign-ins are exchanged. Leave it empty when the gateway trusts one issuer, which is then filled in |
 
@@ -121,6 +121,8 @@ After that they are not asked again. The gateway renews the API's token by itsel
 - **Tokens are encrypted with the master key**, bound to the service, the API's address, the token address and the person. They are in no log, trace, metric, audit record or answer of the management API, and no page shows them, also not to the person themselves. A token is of no use under another service or for another person, also to somebody who can write to the database.
 - **The API gets its own token and nothing else.** The person's company sign-in is never sent to the API or to its sign-in server.
 - **The addresses are encrypted.** The authorization, token and revocation addresses have to start with `https://`, pass the same [network rules](security.md) as an API's address, and a redirect from the token address is not followed. Plain `http://` is taken only inside the networks you opened with `KRONBORG_EGRESS_ALLOW`, and the review page then says so in red.
+- **What the API says about an account is cleaned before it is kept.** The account's id, its name and the scope come from the API's sign-in server and are shown on pages and in records. Control characters and characters that draw nothing or turn the direction of the text are taken out before they are stored, and a page draws each apart from the text around it. So none of them can be drawn as something it does not say. Whether two connections are the same account is told by the id exactly as it came, which is kept as a keyed digest and shown nowhere.
+- **Nobody is sent to an address that no reviewer approved.** An account can be connected only at a service that has a live revision. A setting that somebody saved on a service that is still waiting for review opens nothing.
 - **Nobody borrows an account.** A call with an agent's key has no person, and is refused with `no_person`. It never runs with the account of the agent's owner or of whoever set the agent up. An approver who undoes a call does not act with their own account either, see below.
 - **Two replicas never use one refresh token twice.** A replica claims the renewal in the database before it asks, and the others wait for its result. This matters at APIs that take each refresh token once and end the account's access when they see one again.
 
@@ -142,10 +144,10 @@ On the service's page, under **Credential**, choose **Each caller as themselves,
 
 | Field | What it is |
 |---|---|
-| **Authorization URL** | Where a person signs in at the API and gives the access |
-| **Token URL** | Where the gateway gets the tokens and renews them |
+| **Authorization URL** | Where a person signs in at the API and gives the access. It may carry what that server needs besides, such as a tenant. It must not set what the gateway sets itself on every sign-in: `response_type`, `client_id`, `redirect_uri`, `scope`, `state`, `code_challenge`, `code_challenge_method` and `nonce` |
+| **Token URL** | Where the gateway gets the tokens and renews them. No address may carry a fragment, the part after `#` |
 | **Client ID**, **Client secret** | The gateway's client at the API |
-| **Scope** | What the gateway asks for, for every person. May be empty, and the API then decides |
+| **Scope** | What the gateway asks for, for every person. May be empty, and the API then decides. Like the client ID, it is refused if it holds a character that cannot be seen, such as a line break inside a word or a zero-width character |
 | **The secret is sent** | In the Authorization header (HTTP basic authentication), or in the form. The API's documentation says which it takes |
 | **Revocation URL** | Where the gateway hands tokens back when a connection ends ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)). Leave it empty if the API has none |
 | **Issuer** | The name the API's sign-in server gives itself in its answers, if it gives one. Keycloak does: `https://<host>/realms/<realm>` |
@@ -172,9 +174,9 @@ curl -X PUT "$URL/api/services/$SERVICE/credential" -H "Authorization: Bearer $T
 
 ### Who may sign in to connect
 
-A person whose groups give no console role is normally not let in to the console. While at least one service connects accounts, such a person is let in, and gets a session that reaches four things: who they are, their own connections, connecting and ending one, and signing out. Every other address of the management API answers 403, and the console shows them the one page.
+A person whose groups give no console role is normally not let in to the console. While at least one service that a reviewer approved connects accounts, such a person is let in, and gets a session that reaches four things: who they are, their own connections, connecting and ending one, and signing out. Every other address of the management API answers 403, and the console shows them the one page.
 
-The session is recorded, renewed and ended like every session. It is listed on **Sign-in** under **Signed in now** with no role, and an administrator can end it there. When the last service that connects accounts stops doing so, such sessions end at their next renewal, and such a person is not let in again.
+The session is recorded, renewed and ended like every session. It is listed on **Sign-in** under **Signed in now** with no role, and an administrator can end it there. When the last service that connects accounts stops doing so, such sessions end at their next renewal, and such a person is not let in again. A service counts only while it has a live revision: a setting that a publisher saved and no reviewer approved lets nobody in.
 
 ### Accounts for agents
 
@@ -203,6 +205,7 @@ A connection is gone from the gateway whether or not the API takes the tokens ba
 
 - **A call that waited for approval runs with the caller's account as it is when it runs.** If the account was disconnected while the call waited, the approved call does not run, and the caller is told where to connect. Nobody is asked to approve a call that has no account to go out with.
 - **An [undo](governance.md#undo) goes out with the account of whoever made the call**, and never with the account of the operator who presses the button. The undo page says so, and the record names the operator and whom they acted as. If that account is not connected any more, the undo is not offered and the page says why. The gateway does not make it with anybody else's.
+- **An undo goes out only with the account the call ran with.** If the caller has since connected another account at the API, the undo is not offered and the page says that the person is now connected as another account. It is asked again at the moment of the undo, of the connection whose token is about to be sent, so a request that is sent directly is refused and nothing reaches the API. A caller who connects the same account again can be undone for as before. Where the API's token does not name the account, the gateway cannot tell that a new connection is the same one, and does not offer the undo after the caller connected again.
 
 ### Outcomes with a connected account
 

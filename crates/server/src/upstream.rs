@@ -112,6 +112,10 @@ pub enum UpstreamError {
     /// The caller is told where to connect one; these words are for a record only.
     #[error("No account is connected for this caller at this service, so the call was not sent.")]
     ConnectionNeeded,
+    /// The call had to go out with one account and no other, and the caller is connected as
+    /// another one now, or as one that cannot be told to be the same.
+    #[error("The caller is now connected as another account at this service, so the call was not sent.")]
+    AnotherAccount,
 }
 
 impl UpstreamError {
@@ -128,6 +132,7 @@ impl UpstreamError {
             Self::Identity(_) => "identity_refused",
             Self::IdentityUnavailable(_) => "identity_unavailable",
             Self::ConnectionNeeded => "connection_needed",
+            Self::AnotherAccount => "another_account",
         }
     }
 }
@@ -159,6 +164,10 @@ pub struct Whom<'a> {
     /// Whose connected account is used where people connect their own: `user:<issuer>#<subject>`
     /// or `agent:<id>` (`connections::owner_of`).
     pub owner: Option<&'a str>,
+    /// The account the call has to go out with and no other, where that is known beforehand: an
+    /// undo goes out with the account of the call that it undoes. Checked against the connection
+    /// whose token is about to be sent, so nothing that happens before that moment gets past it.
+    pub account: Option<&'a crate::connections::Account>,
 }
 
 /// The token a call goes out with in place of the service's shared credential.
@@ -217,7 +226,13 @@ pub async fn call(
                 ));
             }
             Some(match (crate::connections::settings(Some(identity)), whom.owner) {
-                (Some(_), Some(owner)) => AsCaller::Connected(crate::connections::token_for(app, svc, owner).await?),
+                (Some(_), Some(owner)) => {
+                    let connected = crate::connections::token_for(app, svc, owner).await?;
+                    if whom.account.is_some_and(|then| !then.same(&connected.which())) {
+                        return Err(UpstreamError::AnotherAccount);
+                    }
+                    AsCaller::Connected(connected)
+                }
                 _ => AsCaller::Exchanged(exchange(app, &rt, svc, identity, whom.person).await?),
             })
         }
@@ -537,6 +552,12 @@ pub async fn token_address(app: &App, token_url: &str, issuer: &str) -> Result<S
 /// the operator opened. `sent` says what is sent, for the message. `Ok(true)` where it is encrypted.
 pub async fn encrypted_way(app: &App, address: &str, sent: &str) -> Result<bool, String> {
     let u = app.egress.check(address).map_err(|e| e.to_string())?;
+    if u.fragment().is_some() {
+        return Err(
+            "it contains a fragment, the part after #. That part is never sent, so it does not belong in an address the gateway calls"
+                .into(),
+        );
+    }
     let encrypted = u.scheme() == "https";
     if !encrypted && !app.egress.inside(&u).await {
         return Err(format!(
@@ -606,13 +627,20 @@ fn provider_words(v: &Value, never: &[&str]) -> (String, String) {
     (code, words.trim().to_string())
 }
 
-/// The `sub` that a token names, where the token is a JWT. Nothing is verified: the API verifies
-/// the token, and this is read for the record.
-pub(crate) fn subject_of(token: &str) -> Option<String> {
+/// The `sub` that a token names, exactly as the token says it, where the token is a JWT. Nothing
+/// is verified: the API verifies the token. It is text from outside and is shown nowhere as it
+/// is: `subject_of` is what a record and a page get.
+pub(crate) fn raw_subject(token: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
-    v["sub"].as_str().map(|s| s.chars().take(200).collect())
+    v["sub"].as_str().map(String::from)
+}
+
+/// The `sub` that a token names, for the record and for a page: cleaned like every text from
+/// outside that is shown (`signin::shown`) and cut short. A subject of nothing that draws is none.
+pub(crate) fn subject_of(token: &str) -> Option<String> {
+    raw_subject(token).map(|s| crate::signin::shown(&s, 200)).filter(|s| !s.is_empty())
 }
 
 async fn client_token(

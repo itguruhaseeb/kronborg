@@ -65,7 +65,7 @@ function One({ s, madeFor, asked, reload }: { s: MyService; madeFor: string; ask
             Connected{s.account_name || s.account ? <> as <bdi className={s.account_name ? undefined : "mono"}>{s.account_name || s.account}</bdi></> : ""} since{" "}
             {when(s.since)}.{" "}
             {s.used ? `Last used ${when(s.used)}.` : "Not used yet."}
-            {s.scope && <> It may do this there: <span className="mono">{s.scope}</span>.</>}{" "}
+            {s.scope && <> It may do this there: <bdi className="mono">{s.scope}</bdi>.</>}{" "}
             {s.renews
               ? "The gateway renews it by itself until you disconnect it, or until it has not been used for a long time."
               : `${s.service_name} gave nothing to renew it with, so you will be asked to connect again when it runs out.`}
@@ -182,7 +182,11 @@ function Account({ c }: { c: Connection }) {
   return (
     <>
       <bdi>{c.account_name}</bdi>
-      {c.account && c.account !== c.account_name && <small className="mono">{c.account}</small>}
+      {c.account && c.account !== c.account_name && (
+        <small className="mono">
+          <bdi>{c.account}</bdi>
+        </small>
+      )}
     </>
   );
 }
@@ -260,7 +264,8 @@ export function AgentConnections({ agent, slug, connections, me, query, reload }
   const came = useArrival(query);
   const { data } = useApi<Service[]>("/services");
   const { busy, error, run } = useAction();
-  const offered = data?.filter((s) => s.identity?.mode === "user_connection") ?? [];
+  // An account is connected only at a service that a reviewer approved: the gateway sends nobody to an address that nobody reviewed.
+  const offered = data?.filter((s) => s.identity?.mode === "user_connection" && s.live) ?? [];
   const admin = me.roles.includes("admin");
   const [choice, setChoice] = useState("");
   // Nothing to show where no service works this way and nothing is connected.

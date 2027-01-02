@@ -10,7 +10,7 @@
 //! one address of its API, one token endpoint and one owner, so it opens nowhere else. And a
 //! connection that ends leaves the database with the record of why.
 
-use crate::admin::{Api, ApiError, bad, missing, need};
+use crate::admin::{Api, ApiError, bad, conflict, missing, need};
 use crate::audit::{Event, Stored, Together};
 use crate::auth::Operator;
 use crate::codeflow::{self, FlowError, Pending, Provider};
@@ -25,7 +25,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -149,11 +149,18 @@ fn context(service_id: &str, api_origin: &str, token_url: &str, owner: &str) -> 
     format!("connection|{}|{}|{}|{}", part(service_id), part(api_origin), part(token_url), part(owner))
 }
 
+/// Whether people can connect an account at the service: it is set so, and a reviewer approved a
+/// revision of it that is live. A setting that somebody saved on a service that nobody approved
+/// opens nothing: nobody is sent to its authorization address and nobody is let in for it.
+fn connects(s: &Service) -> bool {
+    s.live_revision.is_some() && settings(s.identity.as_ref()).is_some()
+}
+
 /// Whether any service lets people connect an account. While one does, a person without a
 /// console role may sign in, to reach their own connections and nothing else.
 pub async fn offered(app: &App) -> bool {
     match app.db.list::<Service>(Table::Services).await {
-        Ok(all) => all.iter().any(|s| settings(s.identity.as_ref()).is_some()),
+        Ok(all) => all.iter().any(connects),
         Err(e) => {
             tracing::error!(error = %e, "cannot read the services, so nobody without a role is let in");
             false
@@ -229,6 +236,46 @@ pub struct Connected {
     pub subject: Option<String>,
     /// The token as it is stored, to tell later whether it is still the one that was used.
     sealed: String,
+    /// The row's `account_key`.
+    account: String,
+}
+
+impl Connected {
+    /// Which account this is, to compare with the one a call was made with.
+    pub fn which(&self) -> Account {
+        Account { connection: self.id.clone(), key: self.account.clone() }
+    }
+}
+
+/// Which account a connection stands for, kept with a call so that it can be told later whether
+/// its caller is still connected as the same one. It holds nothing that can be read or shown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    /// The connection's id. A connection never changes its account, and connecting again makes a new one.
+    pub connection: String,
+    /// A keyed digest of the account's id exactly as the API's token says it. Empty where the token names none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+}
+
+impl Account {
+    /// Whether `now` is surely the account this one is: the same connection, or another
+    /// connection whose token names the same account. Where the token names none, a new
+    /// connection cannot be told to be the same account, and is not taken for it.
+    pub fn same(&self, now: &Account) -> bool {
+        self.connection == now.connection || (!self.key.is_empty() && self.key == now.key)
+    }
+}
+
+/// Which account `owner` is connected as at the service now, if any.
+pub async fn account_at(app: &App, service_id: &str, owner: &str) -> Result<Option<Account>, UpstreamError> {
+    match app.db.connection(service_id, owner).await {
+        Ok(row) => Ok(row.map(|r| Account { connection: r.id, key: r.account_key })),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot read a connection");
+            Err(UpstreamError::IdentityUnavailable("the gateway could not read its connections".into()))
+        }
+    }
 }
 
 /// Whether `owner` has a connection at the service. Asked before anybody is asked to approve a call.
@@ -277,7 +324,7 @@ pub async fn token_for(app: &App, svc: &LiveService, owner: &str) -> Result<Conn
                 tracing::warn!(error = %e, "cannot note that a connection was used");
             }
             let subject = (!row.upstream_subject.is_empty()).then(|| row.upstream_subject.clone());
-            return Ok(Connected { id: row.id, token: token.into(), subject, sealed: row.access });
+            return Ok(Connected { id: row.id, token: token.into(), subject, sealed: row.access, account: row.account_key });
         }
         if row.refresh.is_empty() {
             end(app, &row, "gateway", "its token ran out, and the API's authorization server gave nothing to renew it with").await;
@@ -355,7 +402,7 @@ pub async fn token_for(app: &App, svc: &LiveService, owner: &str) -> Result<Conn
         let expires = tokens.expires_in.filter(|s| *s > 0).map_or(0, |s| now() + s);
         if app.db.connection_renewed(&row.id, &access, &next, expires, claim).await.map_err(down)? {
             let subject = (!row.upstream_subject.is_empty()).then(|| row.upstream_subject.clone());
-            return Ok(Connected { id: row.id, token: tokens.access_token.into(), subject, sealed: access });
+            return Ok(Connected { id: row.id, token: tokens.access_token.into(), subject, sealed: access, account: row.account_key });
         }
         // The connection ended meanwhile, or this replica held the answer for longer than its claim lasted. Asked again.
     }
@@ -606,6 +653,15 @@ async fn service_by_slug(app: &App, slug: &str) -> Result<Service, ApiError> {
     all.into_iter().find(|s| s.slug == slug && settings(s.identity.as_ref()).is_some()).ok_or_else(|| missing("service"))
 }
 
+/// The same for connecting an account, which needs a service that a reviewer approved.
+async fn service_to_connect(app: &App, slug: &str) -> Result<Service, ApiError> {
+    let svc = service_by_slug(app, slug).await?;
+    if !connects(&svc) {
+        return Err(conflict("No revision of this service is approved and live yet, so nobody can connect an account at it."));
+    }
+    Ok(svc)
+}
+
 async fn record(app: &App, actor: &str, action: &str, target: &str, outcome: &str, detail: Value) {
     let e = Event { kind: "admin", actor: actor.into(), action: action.into(), target: target.into(), outcome: outcome.into(), detail };
     if let Err(e) = app.audit.record(e).await {
@@ -621,10 +677,15 @@ fn account_name(token: &str) -> Option<String> {
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload.trim_end_matches('=')).ok()?;
     let claims: Value = serde_json::from_slice(&bytes).ok()?;
     ["preferred_username", "email", "upn", "login", "username", "name"].iter().find_map(|claim| {
-        let name: String = claims[*claim].as_str()?.chars().filter(|c| !c.is_control() && !crate::signin::unseen(*c)).take(120).collect();
-        let name = name.trim().to_string();
+        let name = crate::signin::shown(claims[*claim].as_str()?, 120);
         (!name.is_empty()).then_some(name)
     })
+}
+
+/// The scope that a token answer names, as it is stored and shown: its words with one space
+/// between them, cleaned like every text from outside that a page shows, and not long.
+fn scope_shown(scope: &str) -> String {
+    crate::signin::shown(&scope.split_whitespace().collect::<Vec<_>>().join(" "), 500)
 }
 
 fn row_json(app: &App, row: &ConnectionRow, services: &[Service]) -> Value {
@@ -666,7 +727,8 @@ async fn mine(State(app): State<App>, headers: HeaderMap, Query(q): Query<Mine>)
         .filter(|s| settings(s.identity.as_ref()).is_some())
         .filter_map(|s| {
             let row = rows.iter().find(|r| r.service == s.id);
-            if row.is_none() && who.roles.is_empty() && s.slug != q.service {
+            // A service that nobody approved is not offered. A connection that is there is always shown.
+            if row.is_none() && (!connects(s) || (who.roles.is_empty() && s.slug != q.service)) {
                 return None;
             }
             let mut v = json!({ "service": s.slug, "service_name": s.name, "connected": row.is_some() });
@@ -699,7 +761,7 @@ struct Start {
 /// for this person and for this service.
 async fn start(State(app): State<App>, headers: HeaderMap, Json(b): Json<Start>) -> Api<Response> {
     let who = person(&app, &Method::POST, &headers).await?;
-    let svc = service_by_slug(&app, &b.service).await?;
+    let svc = service_to_connect(&app, &b.service).await?;
     let set = settings(svc.identity.as_ref()).expect("found by its setting");
     let mine = person_owner(&who.issuer, &who.subject);
     let (owner, back) = if b.agent.is_empty() {
@@ -855,9 +917,15 @@ async fn callback(
         access: app.keys.seal(&ctx, tokens.access_token.as_bytes()),
         refresh: tokens.refresh_token.as_deref().map(|t| app.keys.seal(&ctx, t.as_bytes())).unwrap_or_default(),
         expires_at: tokens.expires_in.filter(|s| *s > 0).map_or(0, |s| at + s),
-        scope: tokens.scope.clone().unwrap_or_else(|| set.scope.to_string()).chars().take(500).collect(),
+        // What the API's authorization server says about the account is text from outside, and pages show it:
+        // the scope, the account's id and its name are cleaned by one rule before they are stored.
+        scope: scope_shown(tokens.scope.as_deref().unwrap_or(set.scope)),
         upstream_subject: crate::upstream::subject_of(&tokens.access_token).unwrap_or_default(),
         account_name: tokens.id_token.as_deref().and_then(account_name).or_else(|| account_name(&tokens.access_token)).unwrap_or_default(),
+        // Whether two connections are one account is told by the id as it came, whole, and never by what is shown.
+        account_key: crate::upstream::raw_subject(&tokens.access_token)
+            .map(|s| app.keys.digest(&format!("account|{s}")))
+            .unwrap_or_default(),
         created_at: at,
         used_at: at,
         renewing_until: 0,
@@ -978,6 +1046,31 @@ mod tests {
     fn token(claims: Value) -> String {
         let part = |v: Value| base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, v.to_string());
         format!("{}.{}.signature", part(json!({ "alg": "none" })), part(claims))
+    }
+
+    #[test]
+    fn an_account_is_the_same_only_where_that_is_sure() {
+        let account = |connection: &str, key: &str| Account { connection: connection.into(), key: key.into() };
+        // The same connection is the same account, whether or not the API's token names it.
+        assert!(account("con_1", "k").same(&account("con_1", "k")));
+        assert!(account("con_1", "").same(&account("con_1", "")));
+        // Another connection of the account that the token names is the same account.
+        assert!(account("con_1", "k").same(&account("con_2", "k")));
+        // Another account is not, and neither is a new connection where no token says whose it is.
+        assert!(!account("con_1", "k").same(&account("con_2", "other")));
+        assert!(!account("con_1", "").same(&account("con_2", "")));
+        assert!(!account("con_1", "k").same(&account("con_2", "")));
+        assert!(!account("con_1", "").same(&account("con_2", "k")));
+        // Kept with a call, it holds nothing to read: an id of the gateway's own and a digest.
+        assert_eq!(serde_json::to_value(account("con_1", "")).unwrap(), json!({ "connection": "con_1" }));
+    }
+
+    #[test]
+    fn the_scope_is_stored_as_words_with_nothing_unseen() {
+        assert_eq!(scope_shown(" a.read\n\tb.write  c "), "a.read b.write c");
+        assert_eq!(scope_shown("\u{202e}a.read\u{200b} b\u{0007}.write\u{2028}\u{e0041}"), "a.read b.write");
+        assert_eq!(scope_shown(&"s ".repeat(600)).chars().count(), 499);
+        assert_eq!(scope_shown("\u{200b} \u{feff}"), "");
     }
 
     #[test]

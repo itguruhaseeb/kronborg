@@ -315,6 +315,49 @@ async fn a_token_of_another_issuer_goes_nowhere() {
     assert_eq!(refused[0]["detail"]["identity"], json!({ "mode": "token_exchange" }));
 }
 
+/// The subject of an exchanged token is text from the identity provider, and the record of every
+/// call carries it. It is cleaned like every text from outside that a page shows.
+#[tokio::test]
+async fn the_subject_of_an_exchanged_token_is_cleaned_for_the_record() {
+    let idp = issuer().await;
+    let g = start_with(&["--oidc-issuers", &idp.url]).await;
+    let (seen, base, at) = stand_ins().await;
+    ready(&g, &base, &at, json!({})).await;
+    // It turns the text, draws nothing, rings a bell, breaks the line and hides in a tag.
+    let odd = for_the_api("\u{202e}bob\u{200b}\u{0007}\u{2028}\u{e0041}\u{2066}", 1);
+    *seen.answer.lock().unwrap() = Some((
+        200,
+        json!({ "access_token": odd, "token_type": "Bearer", "expires_in": 300,
+        "issued_token_type": "urn:ietf:params:oauth:token-type:access_token" }),
+    ));
+    let r = tool(&g, &person(&idp, &g, "bob", json!({})), "who_whoami", json!({})).await;
+    assert_eq!(r["isError"], false, "{r}");
+    flush(&g.app).await;
+    let call = &g.audit("kind=call&limit=1").await[0];
+    assert_eq!(call["detail"]["identity"]["upstream_subject"], "up-bob", "{call}");
+    let all = serde_json::to_string(&g.audit("").await).unwrap();
+    for c in ['\u{202e}', '\u{200b}', '\u{2028}', '\u{e0041}', '\u{2066}'] {
+        assert!(!all.contains(c), "U+{:04X} is in the audit log", c as u32);
+    }
+    assert!(!all.contains("\\u0007"), "a control character is in the audit log");
+
+    // A subject of nothing that draws is no subject.
+    let nothing = {
+        let part = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
+        format!("{}.{}.made-by-the-stand-in", part(json!({ "alg": "none" })), part(json!({ "sub": "\u{200b}\u{202e}" })))
+    };
+    *seen.answer.lock().unwrap() = Some((
+        200,
+        json!({ "access_token": nothing, "token_type": "Bearer", "expires_in": 300,
+        "issued_token_type": "urn:ietf:params:oauth:token-type:access_token" }),
+    ));
+    let r = tool(&g, &person(&idp, &g, "carol", json!({})), "who_whoami", json!({})).await;
+    assert_eq!(r["isError"], false, "{r}");
+    flush(&g.app).await;
+    let call = &g.audit("kind=call&limit=1").await[0];
+    assert_eq!(call["detail"]["identity"], json!({ "mode": "token_exchange", "issuer": idp.url, "subject": "carol" }), "{call}");
+}
+
 /// What an identity provider says about a refusal is text from outside. It is shown cut and quoted,
 /// and without anything that is a token or a secret or has the shape of one, also where the provider
 /// repeats what it was sent.
@@ -635,6 +678,26 @@ async fn the_setting_is_checked() {
             "an issuer that is not trusted",
             json!({ "identity": with(json!({ "issuer": "https://other.example" })), "secret": SECRET }),
             "not among the trusted ones",
+        ),
+        (
+            "a token address with a fragment",
+            json!({ "identity": with(json!({ "token_url": format!("{at}/token#x") })), "secret": SECRET }),
+            "fragment",
+        ),
+        (
+            "a client ID with a line break",
+            json!({ "identity": with(json!({ "client_id": "kronborg\nx" })), "secret": SECRET }),
+            "Client ID: it contains",
+        ),
+        (
+            "an audience with a character that turns the text",
+            json!({ "identity": with(json!({ "audience": "who\u{202e}-api" })), "secret": SECRET }),
+            "Audience: it contains",
+        ),
+        (
+            "a scope with a character that draws nothing",
+            json!({ "identity": with(json!({ "scope": "things\u{200b}.read" })), "secret": SECRET }),
+            "Scope: it contains",
         ),
     ] {
         let r = g.api("PUT", &put, body).await;

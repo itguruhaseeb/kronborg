@@ -72,6 +72,9 @@ struct Kept {
     /// each caller's own account: the caller of the call, as `connections::owner_of` names them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner: Option<String>,
+    /// Which account that was when the call ran. The undo goes out with that account and no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<connections::Account>,
     /// The last undo that was started: who, when, and how it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<Last>,
@@ -155,6 +158,12 @@ pub async fn keep(
         return None;
     }
     let owner = if connects(undo_service) { Some(connections::owner_of(caller)?) } else { None };
+    // The account the caller is connected as, at the service of the undo tool, at this moment: the call has just
+    // run with it where the two tools are of one service. Without one there is nothing to undo with later.
+    let account = match &owner {
+        Some(owner) => Some(connections::account_at(app, &undo_service.id, owner).await.ok()??),
+        None => None,
+    };
     let plain = canonical(&Value::Object(args.clone()));
     if plain.len() > MAX_ARGUMENT_BYTES {
         return None;
@@ -192,6 +201,7 @@ pub async fn keep(
         argument_names: args.keys().cloned().collect(),
         arguments_digest: app.keys.digest(&plain),
         owner,
+        account,
         last: None,
         tries: 0,
     };
@@ -323,15 +333,27 @@ fn standing(app: &App, row: &UndoRow, doc: &Kept) -> Result<(Arc<LiveServer>, Ar
 async fn standing_now(app: &App, row: &UndoRow, doc: &Kept) -> Result<(Arc<LiveServer>, Arc<Exposed>), String> {
     let (server, undo) = standing(app, row, doc)?;
     if let (Some(owner), Some(_)) = (&doc.owner, connections::settings(undo.service.service.identity.as_ref())) {
-        match connections::exists(app, &undo.service.service.id, owner).await {
-            Ok(true) => {}
-            Ok(false) => return Err(gone(&row.caller, &undo.service.service.name)),
+        match connections::account_at(app, &undo.service.service.id, owner).await {
+            Ok(Some(now)) if doc.account.as_ref().is_some_and(|then| then.same(&now)) => {}
+            Ok(Some(_)) => return Err(another(&row.caller, &undo.service.service.name)),
+            Ok(None) => return Err(gone(&row.caller, &undo.service.service.name)),
             Err(_) => {
                 return Err("The gateway cannot read its connections right now, so it cannot say whether this call can be undone.".into());
             }
         }
     }
     Ok((server, undo))
+}
+
+/// Why a call cannot be undone whose caller has since connected another account. Said too where
+/// the gateway cannot tell that it is the same one: the API's token does not name the account.
+fn another(caller: &str, service: &str) -> String {
+    format!(
+        "This call was made with the account that {caller} had connected at {} then. {caller} is now connected as another account there, \
+         or as one that the gateway cannot tell to be the same. The undo would have to be made with the account of the call, \
+         and the gateway does not make it with any other.",
+        show::label(service)
+    )
 }
 
 /// Why a call cannot be undone whose caller's account is no longer connected.
@@ -639,7 +661,8 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
         let traceparent = format!("00-{}-{span}-01", hex(&crate::crypto::random_bytes::<16>()));
         // No person: an undo is never made with the sign-in of the operator who asks for it, and
         // never with an account of theirs. Where callers connect an account, it is the caller's.
-        let whom = upstream::Whom { person: None, owner: doc.owner.as_deref() };
+        // And it is the account the call ran with: asked again of the connection whose token is about to be sent.
+        let whom = upstream::Whom { person: None, owner: doc.owner.as_deref(), account: doc.account.as_ref() };
         let sent = upstream::call(&app, &undo.service, &undo.tool, &filled, &traceparent, whom).await;
         let ms = (began.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
         if let Ok(Some(who)) = sent.as_ref().map(|r| r.acted_as.as_deref()) {
@@ -686,6 +709,7 @@ async fn run(State(app): State<App>, op: Operator, Path(id): Path<String>, body:
                         ("not_sent", "open", None, text)
                     }
                     UpstreamError::ConnectionNeeded => ("not_sent", "open", None, gone(&caller, &undo.service.service.name)),
+                    UpstreamError::AnotherAccount => ("not_sent", "open", None, another(&caller, &undo.service.service.name)),
                     _ => ("unknown", "unknown", None, text),
                 }
             }
