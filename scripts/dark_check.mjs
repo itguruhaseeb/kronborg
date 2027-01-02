@@ -104,13 +104,22 @@ async function approveWarned(browser) {
     await page.click("button[type=submit]");
     await page.waitForSelector("main h1");
     await page.goto(`${url}/#/revisions/${toApprove.revision}`);
+    await page.waitForSelector("main h1");
+    // What the record will say was shown has to be on the page: the warning, and the line beside the button that points to it.
+    const drawn = async (words) => (await page.locator("main p.notice.bad, main small").filter({ hasText: words }).first().isVisible().catch(() => false));
+    await page.getByRole("button", { name: "Approve and publish" }).waitFor({ timeout: 15000 });
+    if (!(await drawn("leads to the same machine as the API"))) return void problems.push("the review of the service whose token address leads to the API's machine does not show the warning about it");
+    if (!(await drawn("Read the warning under Credential"))) return void problems.push("beside the button that approves, nothing points to the warning about the token address");
     const answered = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith(`/revisions/${toApprove.revision}/approve`), { timeout: 15000 });
     await page.getByRole("button", { name: "Approve and publish" }).click();
     const answer = await answered;
     if (!answer.ok()) return void problems.push(`the approval of the service with the warning, pressed in the page, was refused (${answer.status()}: ${(await answer.json().catch(() => ({}))).error ?? ""})`);
+    // The console goes on to the service's page, which keeps saying it for as long as it is true.
+    await page.waitForFunction(() => location.hash.startsWith("#/services/"), null, { timeout: 15000 });
+    await page.locator("main p.notice.bad").filter({ hasText: "leads to the same machine as this service's API" }).first().waitFor({ timeout: 15000 }).catch(() => problems.push("the page of the approved service does not show the warning about its token address"));
     const shown = await shownIn();
     if (shown?.warning_shown !== true) return void problems.push(`the approval of the service with the warning has no record that the warning was shown (${JSON.stringify(shown ?? null)})`);
-    return `The approval of the service with the warning was pressed in the page at 390 px: the gateway took it, and its record names ${shown.at} and says that the warning was shown.`;
+    return `The approval of the service with the warning was pressed in the page at 390 px, with the warning on it: the gateway took it, and its record names ${shown.at} and says that the warning was shown.`;
   } finally {
     await context.close();
   }
