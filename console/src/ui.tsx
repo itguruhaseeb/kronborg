@@ -260,6 +260,20 @@ export function Field({ label, hint, children }: { label: string; hint?: ReactNo
   );
 }
 
+/**
+ * A value to read or copy, laid out as a field. It is not a label: a label gives all of its text,
+ * the hint too, to a button inside as that button's name.
+ */
+export function Shown({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
+  return (
+    <div className="field">
+      <span>{label}</span>
+      {children}
+      {hint && <small>{hint}</small>}
+    </div>
+  );
+}
+
 const ICON: Record<string, string> = { good: "✓", warn: "!", bad: "✕", plain: "•" };
 
 export function Badge({ tone = "plain", children }: { tone?: "good" | "warn" | "bad" | "plain"; children: ReactNode }) {
@@ -284,7 +298,8 @@ export function Modal({ title, onClose, children, wide }: { title: string; onClo
     d?.showModal();
     // A dialog opens with the focus on its first control, which is the button that closes it.
     // Typing is to start at once, so the first field takes the focus when there is one.
-    d?.querySelector<HTMLElement>("input:not([type='checkbox']), select, textarea")?.focus();
+    // Without moving what is shown: a dialog that is longer than the screen is read from its top.
+    d?.querySelector<HTMLElement>("input:not([type='checkbox']), select, textarea")?.focus({ preventScroll: true });
     return () => d?.close();
   }, []);
   return (

@@ -112,10 +112,14 @@ function CredentialPanel({ r }: { r: Revision }) {
       );
   } else if (i && i.mode === "user_connection") {
     const plain = [i.authorization_url, i.token_url, i.revocation_url].filter((a) => a?.startsWith("http://"));
+    // An upstream MCP server where each person signs in names the server that every token is for.
+    const server = !!i.resource;
     says = (
       <>
-        The API sees each caller as themselves, with an account that the person connects. A person signs in at{" "}
-        <span className="mono">{i.authorization_url}</span> and gives the access. The gateway gets tokens at{" "}
+        {server
+          ? "The server sees each caller as themselves, with the account that the person signed in with there."
+          : "The API sees each caller as themselves, with an account that the person connects."}{" "}
+        A person signs in at <span className="mono">{i.authorization_url}</span> and gives the access. The gateway gets tokens at{" "}
         <span className="mono">{i.token_url}</span> as the client <span className="mono">{i.client_id}</span>
         {i.scope ? (
           <>
@@ -130,8 +134,23 @@ function CredentialPanel({ r }: { r: Revision }) {
             When a connection ends it hands them back at <span className="mono">{i.revocation_url}</span>.
           </>
         ) : (
-          <>No address is set to hand tokens back, so a connection that ends here stays valid at the API until it runs out there.</>
+          <>No address is set to hand tokens back, so a connection that ends here stays valid at the {server ? "server" : "API"} until it runs out there.</>
         )}{" "}
+        {server && (
+          <>
+            Every token is asked for <span className="mono">{i.resource_as || i.resource}</span> and sent to{" "}
+            <span className="mono">{i.resource}</span> only.{" "}
+            {i.found_at ? (
+              <>
+                The gateway read these addresses from the server itself, at <span className="mono">{i.found_at}</span>, and reads them again at
+                every check: if the server names others later, nobody new is signed in until a reviewer has looked.
+              </>
+            ) : (
+              <>These addresses were written by hand, so the gateway does not compare them with what the server publishes.</>
+            )}{" "}
+            The tools below were listed with the reading account, which no call ever goes out with.{" "}
+          </>
+        )}
         A call by a person who has not connected does not run and says where to connect. A call with an agent's key is refused unless an
         administrator connected an account for that agent. Set{who}.
       </>

@@ -11,7 +11,7 @@ const SERIES = [
 ] as const;
 type Key = (typeof SERIES)[number]["key"];
 
-/** The gateway says which calls it stopped itself: those never reached the API. The rest that did not complete failed past it. */
+/** The gateway says which calls it ended itself: nothing of those ran at an API. The rest that did not complete failed past it. */
 const group = (h: Overview["hours"][number]): Key => (h.outcome === "ok" ? "ok" : h.stopped ? "stopped" : "failed");
 
 const nice = (n: number) => {

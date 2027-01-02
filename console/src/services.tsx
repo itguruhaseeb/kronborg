@@ -1,7 +1,7 @@
-import { type ReactNode, useState } from "react";
-import { type Auth, type Identity, type Me, type Service, type Settings, api } from "./api";
-import { ServiceConnections } from "./connections";
-import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, StatusBadge, count, go, num, slugify, useAction, useApi, when } from "./ui";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import { ApiError, type Auth, type Identity, type Me, type Service, type Settings, type SignInFound, api } from "./api";
+import { ServiceConnections, cameBack, connect, useArrival } from "./connections";
+import { Badge, Confirm, Copy, Empty, Field, Modal, Page, Panel, Problem, Shown, StatusBadge, count, go, num, slugify, useAction, useApi, when } from "./ui";
 
 export function AuthFields({ auth, secret, onAuth, onSecret }: { auth: Auth; secret: string; onAuth: (a: Auth) => void; onSecret: (s: string) => void }) {
   const pick = (type: string) => {
@@ -59,6 +59,153 @@ export function AuthFields({ auth, secret, onAuth, onSecret }: { auth: Auth; sec
   );
 }
 
+/** Addresses, each under what it is for. They are long, so each has a line of its own at every width. */
+function Where({ rows }: { rows: [string, ReactNode][] }) {
+  return (
+    <dl className="where">
+      {rows.map(([what, address]) => (
+        <div key={what}>
+          <dt>{what}</dt>
+          <dd>{address}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+const typed = (x?: string) => <span className="mono">{x ?? ""}</span>;
+const plainHttp = (addresses: (string | undefined)[]) => addresses.filter((a): a is string => !!a?.startsWith("http://"));
+
+/** How the sign-in server takes the client secret, where it takes it both ways. */
+function SecretWay({ ways, way, onWay }: { ways: ("basic" | "post")[]; way: "basic" | "post"; onWay: (w: "basic" | "post") => void }) {
+  if (ways.length < 2) return null;
+  return (
+    <Field label="The secret is sent">
+      <select value={way} onChange={(e) => onWay(e.target.value as "basic" | "post")}>
+        <option value="basic">In the Authorization header</option>
+        <option value="post">In the form</option>
+      </select>
+    </Field>
+  );
+}
+
+/**
+ * The second step of registering an MCP server that asks each person to sign in: what the gateway
+ * read from the server about where, and the client that an operator registered there.
+ */
+function SignInStep({
+  name,
+  found,
+  stale,
+  busy,
+  error,
+  onBack,
+  onAgain,
+  onRegister,
+}: {
+  name: string;
+  found: SignInFound;
+  stale: boolean;
+  busy: boolean;
+  error: string;
+  onBack: () => void;
+  onAgain: () => void;
+  onRegister: (client: string, secret: string, way: "basic" | "post") => void;
+}) {
+  const [client, setClient] = useState("");
+  const [secret, setSecret] = useState("");
+  const [way, setWay] = useState<"basic" | "post">(found.client_auth[0] ?? "basic");
+  const plain = plainHttp([found.authorization_url, found.token_url, found.revocation_url]);
+  const others = found.others ?? [];
+  const can = found.client_auth.length > 0;
+  // The step takes the place of the first one in a dialog that is open: it is read from its top,
+  // addresses first, and a reader that follows the focus starts there too.
+  const top = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    top.current?.closest("dialog")?.scrollTo(0, 0);
+    top.current?.focus({ preventScroll: true });
+  }, []);
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        onRegister(client, secret, way);
+      }}
+    >
+      <p className="note" ref={top} tabIndex={-1}>
+        {name || "This server"} answers only to a person who signed in there. So each person will sign in with their own account, and the
+        server sees who is calling. The gateway read where people sign in from the server itself. Look at the addresses before you go on:
+        your people will type their passwords there.
+      </p>
+      <Where
+        rows={[
+          ["People sign in at", typed(found.authorization_url)],
+          ["The gateway gets tokens at", typed(found.token_url)],
+          ["Tokens are handed back at", found.revocation_url ? typed(found.revocation_url) : "Nowhere: the server names no address for that."],
+          ["The sign-in server calls itself", typed(found.issuer)],
+          ["Every person is asked for", found.scope ? typed(found.scope) : "No scope by name, so the server decides what it gives."],
+          ["Read from", typed(found.found_at)],
+        ]}
+      />
+      {others.length > 0 && (
+        <p className="note">
+          The server names {others.length === 1 ? "one more sign-in server" : `${others.length} more sign-in servers`}:{" "}
+          <span className="mono">{others.join(", ")}</span>. The gateway uses the first one, shown above.
+        </p>
+      )}
+      {plain.length > 0 && (
+        <p className="notice bad" role="status">
+          {plain.length === 1 ? "One address is" : "Some addresses are"} plain http: <span className="mono">{plain.join(", ")}</span>. The gateway
+          takes that only inside the networks it was opened for, and whoever can read that network can read what passes: the client secret
+          and every person's tokens.
+        </p>
+      )}
+      <Shown
+        label="Redirect address to register at the sign-in server"
+        hint="Register the gateway as a client there, with a client secret and exactly this address. Then fill in what you were given."
+      >
+        <span className="copyable">
+          <span className="mono">{found.redirect_uri}</span> <Copy text={found.redirect_uri} />
+        </span>
+      </Shown>
+      {can ? (
+        <>
+          <div className="row">
+            <Field label="Client ID" hint="The gateway's own client at the sign-in server.">
+              <input value={client} onChange={(e) => setClient(e.target.value)} required />
+            </Field>
+            <Field label="Client secret" hint="Encrypted at rest. It is sent to the token address only.">
+              <input type="password" autoComplete="off" value={secret} onChange={(e) => setSecret(e.target.value)} required />
+            </Field>
+          </div>
+          <SecretWay ways={found.client_auth} way={way} onWay={setWay} />
+        </>
+      ) : (
+        <p className="notice bad" role="status">
+          The sign-in server takes a client secret in neither of the two ways that this version knows, in the Authorization header or in the
+          form. So the gateway cannot be its client yet, and this server cannot be registered this way.
+        </p>
+      )}
+      <Problem text={error} />
+      <footer>
+        <p className="note">Next, an administrator connects one account to read the tool list with. Nothing reaches agents until a reviewer approved it.</p>
+        <button type="button" className="quiet" onClick={onBack}>
+          Back
+        </button>
+        {stale ? (
+          <button type="button" className="primary" disabled={busy} onClick={onAgain}>
+            {busy ? "Reading…" : "Read the addresses again"}
+          </button>
+        ) : (
+          <button type="submit" className="primary" disabled={busy || !can}>
+            {busy ? "Reading…" : "Register"}
+          </button>
+        )}
+      </footer>
+    </form>
+  );
+}
+
 function Register({ onClose }: { onClose: () => void }) {
   const [from, setFrom] = useState<"url" | "file" | "mcp">("url");
   const [name, setName] = useState("");
@@ -70,21 +217,58 @@ function Register({ onClose }: { onClose: () => void }) {
   const [auth, setAuth] = useState<Auth>({ type: "none" });
   const [secret, setSecret] = useState("");
   const { busy, error, run } = useAction();
+  // An MCP server that asks each person to sign in: what the gateway read from it about where.
+  const [found, setFound] = useState<SignInFound | null>(null);
+  // The server named other addresses by the time the client was sent. They are read again before anything is stored.
+  const [stale, setStale] = useState(false);
+  const service = () => ({
+    name,
+    slug: slug || slugify(name),
+    owner,
+    kind: from === "mcp" ? "mcp" : "http",
+    source_url: from === "url" ? url : "",
+    spec: from === "file" ? spec : "",
+    base_url: from === "mcp" ? url : base,
+  });
   const submit = () =>
     run(async () => {
-      const r = await api<{ revision: string }>("POST", "/services", {
-        name,
-        slug: slug || slugify(name),
-        owner,
-        kind: from === "mcp" ? "mcp" : "http",
-        source_url: from === "url" ? url : "",
-        spec: from === "file" ? spec : "",
-        base_url: from === "mcp" ? url : base,
-        auth,
-        secret,
-      });
-      go(`/revisions/${r.revision}`);
+      try {
+        const r = await api<{ revision: string }>("POST", "/services", { ...service(), auth, secret });
+        go(`/revisions/${r.revision}`);
+      } catch (e) {
+        const asks = e instanceof ApiError && from === "mcp" ? (e.body as { sign_in?: SignInFound } | null)?.sign_in : undefined;
+        if (!asks) throw e;
+        setFound(asks);
+        setStale(false);
+      }
     });
+  const register = (client: string, clientSecret: string, way: "basic" | "post") =>
+    run(async () => {
+      try {
+        const identity = { mode: "user_connection", client_id: client, client_auth: way };
+        const r = await api<{ id: string }>("POST", "/services", { ...service(), identity, secret: clientSecret, sign_in_mark: found?.mark });
+        go(`/services/${r.id}`);
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409) setStale(true);
+        throw e;
+      }
+    });
+  if (found)
+    return (
+      <Modal title="This server asks each person to sign in" onClose={onClose}>
+        <SignInStep
+          key={found.mark}
+          name={name}
+          found={found}
+          stale={stale}
+          busy={busy}
+          error={error}
+          onBack={() => setFound(null)}
+          onAgain={() => void submit()}
+          onRegister={register}
+        />
+      </Modal>
+    );
   return (
     <Modal title="Register a service" onClose={onClose}>
       <form
@@ -123,7 +307,10 @@ function Register({ onClose }: { onClose: () => void }) {
           </Field>
         )}
         {from === "mcp" && (
-          <Field label="MCP endpoint" hint="Streamable HTTP. The gateway reads the tool list and pins it for review.">
+          <Field
+            label="MCP endpoint"
+            hint="Streamable HTTP. The gateway reads the tool list and pins it for review. For a server where each person signs in with their own account, leave the credential at none: the gateway reads where people sign in and shows you."
+          >
             <input type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://tools.example.com/mcp" required />
           </Field>
         )}
@@ -263,6 +450,18 @@ function ExchangeFields({ id, secret, onId, onSecret }: { id: Identity; secret: 
 }
 
 /** The settings of an account that each person connects: where they sign in at the API, and where the gateway gets and renews tokens. */
+/** With two-person review, another sign-in setting under tools that are in use waits for a second person. */
+const waitsForSecond = (s: Service, me: Me) => me.two_person_review && !!s.live;
+
+/** What changing the sign-in setting of a service does, said before anybody does it. */
+function changeSays(s: Service, me: Me, reader: boolean): string {
+  const connected = s.identity?.mode === "user_connection";
+  const ends = `every one of those connections ends,${reader ? " the reading account too," : ""} and each person connects again`;
+  if (waitsForSecond(s, me))
+    return `Two-person review is on, and tools of this service are in use. So whatever you change here but the client secret waits for a second person, and nothing changes until then.${connected ? ` Approved, ${ends}.` : ""}`;
+  return `People have connected accounts under the settings as they are. If you change anything here but the client secret, ${ends}.`;
+}
+
 function ConnectionFields({ id, secret, onId, onSecret, s, me }: { id: Identity; secret: string; onId: (i: Identity) => void; onSecret: (s: string) => void; s: Service; me: Me }) {
   const back = `${me.public_url}/api/connections/callback/${s.slug}`;
   return (
@@ -272,17 +471,12 @@ function ConnectionFields({ id, secret, onId, onSecret, s, me }: { id: Identity;
         what it gets encrypted, renews it, and uses it only for that person's own calls. A call by a person who has not connected does not run
         and says where to connect. A call with an agent's key is refused, unless an administrator connected an account for that agent.
       </p>
-      {s.identity?.mode === "user_connection" && (
-        <p className="notice">
-          People have connected accounts under the settings as they are. If you change anything here but the client secret, every one of those
-          connections ends, and each person connects again.
-        </p>
-      )}
-      <Field label="Redirect address to register at the API" hint="The API sends a person back to this address and to no other. Register it for the gateway's client there, exactly as written.">
+      {(s.identity?.mode === "user_connection" || waitsForSecond(s, me)) && <p className="notice">{changeSays(s, me, false)}</p>}
+      <Shown label="Redirect address to register at the API" hint="The API sends a person back to this address and to no other. Register it for the gateway's client there, exactly as written.">
         <span className="copyable">
           <span className="mono">{back}</span> <Copy text={back} />
         </span>
-      </Field>
+      </Shown>
       <Field label="Authorization URL" hint="Where a person signs in at the API and gives the access. It has to start with https://.">
         <input type="url" value={id.authorization_url ?? ""} onChange={(e) => onId({ ...id, authorization_url: e.target.value })} required />
       </Field>
@@ -318,24 +512,97 @@ function ConnectionFields({ id, secret, onId, onSecret, s, me }: { id: Identity;
   );
 }
 
+/**
+ * The gateway's client at the sign-in server of an upstream MCP server, where the gateway read the
+ * addresses itself. They are shown and not typed: with `take`, the ones the server names now.
+ */
+function ReadSignInFields({
+  id,
+  secret,
+  onId,
+  onSecret,
+  s,
+  me,
+  take,
+}: {
+  id: Identity;
+  secret: string;
+  onId: (i: Identity) => void;
+  onSecret: (s: string) => void;
+  s: Service;
+  me: Me;
+  take?: Service["sign_in_moved"];
+}) {
+  const back = `${me.public_url}/api/connections/callback/${s.slug}`;
+  const at = take ?? id;
+  return (
+    <>
+      {take ? (
+        <p className="notice" role="status">
+          {waitsForSecond(s, me)
+            ? "Two-person review is on, so the addresses that the server names now wait for a second person once you save, and nothing changes until then. Approved, the service holds them, every"
+            : "The service will hold the addresses that the server names now. Every"}{" "}
+          account that was connected at the old ones ends, the reading account too, and each person connects again. The gateway reads the
+          server once more when you save: if it names yet other addresses by then, nothing is stored.
+        </p>
+      ) : (
+        <p className="notice">{changeSays(s, me, true)}</p>
+      )}
+      <Where
+        rows={[
+          ["People sign in at", typed(at.authorization_url)],
+          ["The gateway gets tokens at", typed(at.token_url)],
+          ["Tokens are handed back at", at.revocation_url ? typed(at.revocation_url) : "Nowhere: the server names no address for that."],
+          ["The sign-in server calls itself", typed(at.issuer)],
+        ]}
+      />
+      <Shown label="Redirect address registered at the sign-in server" hint="The sign-in server sends a person back to this address and to no other.">
+        <span className="copyable">
+          <span className="mono">{back}</span> <Copy text={back} />
+        </span>
+      </Shown>
+      <div className="row">
+        <Field label="Client ID" hint="The gateway's own client at the sign-in server.">
+          <input value={id.client_id ?? ""} onChange={(e) => onId({ ...id, client_id: e.target.value })} required />
+        </Field>
+        <Field label="Client secret" hint="Encrypted at rest. It is sent to the token address only.">
+          <input type="password" autoComplete="off" value={secret} onChange={(e) => onSecret(e.target.value)} required />
+        </Field>
+      </div>
+      <Field label="The secret is sent">
+        <select value={id.client_auth ?? "basic"} onChange={(e) => onId({ ...id, client_auth: e.target.value as "basic" | "post" })}>
+          <option value="basic">In the Authorization header</option>
+          <option value="post">In the form</option>
+        </select>
+      </Field>
+    </>
+  );
+}
+
 const EXCHANGE: Identity = { mode: "token_exchange", token_url: "", client_id: "", issuer: "", audience: "", scope: "" };
 const CONNECTION: Identity = { mode: "user_connection", authorization_url: "", token_url: "", client_id: "", scope: "", revocation_url: "", issuer: "", client_auth: "basic" };
 const SETTABLE = ["token_exchange", "user_connection"];
 
-function CredentialForm({ s, me, onDone }: { s: Service; me: Me; onDone: () => void }) {
+function CredentialForm({ s, me, onDone, take }: { s: Service; me: Me; onDone: () => void; take?: Service["sign_in_moved"] }) {
   const [auth, setAuth] = useState<Auth>(s.auth);
   // A mode of a later version cannot be edited here: the form starts from token exchange then.
   const [id, setId] = useState<Identity | null>(s.identity ? (SETTABLE.includes(s.identity.mode) ? s.identity : EXCHANGE) : null);
   const [secret, setSecret] = useState("");
   const { busy, error, run } = useAction();
-  // Each caller's own identity is for an HTTP API. An upstream MCP server is called with the service's credential.
+  // Token exchange and a connected account are chosen here for an HTTP API. An upstream MCP server is called with the
+  // service's credential, or it was registered as one where each person signs in, and stays one.
   const choice = s.kind === "http";
+  // The gateway read this server's sign-in addresses itself: they are not typed here.
+  const read = s.kind === "mcp" && id?.mode === "user_connection" && !!s.identity?.found_at;
   return (
-    <Modal title={hasCredential(s) ? "Replace the credential" : "Set the credential"} onClose={onDone}>
+    <Modal title={take ? "Take the addresses the server names now" : hasCredential(s) ? "Replace the credential" : "Set the credential"} onClose={onDone}>
       <form
         onSubmit={async (e) => {
           e.preventDefault();
-          const body = id ? { identity: id, secret } : { auth, secret };
+          // With the addresses left out the gateway reads them from the server, and stores them only if they are the ones shown here.
+          const taken = take && id ? { identity: { mode: id.mode, client_id: id.client_id, client_auth: id.client_auth }, secret, sign_in_mark: take.mark } : null;
+          const body = taken ?? (id ? { identity: id, secret } : { auth, secret });
+          // Where a second person has to look first, the gateway takes it and says that it waits. The page then shows it.
           if (await run(() => api("PUT", `/services/${s.id}/credential`, body))) onDone();
         }}
       >
@@ -355,8 +622,17 @@ function CredentialForm({ s, me, onDone }: { s: Service; me: Me; onDone: () => v
             </select>
           </Field>
         )}
-        {id?.mode === "user_connection" ? (
-          <ConnectionFields id={id} secret={secret} onId={setId} onSecret={setSecret} s={s} me={me} />
+        {read && id ? (
+          <ReadSignInFields id={id} secret={secret} onId={setId} onSecret={setSecret} s={s} me={me} take={take} />
+        ) : id?.mode === "user_connection" ? (
+          <>
+            {s.kind === "mcp" && (
+              <p className="note">
+                The sign-in addresses of this server were written by hand. The gateway does not compare them with what the server publishes.
+              </p>
+            )}
+            <ConnectionFields id={id} secret={secret} onId={setId} onSecret={setSecret} s={s} me={me} />
+          </>
         ) : id ? (
           <ExchangeFields id={id} secret={secret} onId={setId} onSecret={setSecret} />
         ) : (
@@ -365,7 +641,7 @@ function CredentialForm({ s, me, onDone }: { s: Service; me: Me; onDone: () => v
         <Problem text={error} />
         <footer>
           <button type="submit" className="primary" disabled={busy}>
-            Save credential
+            {take ? "Take these addresses" : "Save credential"}
           </button>
         </footer>
       </form>
@@ -430,7 +706,23 @@ const hasCredential = (s: Service) => s.auth.type !== "none" || !!s.credential_o
 /** What the service page says about whose identity the API sees. Addresses and names that an operator typed
  *  are set in the fixed-width face, which breaks anywhere: a long address must not make a phone's page wider. */
 function identityNote(i: Identity): ReactNode {
-  const typed = (x?: string) => <span className="mono">{x ?? ""}</span>;
+  if (i.mode === "user_connection" && i.resource) {
+    return (
+      <>
+        This server sees each caller as themselves, with the account that the person signed in with there. A person signs in at{" "}
+        {typed(i.authorization_url)}, and the gateway gets and renews tokens at {typed(i.token_url)} as the client {typed(i.client_id)}
+        {i.scope ? <> with the scope {typed(i.scope)}</> : null}. Every token is asked for {typed(i.resource_as || i.resource)} and sent to{" "}
+        {typed(i.resource)} only.{" "}
+        {i.found_at ? (
+          <>The gateway read these addresses from the server ({typed(i.found_at)}) and reads them again at every check.</>
+        ) : (
+          <>These addresses were written by hand, so they are not compared with what the server publishes.</>
+        )}{" "}
+        A call by a person who has not connected does not run and says where to connect. A call with an agent's key is refused unless an
+        administrator connected an account for that agent.
+      </>
+    );
+  }
   if (i.mode === "user_connection") {
     return (
       <>
@@ -468,10 +760,267 @@ function CredentialChange({ s }: { s: Service }) {
   );
 }
 
-export function ServicePage({ id, me }: { id: string; me: Me }) {
+/**
+ * The one account that the gateway lists the tools of an upstream MCP server with, where each
+ * person signs in there. An administrator connects it. No call ever goes out with it.
+ */
+function ReadingAccount({ s, me, word, reload }: { s: Service; me: Me; word: string; reload: () => Promise<void> }) {
+  const { busy, error, run } = useAction();
+  const r = s.reading_account;
+  if (!r) return null;
+  const admin = me.roles.includes("admin");
+  const held = (!!s.sign_in_moved && !s.sign_in_moved.kept_by) || !!s.sign_in_change;
+  const said =
+    word === "connected"
+      ? {
+          good: true,
+          text: s.pending
+            ? `The reading account is connected. What it lists is revision ${s.pending.number}, which is waiting for review.`
+            : "The reading account is connected. The checks for changes read the server's tools with it.",
+        }
+      : word === "connected-unread"
+        ? {
+            good: false,
+            text: `The reading account is connected, and the server's tools could not be listed with it${s.last_check?.message ? `: ${s.last_check.message}` : ""}. Nothing new is up for review. "Check for changes" tries again.`,
+          }
+        : word
+          ? cameBack(word, s.name)
+          : null;
+  return (
+    <Panel
+      title="Reading account"
+      note="Nothing can be listed at this server without an account. The gateway lists its tools with this one account, for review and to notice changes. It is never used for anybody's call: each caller's calls go out with the account that they signed in with themselves."
+    >
+      {said && (
+        <p className={said.good ? "notice good" : "notice"} role="status">
+          {said.text}
+        </p>
+      )}
+      <Problem text={error} />
+      <div className="pad">
+        {r.connected ? (
+          <p>
+            Connected{r.account_name || r.account ? <> as <bdi className={r.account_name ? undefined : "mono"}>{r.account_name || r.account}</bdi></> : ""} by{" "}
+            {r.made_by === me.label ? "you" : <bdi>{r.made_by}</bdi>} on {when(r.since ?? "")}. {r.used ? `Last used ${when(r.used)}. ` : ""}
+            {r.renews
+              ? "The gateway renews it by itself."
+              : "The server gave nothing to renew it with, so it has to be connected again when it runs out."}
+          </p>
+        ) : (
+          <p>
+            Not connected.{" "}
+            {s.revisions?.length
+              ? "The checks for changes cannot read the server's tools until an administrator connects one."
+              : "No tools have been read yet. When an administrator connects it, what it lists is put up for review."}
+          </p>
+        )}
+        {held ? (
+          <p className="note">Nobody new is signed in until what is said at the top of this page is decided.</p>
+        ) : !admin ? (
+          <p className="note">Connecting it needs the admin role.</p>
+        ) : !me.through_provider ? (
+          <p className="note">
+            To connect it, sign in to the console with your company account. The record then names the person who did it, which a session that
+            began with an operator token cannot.
+          </p>
+        ) : (
+          <>
+            <p className="note">
+              You will be sent to {typed(s.identity?.authorization_url)} to sign in.{" "}
+              {!s.live && "No reviewer has looked at this address yet: check that it is the vendor's own before you type a password there. "}
+              Use an account that sees what your people are to be offered, such as a service account, and not your own.
+            </p>
+            <button type="button" disabled={busy} onClick={() => run(() => connect({ service: s.slug, reader: true }))}>
+              {r.connected ? "Connect another account" : "Connect the reading account"}
+            </button>
+          </>
+        )}
+        {r.connected && admin && r.id && (
+          <Confirm
+            label="End"
+            sure="The checks for changes cannot read the server's tools until a reading account is connected again. Nobody's calls are affected."
+            onYes={async () => {
+              await api("POST", `/connections/${r.id}/end`);
+              await reload();
+            }}
+          />
+        )}
+      </div>
+    </Panel>
+  );
+}
+
+/**
+ * Said at the top of the page while an upstream MCP server names other sign-in addresses than the
+ * ones the service holds. People type their passwords at that address, so somebody has to look.
+ */
+function SignInMoved({ s, me, reload, onTake }: { s: Service; me: Me; reload: () => Promise<void>; onTake: () => void }) {
+  const [why, setWhy] = useState("");
+  const { busy, error, run } = useAction();
+  const m = s.sign_in_moved;
+  const i = s.identity;
+  if (!m || !i) return null;
+  const all: [string, string | undefined, string | undefined][] = [
+    ["The sign-in server calls itself", i.issuer, m.issuer],
+    ["People sign in at", i.authorization_url, m.authorization_url],
+    ["The gateway gets tokens at", i.token_url, m.token_url],
+    ["Tokens are handed back at", i.revocation_url, m.revocation_url],
+  ];
+  const differ = all.filter(([, holds, names]) => (holds ?? "") !== (names ?? ""));
+  const compared = (
+    <dl className="held">
+      {differ.map(([what, holds, names]) => (
+        <div key={what}>
+          <dt>{what}</dt>
+          <dd>
+            <span>Held here</span> {holds ? typed(holds) : "nowhere"}
+          </dd>
+          <dd>
+            <span>Named now</span> {names ? typed(names) : "nowhere"}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+  if (m.kept_by)
+    return (
+      <details className="notice">
+        <summary>
+          This server names other addresses to sign in at than the ones this service holds, since {when(m.since)}. <bdi>{m.kept_by}</bdi> decided that
+          the addresses this service holds stay.
+        </summary>
+        {compared}
+        <p>People are signed in at the addresses this service holds. If the server names yet other addresses later, a reviewer is asked again.</p>
+      </details>
+    );
+  return (
+    <div className="notice hold" role="status">
+      <p>
+        <strong>This server now names other addresses to sign in at than the ones this service holds</strong>, since {when(m.since)}. Nobody new is
+        signed in until a reviewer has decided. People who are connected go on, and their tokens are renewed at the addresses this service
+        holds. Nothing is sent to the new ones.
+      </p>
+      {compared}
+      <p>
+        People type their passwords at the sign-in address. If you do not know why it changed, ask the vendor before you decide. Taking the
+        new addresses ends every connection, and each person connects again.
+      </p>
+      <Problem text={error} />
+      <div className="actions">
+        <input aria-label="Why, for the record" placeholder="Why, for the record" value={why} onChange={(e) => setWhy(e.target.value)} />
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() =>
+            run(async () => {
+              await api("POST", `/services/${s.id}/keep-sign-in`, { mark: m.mark, note: why });
+              await reload();
+            })
+          }
+        >
+          Keep the addresses this service holds
+        </button>
+        {me.roles.includes("admin") && (
+          <button type="button" disabled={busy} onClick={onTake}>
+            Take the new addresses
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** What a sign-in setting says, part by part, in the order a reviewer reads it. */
+const SETTING: [string, (i: Identity) => string | undefined][] = [
+  ["People sign in at", (i) => i.authorization_url],
+  ["The gateway gets tokens at", (i) => i.token_url],
+  ["Tokens are handed back at", (i) => i.revocation_url],
+  ["The sign-in server calls itself", (i) => i.issuer],
+  ["The gateway's client there", (i) => i.client_id],
+  ["The client secret is sent", (i) => (i.client_auth === "post" ? "in the form" : "in the Authorization header")],
+  ["Every person is asked for", (i) => i.scope],
+  ["Every token is for", (i) => i.resource_as || i.resource],
+  ["The addresses were", (i) => (i.resource ? (i.found_at ? `read from ${i.found_at}` : "written by hand") : undefined)],
+  ["An answer without the sign-in server's name", (i) => (i.iss_required ? "is refused" : undefined)],
+];
+
+/**
+ * Another sign-in setting that waits for a second person: what the service holds and what it
+ * would hold, side by side, and the decision. People type their password where it says.
+ */
+function SignInChange({ s, me, reload }: { s: Service; me: Me; reload: () => Promise<void> }) {
+  const [why, setWhy] = useState("");
+  const { busy, error, run } = useAction();
+  const c = s.sign_in_change;
+  if (!c) return null;
+  const now = s.identity?.mode === "user_connection" ? s.identity : undefined;
+  const rows = SETTING.map(([what, of]) => [what, now ? of(now) : undefined, of(c.identity)] as const).filter(([, a, b]) => (a ?? "") !== (b ?? ""));
+  const reviewer = me.roles.includes("admin") || me.roles.includes("reviewer");
+  const own = !!c.stored_by_you && me.two_person_review;
+  const decide = (what: "approve" | "reject") =>
+    run(async () => {
+      await api("POST", `/services/${s.id}/${what}-sign-in`, { mark: c.mark, note: why });
+      await reload();
+    });
+  return (
+    <div className="notice hold" role="status">
+      <p>
+        <strong>Another sign-in setting for this service waits for a second person.</strong>{" "}
+        {c.stored_by_you ? "You" : <bdi>{c.by}</bdi>} stored it on {when(c.at)}. Nothing of it is in effect: people who are connected go on, and
+        their tokens are renewed where this service holds. Nobody new is signed in until it is decided.
+      </p>
+      <dl className="held">
+        {rows.map(([what, holds, would]) => (
+          <div key={what}>
+            <dt>{what}</dt>
+            <dd>
+              <span>Held here</span> {holds ? typed(holds) : "nothing"}
+            </dd>
+            <dd>
+              <span>Would be</span> {would ? typed(would) : "nothing"}
+            </dd>
+          </div>
+        ))}
+        {rows.length === 0 && (
+          <div>
+            <dt>The setting</dt>
+            <dd>It reads as the one this service holds. Load the page again.</dd>
+          </div>
+        )}
+      </dl>
+      <p>
+        {now
+          ? "People type their password at the sign-in address. Approved, every account that is connected ends, and each person connects again under the new setting. The client secret that was stored with it is not shown."
+          : "From then on each person signs in with their own account, and types a password at the sign-in address. The client secret that was stored with it is not shown."}
+      </p>
+      <Problem text={error} />
+      {!reviewer ? (
+        <p className="note">Deciding about it needs the reviewer role.</p>
+      ) : (
+        <div className="actions">
+          <input aria-label="Why, for the record" placeholder="Why, for the record" value={why} onChange={(e) => setWhy(e.target.value)} />
+          {own ? (
+            <span className="note">Two-person review is on, and you stored this. Somebody else has to approve it.</span>
+          ) : (
+            <button type="button" className="primary" disabled={busy} onClick={() => decide("approve")}>
+              Approve the new setting
+            </button>
+          )}
+          <button type="button" disabled={busy} onClick={() => decide("reject")}>
+            {own ? "Take it back" : "Turn it down"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ServicePage({ id, me, query }: { id: string; me: Me; query: string }) {
+  const came = useArrival(query);
   const { data: s, error, reload } = useApi<Service>(`/services/${id}`);
   const act = useAction();
   const [cred, setCred] = useState(false);
+  const [take, setTake] = useState(false);
   const [note, setNote] = useState("");
   if (!s) return <Page title="Service"><Problem text={error} /></Page>;
   // With two-person review on, a publisher does not change the credential under tools in use.
@@ -528,6 +1077,14 @@ export function ServicePage({ id, me }: { id: string; me: Me }) {
     >
       <Problem text={act.error} />
       {note && <p className="notice">{note}</p>}
+      <SignInChange s={s} me={me} reload={reload} />
+      <SignInMoved s={s} me={me} reload={reload} onTake={() => setTake(true)} />
+      {s.reading_account && !s.revisions?.length && !s.reading_account.connected && (
+        <p className="notice">
+          This server is registered, and none of its tools has been read yet: it answers only to somebody who signed in. The next step is
+          below, under Reading account.
+        </p>
+      )}
       {s.drift && (
         <p className="notice">
           The source has differed from the live revision since {when(s.drift.since)}, and no reviewer has decided about it.{" "}
@@ -654,6 +1211,7 @@ export function ServicePage({ id, me }: { id: string; me: Me }) {
           </p>
         ) : null}
       </Panel>
+      <ReadingAccount s={s} me={me} word={came.get("reading") ?? ""} reload={reload} />
       {s.identity?.mode === "user_connection" && <ServiceConnections s={s} me={me} />}
       <Panel title="Settings">
         <SettingsForm key={s.id} s={s} onDone={reload} />
@@ -666,12 +1224,14 @@ export function ServicePage({ id, me }: { id: string; me: Me }) {
           go("/services");
         }}
       />
-      {cred && (
+      {(cred || take) && (
         <CredentialForm
           s={s}
           me={me}
+          take={take ? s.sign_in_moved : undefined}
           onDone={() => {
             setCred(false);
+            setTake(false);
             void reload();
           }}
         />
