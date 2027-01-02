@@ -24,6 +24,8 @@ Kronborg is a self-hosted gateway between AI agents and the systems they use: yo
 
 **Try one part without installing anything.** [Paste an API definition into this page](https://itguruhaseeb.github.io/kronborg/) and see which of its operations an agent could not take back. The check runs in your browser and nothing is uploaded.
 
+**Already approving vendors' MCP servers?** [What Kronborg adds to a vendor's own controls](#already-approving-vendors-mcp-servers), and what it cannot do there yet.
+
 ## Why another gateway
 
 Most gateways for agents route calls and count them. Kronborg is built around the decisions a person has to make: which tools an agent may see, which calls need a yes, when an agent has to stop, and what happened afterwards. It is for the platform or security engineer who has to let a team's agents use an internal API and answer for it afterwards.
@@ -47,6 +49,18 @@ What an agent gets to see at all is decided earlier, when an API is registered. 
 *An API changed its definition and slipped in instructions for the model. The gateway kept serving the approved version, left the changed tool off, and shows the reviewer what is different.*
 
 **Where it stands.** Kronborg is young. No team outside the project runs it yet, nobody outside has audited its security, and its model routes were tested against a mock provider only. It does not promise to stop prompt injection: it limits what an agent can reach and do, asks a person before what cannot be undone, and keeps the record. The [known limits](docs/security.md#known-limits) are written down.
+
+## Already approving vendors' MCP servers?
+
+A vendor's own controls, such as those of ServiceNow or Databricks, decide who may use which tool inside that product, and they know its users and its data better than any gateway can. Keep them. What they do not give you is one answer across vendors, and that is what Kronborg adds:
+
+- **a person's yes for one call**, with its exact arguments, whichever vendor the tool belongs to,
+- **a hold when a vendor changes a tool**: agents keep the text that a reviewer approved until somebody has looked at the change,
+- **one stop button and one record** for every vendor's server, every internal API and every model request.
+
+Three limits to know before you try it. In 0.2.1 every caller reaches a vendor's server with one shared credential, so the vendor sees one identity and its rules for each user do not tell your people apart. The gateway cannot sign in to a server that takes only a person's OAuth sign-in, and ServiceNow's is one of those. And for a vendor's tool the approver is not told whether the call can be undone, because MCP has no field for it. With one vendor and read-only use you do not need Kronborg.
+
+**[The whole answer](docs/vendor-mcp.md)** says what 0.2.1 does in front of such a server step by step, what was run and what was only read.
 
 ## Quick start
 
@@ -187,6 +201,7 @@ Where Kronborg stands today, and what it does not promise, is said [above](#why-
 |---|---|
 | [Publish your first API](docs/getting-started.md) | From a definition to a working agent |
 | [Put Kronborg in front of your own API](docs/own-api.md) | An internal API, its credential, a review, an agent and a client, in 30 minutes |
+| [In front of vendors' own MCP servers](docs/vendor-mcp.md) | What Kronborg adds to a vendor's own controls, what 0.2.1 cannot do there, and when you do not need it |
 | [Governance](docs/governance.md) | Reviews, risk, declared effects, digests, drift, agents, access rules, confirmation and the approvals inbox, undo, pause and stop, runs, audit |
 | [Standards](standards/README.md) | Operation Effects and Tool Definition Digest: specifications, vectors, reference code |
 | [Check a definition in a browser](https://itguruhaseeb.github.io/kronborg/) | A page that runs the compiler as WebAssembly and shows which operations change something without saying whether that can be undone. Nothing is uploaded. [How it is built](site/README.md) |
