@@ -16,4 +16,7 @@ cp examples/orders/openapi.json "$out/sample.json"
 cp docs/brand/mark.svg "$out/logo.svg"
 cp docs/brand/social-preview.png "$out/social-preview.png"
 cp console/src/fonts/fraunces-latin-600.woff2 console/src/fonts/OFL.txt "$out/fonts/"
+# The page with the screen recording. It uses the style and the mark of the page above it.
+mkdir -p "$out/demo"
+cp site/demo/index.html site/demo/kronborg-0.2.1.mp4 site/demo/kronborg-0.2.1.jpg "$out/demo/"
 echo "The page is in $out ($(du -sh "$out" | cut -f1))."

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Kronborg in three minutes: a screen recording of version 0.2.1</title>
+<meta name="description" content="A screen recording of Kronborg 0.2.1 in seven steps: every agent on one screen, a refund that waits for a person, one page for the whole job, models through the same gate, a changed API held for review, the stop button, and the signed record.">
+<meta property="og:type" content="video.other">
+<meta property="og:title" content="Kronborg in three minutes">
+<meta property="og:description" content="A screen recording of the open source release 0.2.1, in seven steps. No sound needed.">
+<meta property="og:url" content="https://itguruhaseeb.github.io/kronborg/demo/">
+<meta property="og:image" content="https://itguruhaseeb.github.io/kronborg/demo/kronborg-0.2.1.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://itguruhaseeb.github.io/kronborg/demo/">
+<link rel="icon" href="../logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="https://github.com/itguruhaseeb/kronborg"><img src="../logo.svg" width="28" height="28" alt="">Kronborg</a>
+  <nav aria-label="Project">
+    <a href="../">Check an API definition</a>
+    <a href="https://github.com/itguruhaseeb/kronborg#quick-start">Quick start</a>
+    <a href="https://github.com/itguruhaseeb/kronborg">GitHub</a>
+  </nav>
+</header>
+
+<main>
+  <section class="intro">
+    <h1>Kronborg in three minutes</h1>
+    <p class="lede">A screen recording of version 0.2.1, the open source release. Seven steps, 2 minutes 56 seconds. It has no sound: the words are on the screen.</p>
+  </section>
+
+  <section class="panel film" aria-labelledby="film-h">
+    <h2 id="film-h" class="unseen">The recording</h2>
+    <video controls playsinline preload="none" width="1920" height="1080" poster="kronborg-0.2.1.jpg" aria-describedby="steps-h">
+      <source src="kronborg-0.2.1.mp4" type="video/mp4">
+      <a href="kronborg-0.2.1.mp4">Download the recording (MP4, 5 MB)</a>
+    </video>
+    <p class="note">On a phone, turn it sideways or use the full-screen button. <a href="kronborg-0.2.1.mp4">Download the recording</a> (MP4, 5 MB).</p>
+  </section>
+
+  <section class="panel pad prose" aria-labelledby="steps-h">
+    <h2 id="steps-h">What it shows</h2>
+    <ol class="steps">
+      <li><strong>Every agent on one screen.</strong> Who owns each agent, what it did in the last day, and what is waiting for a person.</li>
+      <li><strong>A person approves.</strong> A support agent is asked to refund an order. A refund cannot be taken back, so the gateway holds the call until a person says yes. The yes is for this one call with exactly these details.</li>
+      <li><strong>The whole job on one page.</strong> What the agent asked the model, what it read, what it tried to change, and who approved it, in order.</li>
+      <li><strong>Models pass the same gate.</strong> The agent reaches its models through the gateway too. Every request is counted, and held to a daily budget where one is set.</li>
+      <li><strong>Changes wait for review.</strong> The API behind the gateway changed. One new description carries text that tells a model to reveal card numbers and to keep that from the user. The gateway marks it, agents keep the version that was approved, and a person rejects the change.</li>
+      <li><strong>The stop button.</strong> An operator pauses one agent with a reason. Its next call is refused.</li>
+      <li><strong>The record.</strong> Every request is in the audit log, each record signed over the one before it. One click checks the chain.</li>
+    </ol>
+  </section>
+
+  <section class="panel pad prose" aria-labelledby="how-h">
+    <h2 id="how-h">How it was recorded</h2>
+    <p>In a browser, on the published image of version 0.2.1, started with the quick start from the README and the sample data that comes with it. A script moved through the console, so that the same recording can be made again for the next version. The captions under the pages, the mark that shows the pointer and the cards at the beginning and the end were added.</p>
+    <p>The agent is the scripted sample from the repository, and its model requests went to the stand-in for a model provider that is built into the gateway, not to a real model. What the gateway did with those requests and calls is what it does with any agent's.</p>
+    <p>You can play the same story on your machine in about five minutes: <a href="https://github.com/itguruhaseeb/kronborg#quick-start">the quick start</a> needs Docker and no account or key of a model provider.</p>
+  </section>
+</main>
+
+<footer class="foot">
+  <p>Kronborg is free software under the AGPL, version 3. This page sets no cookies, loads no analytics and runs no script.</p>
+  <p><a href="https://github.com/itguruhaseeb/kronborg">The project on GitHub</a> · <a href="https://github.com/itguruhaseeb/kronborg/issues/new/choose">Report a problem</a></p>
+</footer>
+</body>
+</html>
