@@ -25,6 +25,10 @@ static PATTERNS: LazyLock<Vec<(DataClass, Regex)>> = LazyLock::new(|| {
     .collect()
 });
 
+/// An identifier in the form that RFC 9562 gives: 32 hexadecimal digits in five groups.
+static UUID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b").expect("static pattern"));
+
 pub fn class_name(c: DataClass) -> &'static str {
     match c {
         DataClass::Credential => "credential",
@@ -147,8 +151,15 @@ impl<'a> Redactor<'a> {
         let mut out = std::borrow::Cow::Borrowed(s);
         for (class, re) in PATTERNS.iter().filter(|(c, _)| self.classes.contains(c)) {
             let hits = &mut self.hits;
+            // Digits inside a UUID are part of an identifier. Its groups are the length of a card
+            // number's, and one UUID in some ten thousand has digits there that pass the check
+            // digit, so without this a user's id is masked now and then, and never the same one.
+            let ids: Vec<std::ops::Range<usize>> =
+                if *class == DataClass::Financial { UUID.find_iter(&out).map(|m| m.range()).collect() } else { vec![] };
             let next = re.replace_all(&out, |m: &regex::Captures| {
-                if *class == DataClass::Financial && !luhn(&m[0]) {
+                let at = m.get(0).expect("the whole match").range();
+                let in_an_id = ids.iter().any(|id| id.start <= at.start && at.end <= id.end);
+                if *class == DataClass::Financial && (in_an_id || !luhn(&m[0])) {
                     return m[0].to_string();
                 }
                 hits.push(*class);
@@ -255,6 +266,36 @@ mod tests {
         );
         assert_eq!(r.hits.len(), 5);
         assert!(luhn("1798777742424002") && luhn("9000000000000001"), "the examples must pass the check digit to mean anything");
+    }
+
+    /// A UUID is an identifier, whatever its digits add up to.
+    #[test]
+    fn digits_inside_a_uuid_are_not_a_card_number() {
+        let mut r = Redactor::new(&[DataClass::Financial, DataClass::Personal]);
+        // The first three groups are sixteen digits that pass the check digit. A user's id at an
+        // identity provider looked like this once, and the API's answer about that user was masked.
+        let id = "31217312-2597-4037-b4de-b27d86936432";
+        assert!(luhn("3121731225974037"), "the example must pass the check digit to mean anything");
+        assert_eq!(r.text(&format!("subject {id}.")), format!("subject {id}."));
+        // Digits only, in capitals, and two in one text.
+        let digits = "41111111-1111-1111-1111-111111111111";
+        assert_eq!(r.text(digits), digits);
+        assert_eq!(r.text(&id.to_uppercase()), id.to_uppercase());
+        assert_eq!(r.text(&format!("{id},{digits}")), format!("{id},{digits}"));
+        // As a value and as a name in JSON, and in JSON that is text.
+        let mut v = json!({ "subject": id, id: 1, "body": format!(r#"{{"sub":"{id}"}}"#) });
+        let before = v.clone();
+        r.value(&mut v);
+        assert_eq!(v, before);
+        assert!(r.hits.is_empty(), "{:?}", r.hits);
+        // The same digits are a card number wherever they are not inside a UUID: alone, in a
+        // text that stops short of one, and beside one.
+        assert_eq!(r.text("31217312-2597-4037"), "[redacted:financial]");
+        assert_eq!(r.text("31217312-2597-4037-b4de"), "[redacted:financial]-b4de");
+        assert_eq!(r.text(&format!("4111 1111 1111 1111 {id}")), format!("[redacted:financial] {id}"));
+        assert_eq!(r.text(&format!("{id} 4111-1111-1111-1111")), format!("{id} [redacted:financial]"));
+        // Another class is masked inside an identifier as before: only the card number rule reads digits like this.
+        assert_eq!(r.text("a@b.co 31217312-2597-4037-b4de-b27d86936432"), format!("[redacted:personal] {id}"));
     }
 
     /// A whole number is the same number however it is written.
