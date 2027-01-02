@@ -1150,7 +1150,7 @@ function SignInChange({ s, me, reload }: { s: Service; me: Me; reload: () => Pro
       <div className="notice hold" role="status">
         <p>
           <strong>A change that waited for a second person can no longer be put in effect.</strong>{" "}
-          {c.stored_by_you ? "You" : <bdi>{c.by}</bdi>} stored it on {when(c.at)}, beside the setting this service had then. The service has
+          {c.stored_by_you ? "You" : <bdi>{named(c.by)}</bdi>} stored it on {when(c.at)}, beside the setting this service had then. The service has
           another setting now: somebody replaced it, or an older version of the gateway wrote this service and dropped it. Nothing of the
           change is in effect, and nobody can approve it. Take it away, and store it again if it is still wanted.
         </p>
