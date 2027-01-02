@@ -646,7 +646,13 @@ export function ServicePage({ id, me }: { id: string; me: Me }) {
           )
         }
       >
-        {null}
+        {s.tokens_sent_to?.same_machine ? (
+          <p className="notice bad" role="status">
+            The token address leads to the same machine as this service's API: both reach{" "}
+            <span className="mono">{s.tokens_sent_to.same_machine.at}</span>. Every caller's sign-in token is sent to the token address, and
+            the API must never be given it. If what answers there is not your sign-in provider, replace the setting.
+          </p>
+        ) : null}
       </Panel>
       {s.identity?.mode === "user_connection" && <ServiceConnections s={s} me={me} />}
       <Panel title="Settings">

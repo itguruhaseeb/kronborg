@@ -166,6 +166,39 @@ pub fn host_and_port(url: &str) -> Option<String> {
     Some(format!("{host}:{}", u.port_or_known_default()?))
 }
 
+/// The addresses that a host leads to. A name is looked up, for three seconds at the most, and a
+/// name that is not found leads nowhere.
+async fn leads_to(host: url::Host<&str>, port: u16) -> Vec<IpAddr> {
+    match host {
+        url::Host::Ipv4(v) => vec![IpAddr::V4(v)],
+        url::Host::Ipv6(v) => vec![IpAddr::V6(v).to_canonical()],
+        url::Host::Domain(name) => {
+            let name = name.trim_end_matches('.');
+            match tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((name, port))).await {
+                Ok(Ok(found)) => found.map(|a| a.ip().to_canonical()).collect(),
+                _ => Vec::new(),
+            }
+        }
+    }
+}
+
+/// Where two addresses lead to the same listener, the address and port that they share: their
+/// ports are equal, and once their names are looked up they have an address in common.
+///
+/// This is asked of two addresses that are spelled differently (`host_and_port` says whether two
+/// are one spelling). Names are looked up at the moment of asking, both at once, so the answer can
+/// be another one later, and a name that is not found shares nothing with anything.
+pub async fn same_machine(a: &str, b: &str) -> Option<String> {
+    let (a, b) = (url::Url::parse(a).ok()?, url::Url::parse(b).ok()?);
+    let port = a.port_or_known_default()?;
+    if b.port_or_known_default()? != port {
+        return None;
+    }
+    let (a, b) = tokio::join!(leads_to(a.host()?, port), leads_to(b.host()?, port));
+    let shared = a.into_iter().find(|ip| b.contains(ip))?;
+    Some(SocketAddr::new(shared, port).to_string())
+}
+
 /// Reads a body but stops at `limit` bytes. The flag says whether it was cut.
 pub async fn read_capped(mut res: reqwest::Response, limit: usize) -> reqwest::Result<(Vec<u8>, bool)> {
     let mut out = Vec::with_capacity(res.content_length().unwrap_or(0).min(limit as u64) as usize);
@@ -215,6 +248,22 @@ mod tests {
         assert!(!same("https://api.example.com", "https://api.example.com:8443"));
         assert!(!same("https://api.example.com", "https://api.example.com.evil.test"));
         assert_eq!(host_and_port("not an address"), None);
+    }
+
+    #[tokio::test]
+    async fn another_name_for_one_machine_is_found_by_where_it_leads() {
+        // A name for this machine, and the address it stands for.
+        assert_eq!(same_machine("http://127.0.0.1:8650/v1", "http://localhost:8650/token").await.as_deref(), Some("127.0.0.1:8650"));
+        assert_eq!(same_machine("http://LOCALHOST.:8650/token", "http://[::ffff:127.0.0.1]:8650").await.as_deref(), Some("127.0.0.1:8650"));
+        // Another port is another listener, and so is another address.
+        assert_eq!(same_machine("http://127.0.0.1:8650/v1", "http://localhost:8651/token").await, None);
+        assert_eq!(same_machine("http://127.0.0.1:8650/v1", "http://127.0.0.2:8650/token").await, None);
+        // The scheme's own port counts where none is written.
+        assert_eq!(same_machine("http://127.0.0.1/v1", "http://localhost:80/token").await.as_deref(), Some("127.0.0.1:80"));
+        assert_eq!(same_machine("https://127.0.0.1/v1", "http://localhost/token").await, None);
+        // A name that is not found shares nothing, and neither does what is no address.
+        assert_eq!(same_machine("http://127.0.0.1:8650", "http://no-such-name.invalid:8650/token").await, None);
+        assert_eq!(same_machine("http://127.0.0.1:8650", "not an address").await, None);
     }
 
     #[tokio::test]

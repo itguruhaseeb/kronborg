@@ -8,7 +8,9 @@
 // names one for this check) it adds one service of its own, whose callers are seen as themselves by
 // token exchange, so that the notes of that setting are on a page to be measured: the sample data has
 // no such service, because a first visitor has no identity provider. Beyond that it only opens pages
-// and dialogs, and closes each dialog without sending it.
+// and dialogs, and closes each dialog without sending it. One button is pressed for real, last of all,
+// after every picture is taken: the approval of its own service whose token address leads to the API's
+// machine. What the page sends with that approval cannot be seen on a picture.
 //
 // What it measures. Each piece of text that can be seen is taken with the colour it is drawn in and the
 // colours of everything behind it, laid over one another down to the page. The contrast of the two is
@@ -56,15 +58,74 @@ async function own() {
     servers: [{ url: "http://127.0.0.1:9/" }],
     paths: { "/whoami": { get: { operationId: "whoami", summary: "Who am I", description: "Returns the person the API sees behind this call." } } },
   };
-  let [status, service] = await send("POST", "/services", { slug: "dark-check", name: "Orders, per person", owner: "Commerce team", spec: JSON.stringify(spec) });
-  if (status === 409) service = (await api("/services")).find((x) => x.slug === "dark-check") ?? {};
-  if (!service.id) return { pages: [], why: `the service could not be made (${status})` };
-  const identity = { mode: "token_exchange", token_url: "http://127.0.0.2:9/token", client_id: "kronborg-gateway", audience: "orders-api", scope: "orders" };
-  const [put, said] = await send("PUT", `/services/${service.id}/credential`, { identity, secret: "only-for-this-check" });
-  if (put >= 300) return { pages: [], why: `token exchange could not be set (${put}: ${said.error ?? ""})` };
-  const now = (await api(`/services/${service.id}`)) ?? {};
-  const revision = now.revision ?? service.revision;
-  return { pages: [["a service with token exchange", `services/${service.id}`], ...(revision ? [["its review", `revisions/${revision}`]] : [])] };
+  // Two services: one whose token address is another machine, and one whose token address is another name for the
+  // machine of the API itself, so that the warning about that is measured on the review and on the service's page.
+  const two = [
+    ["dark-check", "Orders, per person", "http://127.0.0.2:9/token", "a service with token exchange"],
+    ["dark-check-shared", "Orders, one entry point", "http://localhost:9/token", "a service whose token address leads to the API's own machine"],
+  ];
+  const pages = [];
+  for (const [slug, name, token_url, what] of two) {
+    let [status, service] = await send("POST", "/services", { slug, name, owner: "Commerce team", spec: JSON.stringify(spec) });
+    if (status === 409) service = (await api("/services")).find((x) => x.slug === slug) ?? {};
+    if (!service.id) return { pages, why: `the service ${slug} could not be made (${status})` };
+    const identity = { mode: "token_exchange", token_url, client_id: "kronborg-gateway", audience: "orders-api", scope: "orders" };
+    const [put, said] = await send("PUT", `/services/${service.id}/credential`, { identity, secret: "only-for-this-check" });
+    if (put >= 300) return { pages, why: `token exchange could not be set on ${slug} (${put}: ${said.error ?? ""})` };
+    const now = (await api(`/services/${service.id}`)) ?? {};
+    const revision = now.revision ?? service.revision;
+    if (slug === "dark-check-shared" && !now.tokens_sent_to?.same_machine) {
+      // That is what the gateway is there to find, so it is a fault and not something to leave out quietly.
+      problems.push("the gateway did not find that localhost and 127.0.0.1 are one machine: the warning about a token address was neither measured nor approved");
+      return { pages, why: "the warning about a token address that leads to the API's machine" };
+    }
+    pages.push([what, `services/${service.id}`], ...(revision ? [[`the review of ${what}`, `revisions/${revision}`]] : []));
+    if (slug === "dark-check-shared" && revision) toApprove = { slug, revision };
+  }
+  return { pages };
+}
+
+// The service of the check's own that carries the warning, where it could be made, and what came of approving it.
+let toApprove = null;
+let approval = "";
+
+/** Approves that service in the page, as a reviewer would, and looks for what the audit log then holds. The gateway
+ *  takes the approval only from a page that says the warning was shown on it. A console that draws the warning and
+ *  does not say so would leave every reviewer with a refusal. Gives what to say of it, or a fault in `problems`. */
+async function approveWarned(browser) {
+  const shownIn = async () => (await api("/audit?limit=1000")).find((r) => r.action === "revision.approve" && r.target === toApprove.slug)?.detail?.credential?.token_address_same_machine;
+  if ((await api(`/revisions/${toApprove.revision}`)).status !== "pending") {
+    // A second run against the same gateway: the first one approved it.
+    if ((await shownIn())?.warning_shown === true) return "The approval of the service with the warning was given by an earlier run, and its record says that the warning was shown.";
+    return void problems.push("the service with the warning is not waiting for a review, and no record of its approval says that the warning was shown");
+  }
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
+    const page = await context.newPage();
+    await page.goto(url);
+    await page.fill("input[type=password]", token);
+    await page.click("button[type=submit]");
+    await page.waitForSelector("main h1");
+    await page.goto(`${url}/#/revisions/${toApprove.revision}`);
+    await page.waitForSelector("main h1");
+    // What the record will say was shown has to be on the page: the warning, and the line beside the button that points to it.
+    const drawn = async (words) => (await page.locator("main p.notice.bad, main small").filter({ hasText: words }).first().isVisible().catch(() => false));
+    await page.getByRole("button", { name: "Approve and publish" }).waitFor({ timeout: 15000 });
+    if (!(await drawn("leads to the same machine as the API"))) return void problems.push("the review of the service whose token address leads to the API's machine does not show the warning about it");
+    if (!(await drawn("Read the warning under Credential"))) return void problems.push("beside the button that approves, nothing points to the warning about the token address");
+    const answered = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith(`/revisions/${toApprove.revision}/approve`), { timeout: 15000 });
+    await page.getByRole("button", { name: "Approve and publish" }).click();
+    const answer = await answered;
+    if (!answer.ok()) return void problems.push(`the approval of the service with the warning, pressed in the page, was refused (${answer.status()}: ${(await answer.json().catch(() => ({}))).error ?? ""})`);
+    // The console goes on to the service's page, which keeps saying it for as long as it is true.
+    await page.waitForFunction(() => location.hash.startsWith("#/services/"), null, { timeout: 15000 });
+    await page.locator("main p.notice.bad").filter({ hasText: "leads to the same machine as this service's API" }).first().waitFor({ timeout: 15000 }).catch(() => problems.push("the page of the approved service does not show the warning about its token address"));
+    const shown = await shownIn();
+    if (shown?.warning_shown !== true) return void problems.push(`the approval of the service with the warning has no record that the warning was shown (${JSON.stringify(shown ?? null)})`);
+    return `The approval of the service with the warning was pressed in the page at 390 px, with the warning on it: the gateway took it, and its record names ${shown.at} and says that the warning was shown.`;
+  } finally {
+    await context.close();
+  }
 }
 
 /** The pages that the menu names. */
@@ -236,6 +297,7 @@ try {
     await sheet.screenshot({ path: `${out}/sheet-${width}.png`, fullPage: true });
     await sheet.close();
   }
+  if (toApprove && opened.size === mine.pages.length * SCHEMES.length * WIDTHS.length) approval = (await approveWarned(browser)) ?? "";
 } catch (e) {
   problems.push(`the walk stopped: ${e.message.split("\n")[0]}`);
 } finally {
@@ -262,12 +324,16 @@ const left = Object.entries(skipped).filter(([, n]) => n > 0).map(([why, n]) => 
 console.log(`\n${views} page views in light and dark at ${WIDTHS.join(" and ")} px, ${measured} texts and outlines measured${left ? `; left out: ${left}` : ""}.`);
 // Said only of what was opened: a walk that stopped early has not seen these pages in every scheme and width.
 const due = mine.pages.length * SCHEMES.length * WIDTHS.length;
+const warned = mine.pages.some(([what]) => what.includes("own machine"));
 const said = !mine.pages.length
   ? `No service with token exchange was measured: ${mine.why}.`
-  : opened.size === due
-    ? "A service with token exchange and its review are among the pages."
-    : `A service with token exchange and its review were opened ${opened.size} of ${due} times: the walk stopped before the rest.`;
+  : opened.size !== due
+    ? `The services with token exchange and their reviews were opened ${opened.size} of ${due} times: the walk stopped before the rest.`
+    : warned
+      ? "A service with token exchange and its review are among the pages, and so are a service whose token address leads to the API's own machine and its review, with the warning about that."
+      : `A service with token exchange and its review are among the pages. Left out: ${mine.why ?? "the service with the warning about the token address"}.`;
 console.log(`Of these, ${dialogs} are dialogs and ${unfolded} are pages with a question unfolded on them. ${said}`);
+if (approval) console.log(approval);
 if (unopened.size) console.log(`Buttons not pressed, because they may act at once: ${[...unopened].sort().join(", ")}.`);
 console.log(`Pictures and the two sheets are in ${out}/ (sheet-390.png, sheet-1440.png).`);
 if (lines.length || problems.length) {
