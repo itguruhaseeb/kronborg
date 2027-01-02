@@ -5,5 +5,8 @@ publicUrl: http://127.0.0.1:8080
 egressAllow: [10.96.0.0/16]
 # The end-to-end test approves its own revisions.
 twoPersonReview: false
+# Audit records older than a day would be removed. Nothing on this cluster gets that old: the check is
+# that the value reaches both replicas, and that nothing younger goes when a removal is due.
+auditRetentionDays: "1"
 # Reached from the runner through the port that kind.yaml maps, and so through both replicas.
 service: { type: NodePort, nodePort: 30080 }
