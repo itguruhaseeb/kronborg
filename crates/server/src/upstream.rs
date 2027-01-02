@@ -1002,6 +1002,9 @@ impl Rpc<'_> {
             if r.status == 404 && session.id.is_some() && !fresh {
                 continue;
             }
+            if let Some(refusal) = turned_away(r.status, r.body.as_ref()) {
+                return Err(refusal);
+            }
             return rpc_result(r.body, r.status);
         }
         Err(UpstreamError::Unreachable("the MCP session could not be re-established".into()))
@@ -1021,10 +1024,32 @@ fn envelope(method: &str, mut params: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": 2, "method": method, "params": params })
 }
 
+/// What it means for a call that an MCP server answered 401 or 403. A server that turns a request
+/// away like this says so in HTTP, and not as a JSON-RPC error with words of its own. Without
+/// this, the caller would be told of an error and no reason.
+fn turned_away(status: u16, body: Option<&Value>) -> Option<UpstreamError> {
+    let said = body.and_then(|b| b.pointer("/error/message")).and_then(Value::as_str).is_some_and(|m| !m.trim().is_empty());
+    match status {
+        401 => Some(UpstreamError::Config(
+            "the MCP server answered HTTP 401. It no longer accepts the credential that the gateway holds for it, which may have run out. \
+             An operator has to store a new one, and calling again will not help until then."
+                .into(),
+        )),
+        403 if !said => {
+            Some(UpstreamError::Rpc("HTTP 403. The account that the gateway uses at this server is not allowed to do this.".into()))
+        }
+        _ => None,
+    }
+}
+
 fn rpc_result(body: Option<Value>, status: u16) -> Result<Value, UpstreamError> {
     let mut body = body.ok_or_else(|| UpstreamError::Rpc(format!("HTTP {status} without a JSON-RPC reply")))?;
     if let Some(e) = body.get("error") {
-        return Err(UpstreamError::Rpc(e["message"].as_str().unwrap_or("unknown error").chars().take(500).collect()));
+        // Its own words where it has any. Some servers put one word there and no object.
+        let words = e["message"].as_str().or_else(|| e.as_str()).map(str::trim).filter(|m| !m.is_empty());
+        return Err(UpstreamError::Rpc(
+            words.map_or_else(|| format!("HTTP {status}, and it gave no reason"), |m| m.chars().take(500).collect()),
+        ));
     }
     body.get_mut("result").map(Value::take).ok_or_else(|| UpstreamError::Rpc(format!("HTTP {status} without a result")))
 }
